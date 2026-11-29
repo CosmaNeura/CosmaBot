@@ -30,12 +30,23 @@ const conversationPages = /^\/workspaces\/conversations(?:\/pages\/c1[0-9a-f]{16
 const conversationBot = '(?:chief|scribe|visit_prep|follow_up|[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})';
 const conversationRead = new RegExp(`^/workspaces/${ID}/conversations/${conversationBot}/read$`);
 export const CONNECTOR_HEADERS = ['X-Cosmas-Vendor-Contract','X-Cosmas-Finance-Contract','X-Cosmas-Portal-Contract','X-Cosmas-Portal-Work-Contract','X-Cosmas-Finance-Setup-Contract','X-Cosmas-Membership-Contract','X-Cosmas-Vendor-Setup-Contract','X-Cosmas-Inbox-Contract','X-Cosmas-Inbox-Handoff-Contract','X-Cosmas-Record-Contract','X-Cosmas-Research-Contract','X-Cosmas-Connection-Contract','X-Cosmas-Scheduling-Login','X-Cosmas-Microsoft-Connection','X-Cosmas-Google-Connection','X-Cosmas-Practice-Access-Contract','X-Cosmas-Google-Messages','X-Cosmas-Google-Calendar','X-Cosmas-Microsoft-Calendar','X-Cosmas-Scheduling-Patient','X-Cosmas-Private-Draft','X-Cosmas-Private-Recording','X-Cosmas-Conversations','X-Cosmas-Ehr-Read','X-Cosmas-Microsoft-Messages'];
+const PLAN_OPTIONS = new Set(['seconds','strictResponse','errorOutput','optional','binaryRequest','binaryResponse','canonicalQuery']);
+const byteLimit = value => Number.isSafeInteger(value) && value >= 0;
 
 /** Closed method/path/query classification, shared by admission and byte budgets. */
 export function connectorApiRoute(target, method) {
   const question = target.indexOf('?'), path = question < 0 ? target : target.slice(0,question);
   const query = question < 0 ? '' : target.slice(question);
-  const plan = (header,input,output,extra={}) => ({header,input,output,seconds:30,...extra});
+  // A shifted or misspelled argument refuses the route; it never becomes an
+  // uncapped body, a default deadline or a lenient response check.
+  const plan = (header,input,output,extra={},...rest) => {
+    const route = {header,input,output,seconds:30,...extra};
+    if (rest.length || !CONNECTOR_HEADERS.includes(header) || !byteLimit(input) || !byteLimit(output) ||
+        !extra || typeof extra !== 'object' || Array.isArray(extra) || Object.keys(extra).some(key => !PLAN_OPTIONS.has(key)) ||
+        !Number.isSafeInteger(route.seconds) || route.seconds <= 0 || 'errorOutput' in route && !byteLimit(route.errorOutput))
+      throw new TypeError('connector_route_plan');
+    return route;
+  };
   const incoming = (header,input,output) => plan(header,input,output,{seconds:15,strictResponse:true,errorOutput:2048});
   if(conversationPages.test(path)) return method==='GET'&&!query ? incoming('X-Cosmas-Conversations',0,65536) : null;
   if(conversationRead.test(path)) return method==='POST'&&!query ? incoming('X-Cosmas-Conversations',4096,65536) : null;
@@ -51,7 +62,7 @@ export function connectorApiRoute(target, method) {
   if(path === '/connections/microsoft/calendar-summaries' || microsoftCalendarReview.test(path)) return method === 'POST' && !query
     ? plan('X-Cosmas-Microsoft-Calendar',4096,microsoftCalendarReview.test(path)?12000000:131072,{seconds:50,strictResponse:true,errorOutput:2048}) : null;
   if(path === '/connections/google/calendar-summaries' || googleCalendarReview.test(path)) return method === 'POST' && !query
-    ? plan('X-Cosmas-Google-Calendar','X-Cosmas-Microsoft-Calendar',4096,googleCalendarReview.test(path)?12000000:131072,{seconds:50,strictResponse:true,errorOutput:2048}) : null;
+    ? plan('X-Cosmas-Google-Calendar',4096,googleCalendarReview.test(path)?12000000:131072,{seconds:50,strictResponse:true,errorOutput:2048}) : null;
   if(path === '/connections/microsoft/messages' || microsoftMessageReview.test(path)) return method === 'POST' && !query
     ? plan('X-Cosmas-Microsoft-Messages',8192,microsoftMessageReview.test(path)?12000000:131072,{seconds:50,strictResponse:true,errorOutput:2048}) : null;
   if(path === '/connections/google/messages' || googleMessageReview.test(path)) return method === 'POST' && !query
