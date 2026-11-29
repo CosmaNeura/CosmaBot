@@ -1,8 +1,8 @@
 locals {
   database_url = format(
     "postgresql+psycopg://%s:%s@%s:5432/cosmas_os?sslmode=require",
-    replace(urlencode(var.postgres_admin_login), "+", "%20"),
-    replace(urlencode(var.postgres_admin_password), "+", "%20"),
+    replace(urlencode(var.runtime_database_login), "+", "%20"),
+    replace(urlencode(var.runtime_database_password), "+", "%20"),
     azurerm_postgresql_flexible_server.synth.fqdn,
   )
   redis_url = format(
@@ -21,6 +21,17 @@ resource "azurerm_key_vault_secret" "database_url" {
   tags         = local.tags
 
   depends_on = [azurerm_role_assignment.kv_secrets_officer_deployer]
+
+  lifecycle {
+    precondition {
+      condition     = lower(var.runtime_database_login) != lower(var.postgres_admin_login)
+      error_message = "runtime_database_login must not be the PostgreSQL server administrator."
+    }
+    precondition {
+      condition     = var.runtime_database_password != var.postgres_admin_password
+      error_message = "runtime_database_password must differ from the administrator password."
+    }
+  }
 }
 
 resource "azurerm_key_vault_secret" "redis_url" {

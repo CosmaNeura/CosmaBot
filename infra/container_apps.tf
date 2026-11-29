@@ -51,6 +51,19 @@ resource "azurerm_container_app" "api" {
         value = "synth_os"
       }
 
+      # This app is internet-reachable: caller-supplied identity headers and
+      # the seed routes must stay off. No Clerk issuer is configured for D2,
+      # so every identity route answers 401.
+      env {
+        name  = "AUTH_MODE"
+        value = "clerk_jwt"
+      }
+
+      env {
+        name  = "SYNTH_SEED"
+        value = "false"
+      }
+
       env {
         name        = "DATABASE_URL"
         secret_name = "database-url"

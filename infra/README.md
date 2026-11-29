@@ -37,12 +37,28 @@ docker run --rm -v "$PWD/infra:/work" -w /work hashicorp/terraform:1.9 validate
 ## Secrets
 
 - Copy `terraform.tfvars.example` → `terraform.tfvars` only if needed; keep secrets out of git.
-- Prefer `TF_VAR_postgres_admin_password` or local `infra/.apply-env` (gitignored) — never commit.
+- Prefer `TF_VAR_postgres_admin_password` and `TF_VAR_runtime_database_password`
+  or local `infra/.apply-env` (gitignored) — never commit.
 - API and worker resolve `database-url` and `redis-url` through Key Vault using
   `id-cosmasossynth`; do not query or print their values.
+- `database-url` authenticates as `runtime_database_login`, never as
+  `postgres_admin_login`. Plan fails if the two logins or passwords match.
 - Local state, backups, and binary plans contain sensitive derived connection
   data. Keep them ignored, untracked, mode `0600`, and never emit
   `terraform show -json` for them into logs.
+
+## Runtime database role
+
+Prepare the non-admin role before an apply that rewrites `database-url`. The
+step migrates as the administrator, then creates or rotates the runtime role
+with DML-only grants and proves it cannot run DDL or rewrite audit rows. Run it
+from a trusted shell with both URLs exported (never echoed or committed):
+
+```bash
+# DATABASE_ADMIN_URL: postgres_admin_login on the synth server, sslmode=require
+# DATABASE_URL:       runtime_database_login with TF_VAR_runtime_database_password
+uv run python -c "import os; from cosmas_os.application.database_preparation import prepare_beta_database as p; print(p(os.environ['DATABASE_ADMIN_URL'], os.environ['DATABASE_URL'], require_verify_full=False).sanitized_json())"
+```
 
 ## Current D2 runtime
 
@@ -57,8 +73,10 @@ docker run --rm -v "$PWD/infra:/work" -w /work hashicorp/terraform:1.9 validate
 
 ## D2-only limitations and remaining gates
 
-- External API ingress has no real authentication: header identities are
-  caller-controlled and CORS is wildcard. No PHI or real users.
+- The API ingress is external but runs `AUTH_MODE=clerk_jwt` with
+  `SYNTH_SEED=false` and no Clerk issuer configured, so caller-supplied
+  `X-Box-Id` / `X-Actor-Principal-Id` headers are refused, `/synth/*` returns
+  404, and every identity route answers 401. No PHI or real users.
 - PostgreSQL public networking plus `AllowAzureServices` is retained only for
   D2 synth and must be tightened before any D3 PHI posture.
 - `BLOB_ROOT=/tmp/cosmas-os-blobs` is ephemeral and per replica; API max
