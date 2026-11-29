@@ -40,6 +40,7 @@ from cosmas_os.api.auth import (
     AuthenticationFailed,
     ClerkTokenVerifier,
     RequestIdentity,
+    VerifierUnavailable,
     authenticate_request,
     native_clerk_origin,
 )
@@ -325,7 +326,12 @@ def _identity(
 ) -> RequestIdentity:
     try:
         check_capture_deadline()
-        verifier = _request_clerk_verifier(request.headers.getlist("origin")) if settings.auth_mode == "clerk_jwt" else None
+        verifier = None
+        if settings.auth_mode == "clerk_jwt":
+            try:
+                verifier = _request_clerk_verifier(request.headers.getlist("origin"))
+            except VerifierUnavailable as exc:
+                raise AuthenticationFailed("authentication configuration is unavailable") from exc
         check_capture_deadline()
         result = authenticate_request(
             session,
