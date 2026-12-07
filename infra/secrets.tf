@@ -1,8 +1,20 @@
+# Generated at apply time; never supplied by an owner paste or by an agent.
+# Stored only inside the composed Key Vault database-url secret.
+resource "random_password" "runtime_database" {
+  length           = 32
+  special          = true
+  override_special = "!#$%&*()-_=+[]{}<>:?"
+  min_lower        = 1
+  min_upper        = 1
+  min_numeric      = 1
+  min_special      = 1
+}
+
 locals {
   database_url = format(
     "postgresql+psycopg://%s:%s@%s:5432/cosmas_os?sslmode=require",
     replace(urlencode(var.runtime_database_login), "+", "%20"),
-    replace(urlencode(var.runtime_database_password), "+", "%20"),
+    replace(urlencode(random_password.runtime_database.result), "+", "%20"),
     azurerm_postgresql_flexible_server.synth.fqdn,
   )
   redis_url = format(
@@ -28,8 +40,8 @@ resource "azurerm_key_vault_secret" "database_url" {
       error_message = "runtime_database_login must not be the PostgreSQL server administrator."
     }
     precondition {
-      condition     = var.runtime_database_password != var.postgres_admin_password
-      error_message = "runtime_database_password must differ from the administrator password."
+      condition     = random_password.runtime_database.result != var.postgres_admin_password
+      error_message = "runtime database password must differ from the administrator password."
     }
   }
 }

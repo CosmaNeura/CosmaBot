@@ -37,26 +37,32 @@ docker run --rm -v "$PWD/infra:/work" -w /work hashicorp/terraform:1.9 validate
 ## Secrets
 
 - Copy `terraform.tfvars.example` → `terraform.tfvars` only if needed; keep secrets out of git.
-- Prefer `TF_VAR_postgres_admin_password` and `TF_VAR_runtime_database_password`
-  or local `infra/.apply-env` (gitignored) — never commit.
+- Prefer `TF_VAR_postgres_admin_password` or local `infra/.apply-env`
+  (gitignored) — never commit. The runtime database password is not an owner
+  paste: Terraform generates it at apply (`random_password.runtime_database`)
+  and stores it only inside the Key Vault `database-url` secret. Agents never
+  create, set, or print that value.
 - API and worker resolve `database-url` and `redis-url` through Key Vault using
-  `id-cosmasossynth`; do not query or print their values.
+  the synth managed identity; do not query or print their values.
 - `database-url` authenticates as `runtime_database_login`, never as
-  `postgres_admin_login`. Plan fails if the two logins or passwords match.
+  `postgres_admin_login`. Plan fails if the two logins match or if the
+  generated runtime password equals the administrator password.
 - Local state, backups, and binary plans contain sensitive derived connection
   data. Keep them ignored, untracked, mode `0600`, and never emit
   `terraform show -json` for them into logs.
 
 ## Runtime database role
 
-Prepare the non-admin role before an apply that rewrites `database-url`. The
-step migrates as the administrator, then creates or rotates the runtime role
-with DML-only grants and proves it cannot run DDL or rewrite audit rows. Run it
-from a trusted shell with both URLs exported (never echoed or committed):
+After an apply that writes `database-url`, prepare the non-admin role from a
+trusted shell. Pull `DATABASE_URL` from Key Vault without printing it, set
+`DATABASE_ADMIN_URL` to the administrator connection (also never printed), then
+run the preparation helper. The step migrates as the administrator, creates or
+rotates the runtime role with DML-only grants, and proves it cannot run DDL or
+rewrite audit rows:
 
 ```bash
 # DATABASE_ADMIN_URL: postgres_admin_login on the synth server, sslmode=require
-# DATABASE_URL:       runtime_database_login with TF_VAR_runtime_database_password
+# DATABASE_URL:       Key Vault database-url (Terraform-generated runtime password)
 uv run python -c "import os; from cosmas_os.application.database_preparation import prepare_beta_database as p; print(p(os.environ['DATABASE_ADMIN_URL'], os.environ['DATABASE_URL'], require_verify_full=False).sanitized_json())"
 ```
 
