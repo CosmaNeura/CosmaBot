@@ -22,6 +22,8 @@ from pydantic import BaseModel, SecretStr
 from sqlalchemy import create_engine, event
 from sqlalchemy.pool import StaticPool
 
+from cosmas_os.api.bounded_body import JSON_ENVELOPE_BYTES, body_limit
+
 from .api import create_app
 from .config import EnrollmentSettings
 from .domain import SEAT_CENTS, STRIPE_CONTRACT, TRIAL, EnrollmentError, HumanIdentity
@@ -232,11 +234,13 @@ def create_synthetic_app(*, engine=None) -> FastAPI:
     app.state.synthetic_identities, app.state.synthetic_commerce = identities, commerce
 
     @app.post("/lab/session")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def lab_session(body: LabSessionBody):
         email, name = identities.users.get(body.user, ("", ""))
         return {"token": identities.token(body.user, body.organization_id), "email": email, "display_name": name, "data_mode": "synthetic"}
 
     @app.post("/lab/qualify")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def qualify(body: LabPracticeBody):
         app.state.enrollment_service.record_workspace(body.practice_id,
             box_id=str(uuid5(NAMESPACE_URL, body.practice_id)), organization_id="org_synthetic" + body.practice_id.replace("-", ""),
@@ -245,6 +249,7 @@ def create_synthetic_app(*, engine=None) -> FastAPI:
         return {"qualified": True, "data_mode": "synthetic"}
 
     @app.post("/lab/checkout/complete")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def complete(body: LabCheckoutBody):
         commerce.complete(body.session_id)
         raw, signature = commerce.signed_event("checkout.session.completed", commerce.sessions[body.session_id], "evt_synthetic_" + body.session_id)
@@ -254,6 +259,7 @@ def create_synthetic_app(*, engine=None) -> FastAPI:
         return {"completed": True, "data_mode": "synthetic"}
 
     @app.post("/lab/memberships/qualify")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def qualify_member(body: LabMemberBody):
         identities.token(body.user)  # Require one of the explicitly invented humans.
         app.state.enrollment_service.record_membership_ready(body.practice_id,
@@ -262,6 +268,7 @@ def create_synthetic_app(*, engine=None) -> FastAPI:
         return {"qualified": True, "data_mode": "synthetic"}
 
     @app.post("/lab/checkout/expire")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def expire(body: LabCheckoutBody):
         commerce.sessions[body.session_id]["status"] = "expired"
         return {"expired": True, "data_mode": "synthetic"}
