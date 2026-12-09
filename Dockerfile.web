@@ -85,8 +85,7 @@ USER root
 # Apply the verified Alpine security fixes omitted by this pinned base.
 # musl 1.2.6-r3 closes CVE-2026-107891 (regcomp integer overflow) on Alpine 3.24.
 # libxslt 1.1.43-r4 closes CVE-2026-87636 and CVE-2026-9947 on Alpine 3.24.
-# busybox 1.37.0-r32 closes CVE-2026-140044 (busybox / busybox-binsh /
-# ssl_client); pinned nginx-unprivileged alpine base still ships 1.37.0-r31.
+# busybox 1.37.0-r32 closes CVE-2026-140044 on Alpine 3.24.
 RUN apk add --no-cache --upgrade pcre2=10.49-r0 tiff=4.7.2-r0 \
     libexpat=2.10.0-r0 libx11=1.8.14-r0 brotli-libs=1.2.1-r0 \
     curl=8.23.0-r0 libcurl=8.23.0-r0 \

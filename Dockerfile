@@ -9,6 +9,8 @@ FROM python:3.13-slim@sha256:d0a9e379c0c588befb0e427db17ca9731751d281f32c6cb1a90
 # openssl 3.5.10-1~deb13u1 closes CVE-2026-107494 and CVE-2026-124709
 # (libssl3t64 / openssl / openssl-provider-legacy); pinned base still
 # ships 3.5.7-1~deb13u3.
+# libc6 / libc-bin 2.41-12+deb13u6 closes CVE-2026-136270 on Debian trixie
+# (trixie-security); pinned base still ships 2.41-12+deb13u4.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         apt=3.0.4 \
@@ -19,6 +21,8 @@ RUN apt-get update \
         libssl3t64=3.5.10-1~deb13u1 \
         openssl=3.5.10-1~deb13u1 \
         openssl-provider-legacy=3.5.10-1~deb13u1 \
+        libc6=2.41-12+deb13u6 \
+        libc-bin=2.41-12+deb13u6 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
