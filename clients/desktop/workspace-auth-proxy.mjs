@@ -64,6 +64,8 @@ function cancelBody(body) {
   try { void Promise.resolve(body?.cancel()).catch(() => {}); } catch { /* best effort */ }
 }
 async function boundedBytes(stream, maximum, signal) {
+  // A non-numeric limit compares false against every size and would buffer without bound.
+  if (!Number.isSafeInteger(maximum) || maximum < 0) { cancelBody(stream); throw new Error('body_limit'); }
   if (!stream) return new Uint8Array();
   const reader = stream.getReader(); const chunks = []; let size = 0;
   const abort = () => cancelBody(reader);
