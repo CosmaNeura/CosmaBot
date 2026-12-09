@@ -87,7 +87,8 @@ uv run python -c "import os; from cosmas_os.application.database_preparation imp
 
 ## Current D2 runtime
 
-- Both apps use
+- `api_image` / `worker_image` have no defaults; digests must be on the empty approved allowlist in `infra/approved_image_digests.py` (mirrored by `local.approved_cosmas_os_image_digests`) so plan refuses the pre-#443 residual image until a digest built from a commit that contains #443's auth fix is approved.
+- Both apps currently run
   `cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:af48b5b22b15d64f5592405a7ac041237224fb7a1ed05b8041e0b60f5a5ca6be`.
 - API `ca-api-cosmasossynth--0000001` and worker
   `ca-worker-cosmasossynth--0000001` are healthy. The worker runs Celery with

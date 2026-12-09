@@ -65,23 +65,21 @@ variable "runtime_database_role_prepared" {
 
 variable "api_image" {
   type        = string
-  description = "Digest-pinned Cosmas OS image in the dedicated synth ACR."
-  default     = "cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:af48b5b22b15d64f5592405a7ac041237224fb7a1ed05b8041e0b60f5a5ca6be"
+  description = "Digest-pinned Cosmas OS image in the dedicated synth ACR. Required; no default. Digest must be on local.approved_cosmas_os_image_digests (see infra/approved_image_digests.py)."
 
   validation {
     condition     = can(regex("^cosmasossynthacrrkpt0e\\.azurecr\\.io/cosmas-os@sha256:[0-9a-f]{64}$", var.api_image))
-    error_message = "api_image must be the digest-pinned cosmas-os image in the dedicated synth ACR."
+    error_message = "api_image must be the digest-pinned cosmas-os image in the dedicated synth ACR; the image must be built from a commit that contains #443's auth fix."
   }
 }
 
 variable "worker_image" {
   type        = string
-  description = "Digest-pinned Cosmas OS image in the dedicated synth ACR."
-  default     = "cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:af48b5b22b15d64f5592405a7ac041237224fb7a1ed05b8041e0b60f5a5ca6be"
+  description = "Digest-pinned Cosmas OS image in the dedicated synth ACR. Required; no default. Digest must be on local.approved_cosmas_os_image_digests (see infra/approved_image_digests.py)."
 
   validation {
     condition     = can(regex("^cosmasossynthacrrkpt0e\\.azurecr\\.io/cosmas-os@sha256:[0-9a-f]{64}$", var.worker_image))
-    error_message = "worker_image must be the digest-pinned cosmas-os image in the dedicated synth ACR."
+    error_message = "worker_image must be the digest-pinned cosmas-os image in the dedicated synth ACR; the image must be built from a commit that contains #443's auth fix."
   }
 }
 

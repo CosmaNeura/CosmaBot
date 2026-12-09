@@ -101,6 +101,17 @@ resource "azurerm_container_app" "api" {
     azurerm_role_assignment.acr_pull,
     azurerm_role_assignment.kv_secrets_user_apps,
   ]
+
+  lifecycle {
+    precondition {
+      condition     = contains(local.approved_cosmas_os_image_digests, local.api_image_digest)
+      error_message = "api_image digest is not on the approved allowlist; the image must be built from a commit that contains #443's auth fix."
+    }
+    precondition {
+      condition     = contains(local.approved_cosmas_os_image_digests, local.worker_image_digest)
+      error_message = "worker_image digest is not on the approved allowlist; the image must be built from a commit that contains #443's auth fix."
+    }
+  }
 }
 
 resource "azurerm_container_app" "worker" {
@@ -181,4 +192,15 @@ resource "azurerm_container_app" "worker" {
     azurerm_role_assignment.acr_pull,
     azurerm_role_assignment.kv_secrets_user_apps,
   ]
+
+  lifecycle {
+    precondition {
+      condition     = contains(local.approved_cosmas_os_image_digests, local.worker_image_digest)
+      error_message = "worker_image digest is not on the approved allowlist; the image must be built from a commit that contains #443's auth fix."
+    }
+    precondition {
+      condition     = contains(local.approved_cosmas_os_image_digests, local.api_image_digest)
+      error_message = "api_image digest is not on the approved allowlist; the image must be built from a commit that contains #443's auth fix."
+    }
+  }
 }

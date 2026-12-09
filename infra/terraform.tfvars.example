@@ -22,6 +22,9 @@ runtime_database_login = "cosmas_os_runtime"
 # runtime_database_role_prepared = true
 
 
-# Current D2 residual image. Both processes use the same immutable artifact.
-api_image    = "cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:af48b5b22b15d64f5592405a7ac041237224fb7a1ed05b8041e0b60f5a5ca6be"
-worker_image = "cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:af48b5b22b15d64f5592405a7ac041237224fb7a1ed05b8041e0b60f5a5ca6be"
+# Required. No defaults and no placeholder digests here. Both digests must be
+# on local.approved_cosmas_os_image_digests (infra/approved_image_digests.py),
+# which stays empty until a digest built from a commit that contains #443's
+# auth fix is approved. Supply only via a private tfvars / TF_VAR_* at plan time.
+# api_image    = "cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:<approved-digest>"
+# worker_image = "cosmasossynthacrrkpt0e.azurecr.io/cosmas-os@sha256:<approved-digest>"

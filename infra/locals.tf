@@ -7,6 +7,13 @@ locals {
     managed = "terraform"
   }
 
+  # Digests only. Keep empty until a digest from a #443 auth-fix commit is approved.
+  # Must stay in lockstep with infra/approved_image_digests.py.
+  approved_cosmas_os_image_digests = toset([])
+
+  api_image_digest    = try(split("@sha256:", var.api_image)[1], "")
+  worker_image_digest = try(split("@sha256:", var.worker_image)[1], "")
+
   # ACR names: 5-50 alphanumeric, globally unique.
   acr_name = substr(replace(lower("${var.name_prefix}acr${random_string.suffix.result}"), "-", ""), 0, 50)
 
