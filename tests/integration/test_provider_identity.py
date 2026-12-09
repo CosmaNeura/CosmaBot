@@ -133,6 +133,23 @@ def check(response, status=200, code=None, *, origin=ORIGIN):
     return value
 
 
+def test_account_identity_rejects_caller_supplied_headers_with_valid_clerk_session(signed):
+    path = "/account/identity"
+    headers = signed.headers("staff")
+    allowed = signed.client.get(path, headers=headers)
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["box_id"] == signed.box
+
+    for supplied in (
+        {"X-Box-Id": signed.box},
+        {"X-Actor-Principal-Id": signed.people["owner"]},
+        {"X-Box-Id": signed.box, "X-Actor-Principal-Id": signed.people["owner"]},
+    ):
+        refused = signed.client.get(path, headers=headers | supplied)
+        assert refused.status_code == 401, (supplied.keys(), refused.text)
+        assert refused.json() == {"detail": "caller-supplied identity headers are not accepted"}
+
+
 def test_owner_staff_and_peer_get_only_their_signed_context_without_any_patient(
     signed, session, tmp_path
 ):
