@@ -46,6 +46,28 @@ variable "postgres_admin_password" {
   sensitive   = true
 }
 
+variable "runtime_database_login" {
+  type        = string
+  description = "Non-admin PostgreSQL role used by the API and worker (non-secret). Prepare it before apply; see README."
+  default     = "cosmas_os_runtime"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9_]{2,62}$", var.runtime_database_login))
+    error_message = "runtime_database_login must be a lowercase PostgreSQL role name."
+  }
+}
+
+variable "runtime_database_password" {
+  type        = string
+  description = "Password for runtime_database_login. Supply only at apply via TF_VAR_runtime_database_password. Never commit."
+  sensitive   = true
+
+  validation {
+    condition     = can(regex("^[!-~]{24,}$", var.runtime_database_password))
+    error_message = "runtime_database_password must contain at least 24 printable ASCII characters."
+  }
+}
+
 variable "api_image" {
   type        = string
   description = "Digest-pinned Cosmas OS image in the dedicated synth ACR."
