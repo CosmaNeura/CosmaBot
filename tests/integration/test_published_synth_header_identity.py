@@ -53,10 +53,24 @@ class PublishedSettings(Settings):
 
 
 @dataclass(frozen=True)
+class PublishedDatabaseConnection:
+    """Parsed D2 database-url wiring: runtime role, not admin, with a role gate."""
+
+    username_expr: str
+    runtime_login_var: str
+    admin_login_default: str
+    uses_runtime_login: bool
+    runtime_differs_from_admin: bool
+    role_prepared_precondition: bool
+    role_definition_present: bool
+
+
+@dataclass(frozen=True)
 class PublishedSynthApi:
     internet_ingress: bool
     literal_env: dict[str, str]
     database_uses_administrator_login: bool
+    database: PublishedDatabaseConnection
 
     def settings(self) -> PublishedSettings:
         values: dict[str, Any] = {"_env_file": None}
@@ -227,16 +241,67 @@ def _variable_default(text: str, name: str) -> str | None:
     return _quoted(_assignment(body, "default"))
 
 
-def _database_uses_administrator(secrets: str, variables: str, postgres: str, api_body: str) -> bool:
+def _lifecycle_preconditions(resource_body: str) -> list[str]:
+    lifecycle_at = resource_body.find("lifecycle")
+    if lifecycle_at < 0:
+        return []
+    lifecycle = _brace_body(resource_body, resource_body.find("{", lifecycle_at))
+    found: list[str] = []
+    cursor = 0
+    while True:
+        start = lifecycle.find("precondition", cursor)
+        if start < 0:
+            return found
+        brace = lifecycle.find("{", start)
+        if brace < 0:
+            return found
+        found.append(_brace_body(lifecycle, brace))
+        cursor = brace + 1
+
+
+def _has_prepared_precondition(resource_body: str) -> bool:
+    for block in _lifecycle_preconditions(resource_body):
+        condition = _assignment(block, "condition") or ""
+        if "runtime_database_role_prepared" in condition:
+            return True
+    return False
+
+
+def load_published_database_connection(root: Path = REPO) -> PublishedDatabaseConnection:
+    """Fail closed: missing wiring raises; never treat admin as a silent pass."""
+    secrets = (root / "infra" / "secrets.tf").read_text()
+    variables = (root / "infra" / "variables.tf").read_text()
+    postgres = (root / "infra" / "postgres.tf").read_text()
+    container = (root / "infra" / "container_apps.tf").read_text()
+    api_body = _resource_body(container, "azurerm_container_app", "api")
     if 'secret_name = "database-url"' not in api_body and "secret_name = 'database-url'" not in api_body:
-        return False
+        raise AssertionError("API container must wire DATABASE_URL to secret database-url")
     if "azurerm_key_vault_secret.database_url" not in api_body:
-        return False
+        raise AssertionError("API container must reference azurerm_key_vault_secret.database_url")
     secret_body = _resource_body(secrets, "azurerm_key_vault_secret", "database_url")
     if _assignment(secret_body, "value") != "local.database_url":
-        return False
+        raise AssertionError("database-url secret must use local.database_url")
+    if "terraform_data.runtime_database_role" not in secret_body:
+        raise AssertionError("database-url must depend on terraform_data.runtime_database_role")
+    role_body = _resource_body(secrets, "terraform_data", "runtime_database_role")
+    role_input_at = role_body.find("input")
+    if role_input_at < 0:
+        raise AssertionError("terraform_data.runtime_database_role must declare input grants")
+    role_input = _brace_body(role_body, role_body.find("{", role_input_at))
+    if "prepare_beta_database" not in role_input:
+        raise AssertionError("runtime role definition must name prepare_beta_database")
+    if "schema_create_revoked" not in role_input:
+        raise AssertionError("runtime role definition must revoke schema CREATE")
+    prepared_var = _brace_body(
+        variables,
+        variables.find("{", variables.find('variable "runtime_database_role_prepared"')),
+    )
+    if _assignment(prepared_var, "default") != "false":
+        raise AssertionError("runtime_database_role_prepared must default to false")
     server = _resource_body(postgres, "azurerm_postgresql_flexible_server", "synth")
     admin_expr = _assignment(server, "administrator_login") or ""
+    if "postgres_admin_login" not in admin_expr:
+        raise AssertionError("Flexible Server administrator_login must use postgres_admin_login")
     local_at = secrets.find("database_url")
     format_at = secrets.find("format(", local_at)
     if format_at < 0:
@@ -245,10 +310,24 @@ def _database_uses_administrator(secrets: str, variables: str, postgres: str, ap
     if len(args) < 2:
         raise AssertionError("database_url username argument is missing")
     username = args[1]
-    if "postgres_admin_login" in admin_expr and "postgres_admin_login" in username:
-        return True
-    default = _variable_default(variables, "postgres_admin_login")
-    return bool(default and default in username)
+    runtime_default = _variable_default(variables, "runtime_database_login")
+    admin_default = _variable_default(variables, "postgres_admin_login")
+    if not runtime_default or not admin_default:
+        raise AssertionError("runtime_database_login and postgres_admin_login defaults are required")
+    if runtime_default == admin_default:
+        raise AssertionError("runtime_database_login default must differ from postgres_admin_login")
+    uses_runtime = "runtime_database_login" in username and "postgres_admin_login" not in username
+    differs = runtime_default.lower() != admin_default.lower()
+    prepared = _has_prepared_precondition(secret_body) and _has_prepared_precondition(role_body)
+    return PublishedDatabaseConnection(
+        username_expr=username,
+        runtime_login_var="var.runtime_database_login",
+        admin_login_default=admin_default,
+        uses_runtime_login=uses_runtime,
+        runtime_differs_from_admin=differs,
+        role_prepared_precondition=prepared,
+        role_definition_present=True,
+    )
 
 
 def load_published_synth_api(root: Path = REPO) -> PublishedSynthApi:
@@ -256,23 +335,31 @@ def load_published_synth_api(root: Path = REPO) -> PublishedSynthApi:
     api_body = _resource_body(container, "azurerm_container_app", "api")
     environment = _resource_body(container, "azurerm_container_app_environment", "synth")
     ingress_at = api_body.find("ingress")
-    ingress = _brace_body(api_body, api_body.find("{", ingress_at))
-    external = _assignment(ingress, "external_enabled") == "true"
+    if ingress_at < 0:
+        raise AssertionError("API container ingress block is missing")
+    ingress_brace = api_body.find("{", ingress_at)
+    if ingress_brace < 0:
+        raise AssertionError("API container ingress body is missing")
+    ingress = _brace_body(api_body, ingress_brace)
+    external_raw = _assignment(ingress, "external_enabled")
+    if external_raw is None:
+        raise AssertionError("API ingress external_enabled is missing; parse must not succeed silently")
+    external = external_raw == "true"
     restricted = "ip_security_restriction" in ingress
+    # Optional on the D2 environment resource: Azure defaults are public/external.
     internal = _assignment(environment, "internal_load_balancer_enabled") == "true"
     public_access = _quoted(_assignment(environment, "public_network_access"))
     image_env = _dockerfile_env((root / "Dockerfile").read_text())
     literals = {**image_env, **_container_literals(api_body)}
     internet = external and not restricted and not internal and public_access != "Disabled"
+    database = load_published_database_connection(root)
     return PublishedSynthApi(
         internet_ingress=internet,
         literal_env=literals,
-        database_uses_administrator_login=_database_uses_administrator(
-            (root / "infra" / "secrets.tf").read_text(),
-            (root / "infra" / "variables.tf").read_text(),
-            (root / "infra" / "postgres.tf").read_text(),
-            api_body,
+        database_uses_administrator_login=not (
+            database.uses_runtime_login and database.runtime_differs_from_admin
         ),
+        database=database,
     )
 
 
@@ -293,8 +380,10 @@ def _files(path: Path) -> tuple[str, ...]:
 @pytest.fixture
 def published_api(session, monkeypatch):
     published = load_published_synth_api()
-    if not published.internet_ingress:
-        pytest.skip("published synth API ingress is not reachable from the internet")
+    assert published.internet_ingress, (
+        "published synth API ingress must parse as internet-reachable; "
+        "a formatting change must not turn identity tests into silent passes"
+    )
     monkeypatch.setattr(api, "settings", published.settings())
 
     def get_session():
@@ -310,9 +399,41 @@ def published_api(session, monkeypatch):
         api.app.dependency_overrides.update(previous)
 
 
-def test_published_database_url_is_not_the_server_administrator() -> None:
+def test_published_ingress_parse_requires_internet_reachable() -> None:
     published = load_published_synth_api()
+    assert published.internet_ingress is True
+
+
+def test_runtime_database_role_gate_refuses_unprepared_connection() -> None:
+    secrets = (REPO / "infra" / "secrets.tf").read_text()
+    variables = (REPO / "infra" / "variables.tf").read_text()
+    assert 'variable "runtime_database_role_prepared"' in variables
+    prepared = _brace_body(
+        variables,
+        variables.find("{", variables.find('variable "runtime_database_role_prepared"')),
+    )
+    assert _assignment(prepared, "default") == "false"
+    role_body = _resource_body(secrets, "terraform_data", "runtime_database_role")
+    assert _has_prepared_precondition(role_body)
+    secret_body = _resource_body(secrets, "azurerm_key_vault_secret", "database_url")
+    assert _has_prepared_precondition(secret_body)
+    assert "terraform_data.runtime_database_role" in secret_body
+    password_body = _resource_body(secrets, "azurerm_key_vault_secret", "runtime_database_password")
+    assert not _has_prepared_precondition(password_body)
+    assert "runtime_database_role_prepared" not in password_body
+
+
+def test_published_database_url_uses_prepared_runtime_role() -> None:
+    published = load_published_synth_api()
+    database = published.database
+    assert database.uses_runtime_login is True
+    assert database.runtime_differs_from_admin is True
+    assert database.role_prepared_precondition is True
+    assert database.role_definition_present is True
+    assert "runtime_database_login" in database.username_expr
+    assert "postgres_admin_login" not in database.username_expr
     assert published.database_uses_administrator_login is False
+
 
 
 def test_anonymous_seed_does_not_create_or_reveal_a_clinic(published_api, session) -> None:

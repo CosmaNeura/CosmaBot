@@ -40,29 +40,48 @@ docker run --rm -v "$PWD/infra:/work" -w /work hashicorp/terraform:1.9 validate
 - Prefer `TF_VAR_postgres_admin_password` or local `infra/.apply-env`
   (gitignored) — never commit. The runtime database password is not an owner
   paste: Terraform generates it at apply (`random_password.runtime_database`)
-  and stores it only inside the Key Vault `database-url` secret. Agents never
-  create, set, or print that value.
+  and stores it in Key Vault as `runtime-database-password` (for preparation)
+  and, only after the role exists, inside `database-url` for the apps. Agents
+  never create, set, or print that value.
 - API and worker resolve `database-url` and `redis-url` through Key Vault using
   the synth managed identity; do not query or print their values.
 - `database-url` authenticates as `runtime_database_login`, never as
   `postgres_admin_login`. Plan fails if the two logins match or if the
   generated runtime password equals the administrator password.
+- Apply refuses to publish or refresh `database-url` (and therefore refuses to
+  point a new API/worker revision at the runtime role) until
+  `runtime_database_role_prepared=true`. That flag is a human attestation that
+  `prepare_beta_database` already created the role with least-privilege grants.
+  Default is `false`.
 - Local state, backups, and binary plans contain sensitive derived connection
   data. Keep them ignored, untracked, mode `0600`, and never emit
   `terraform show -json` for them into logs.
 
 ## Runtime database role
 
-After an apply that writes `database-url`, prepare the non-admin role from a
-trusted shell. Pull `DATABASE_URL` from Key Vault without printing it, set
-`DATABASE_ADMIN_URL` to the administrator connection (also never printed), then
-run the preparation helper. The step migrates as the administrator, creates or
-rotates the runtime role with DML-only grants, and proves it cannot run DDL or
-rewrite audit rows:
+Azure Flexible Server has no Terraform resource for `CREATE ROLE`. The apply
+must not switch apps onto a login that does not exist. Order:
+
+1. Apply (or `-target`) so `random_password.runtime_database` and Key Vault
+   `runtime-database-password` exist. Leave
+   `runtime_database_role_prepared=false` (default). The apply fails the
+   `terraform_data.runtime_database_role` / `database-url` preconditions and
+   does **not** publish `database-url` for apps.
+2. From a trusted shell, build `DATABASE_URL` as
+   `runtime_database_login` plus the generated password (from Key Vault
+   `runtime-database-password`, never printed) on the synth FQDN, set
+   `DATABASE_ADMIN_URL` to the administrator connection (also never printed),
+   and run preparation. The step migrates as the administrator, creates or
+   rotates the runtime role with DML-only grants, and proves it cannot run DDL
+   or rewrite audit rows.
+3. Set `runtime_database_role_prepared=true` (tfvars or
+   `TF_VAR_runtime_database_role_prepared=true`) and apply again. Only then
+   does Terraform publish `database-url` and allow API/worker revisions to
+   resolve it.
 
 ```bash
 # DATABASE_ADMIN_URL: postgres_admin_login on the synth server, sslmode=require
-# DATABASE_URL:       Key Vault database-url (Terraform-generated runtime password)
+# DATABASE_URL:       runtime_database_login + Key Vault runtime-database-password
 uv run python -c "import os; from cosmas_os.application.database_preparation import prepare_beta_database as p; print(p(os.environ['DATABASE_ADMIN_URL'], os.environ['DATABASE_URL'], require_verify_full=False).sanitized_json())"
 ```
 

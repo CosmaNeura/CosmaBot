@@ -57,6 +57,12 @@ variable "runtime_database_login" {
   }
 }
 
+variable "runtime_database_role_prepared" {
+  type        = bool
+  description = "True only after prepare_beta_database created the runtime role with least-privilege grants. Apply refuses to publish Key Vault database-url (and therefore refuses to point API/worker revisions at the role) until this is true. Default false."
+  default     = false
+}
+
 variable "api_image" {
   type        = string
   description = "Digest-pinned Cosmas OS image in the dedicated synth ACR."
