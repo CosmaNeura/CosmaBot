@@ -1,0 +1,12 @@
+{
+  "name": "@cosmasos/desktop-runtime-host",
+  "private": true,
+  "type": "module",
+  "description": "CosmaBot native-messaging runtime host (pairing off by default; stub model for tests)",
+  "scripts": {
+    "lint": "node ./scripts/check.mjs --lint",
+    "typecheck": "node ./scripts/check.mjs --typecheck",
+    "build": "node ./scripts/check.mjs --build",
+    "test": "node --test ./*.test.mjs ./providers/*.test.mjs ./native-messaging/*.test.mjs"
+  }
+}
