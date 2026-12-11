@@ -1,6 +1,6 @@
 import {act} from 'react';import {createRoot,type Root} from 'react-dom/client';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {EnrollmentFlow} from './EnrollmentFlow';import {createEnrollmentApi} from './enrollment-api';
+import {EnrollmentFlow,resolveTrialChargeCopyOpen} from './EnrollmentFlow';import {createEnrollmentApi} from './enrollment-api';
 import {enrollmentConfig,enrollmentDocument,enrollmentStatus} from './enrollment-test-fixture';
 import {EnrollmentError,type EnrollmentConfig,type EnrollmentStatus} from './enrollment-contract';
 let root:Root,host:HTMLDivElement,current:EnrollmentStatus,currentConfig:EnrollmentConfig;
@@ -13,7 +13,9 @@ async function click(name:string){expect(button(name),host.textContent??'').toBe
 async function fill(name:string,value:string){await act(async()=>{const input=host.querySelector<HTMLInputElement>('#enrollment-'+name)!;
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));});}
 async function check(name:string){await act(async()=>host.querySelector<HTMLInputElement>('#enrollment-'+name)!.click());}
-async function render(search=''){await act(async()=>root.render(<EnrollmentFlow api={api} identity={id} config={currentConfig} navigate={navigate} search={search}/>));}
+async function render(search='',{trialChargeCopyOpen=false}:{trialChargeCopyOpen?:boolean}={}){
+  await act(async()=>root.render(<EnrollmentFlow api={api} identity={id} config={currentConfig} navigate={navigate} search={search} trialChargeCopyOpen={trialChargeCopyOpen}/>));
+}
 it('saves account and legal practice with every human seat counted at the approved price',async()=>{
   vi.spyOn(api,'profile').mockImplementation(async()=>{current=enrollmentStatus('practice',1);return current;});
   vi.spyOn(api,'practice').mockImplementation(async()=>{current=enrollmentStatus('agreement',2,5);return current;});
@@ -92,9 +94,38 @@ it('recovers a saved pending checkout while new acquisition is closed before reu
   expect(navigate).toHaveBeenCalledWith('https://checkout.stripe.com/c/pay/invented');
 });
 it('shows pending activation with no trial dates or unconfirmed Chief access',async()=>{
-  current=enrollmentStatus('activation_pending',3);await render();expect(host.textContent).toContain('Your trial clock has not started');
+  current=enrollmentStatus('activation_pending',3);await render('',{trialChargeCopyOpen:true});expect(host.textContent).toContain('Your trial clock has not started');
   expect(button('Open Chief')).toBeUndefined();expect(button('Continue securely with Stripe')).toBeUndefined();
   expect(host.textContent).toContain('First chargeNot started');
+});
+it('keeps trial and charge wording closed by default even on synthetic staging',async()=>{
+  current=enrollmentStatus('activation_pending',3);await render();
+  expect(host.textContent).toContain('Your trial clock has not started');
+  expect(host.textContent).not.toContain('First charge');
+  expect(host.textContent).not.toContain('Due today');
+  expect(host.textContent).not.toContain('Start your 14-day free trial');
+  expect(host.querySelector('[aria-label="Activation blockers"]')?.textContent)
+    .toContain('ENROLLMENT_ACTIVATION_AVAILABLE is false');
+});
+it('opens trial and charge wording only when the gate is explicitly enabled on synthetic config',async()=>{
+  current=enrollmentStatus('payment',3);current.workspace.status='ready';currentConfig={...currentConfig,activation_available:true};
+  await render('',{trialChargeCopyOpen:true});
+  expect(host.querySelector('h1')?.textContent).toBe('Start your 14-day free trial');
+  expect(host.textContent).toContain('First charge');
+  expect(host.textContent).toContain('Your first subscription charge follows the confirmed 14-day trial');
+});
+it('keeps trial and charge wording closed for production config even when the gate prop is true',async()=>{
+  expect(resolveTrialChargeCopyOpen({data_mode:'production'},true)).toBe(false);
+  expect(resolveTrialChargeCopyOpen({data_mode:'synthetic'},false)).toBe(false);
+  expect(resolveTrialChargeCopyOpen({data_mode:'synthetic'},true)).toBe(true);
+  current=enrollmentStatus('payment',3);current.workspace.status='ready';
+  currentConfig={...currentConfig,data_mode:'production',production_qualified:true,clerk_publishable_key:'pk_live_invented',activation_available:true,activation_blockers:[]};
+  await render('',{trialChargeCopyOpen:true});
+  expect(host.querySelector('h1')?.textContent).toBe('Continue setup');
+  expect(host.textContent).not.toContain('First charge');
+  expect(host.textContent).not.toContain('Due today');
+  expect(host.textContent).not.toContain('Your first subscription charge');
+  expect(host.textContent).not.toContain('Start your 14-day free trial');
 });
 it('waits for saved status before reading configuration in progress and explicit recovery',async()=>{
   current=enrollmentStatus('activation_pending',3);current.workspace.status='failed';
@@ -122,9 +153,9 @@ it('explains saved workspace preparation and refreshes into payment without repe
   current={...current,stage:'payment',revision:4,action_required:null,workspace:{...current.workspace,status:'ready'}};
   currentConfig={...currentConfig,activation_available:true};
   await act(async()=>vi.advanceTimersByTimeAsync(15_000));
-  expect(host.querySelector('h1')?.textContent).toBe('Start your 14-day free trial');
+  expect(host.querySelector('h1')?.textContent).toBe('Continue setup');
   expect(api.status).toHaveBeenCalledTimes(2);expect(api.practices).toHaveBeenCalledTimes(2);
-  expect(host.textContent).toContain('First chargeNot started');expect(navigate).not.toHaveBeenCalled();writes.forEach(write=>expect(write).not.toHaveBeenCalled());
+  expect(host.textContent).not.toContain('First charge');expect(navigate).not.toHaveBeenCalled();writes.forEach(write=>expect(write).not.toHaveBeenCalled());
   await act(async()=>vi.advanceTimersByTimeAsync(60_000));expect(api.status).toHaveBeenCalledTimes(2);
 });
 it('keeps mobile actions reachable during a progress read and gives explicit setup confirmation priority',async()=>{
@@ -132,7 +163,7 @@ it('keeps mobile actions reachable during a progress read and gives explicit set
   current=enrollmentStatus('activation_pending',3);current.workspace={status:'provisioning',url:null,organization_id:'org_invented',box_id:'10000000-0000-4000-8000-000000000003',confirmation_available:true};
   const prepare=vi.fn().mockResolvedValue('fresh.scoped.fixture');
   vi.spyOn(api,'confirmWorkspace').mockImplementation(async()=>{current={...current,stage:'payment',revision:4,workspace:{...current.workspace,status:'ready'}};return current;});
-  await act(async()=>root.render(<EnrollmentFlow api={api} identity={id} config={enrollmentConfig()} navigate={navigate} prepareWorkspaceToken={prepare}/>));
+  await act(async()=>root.render(<EnrollmentFlow api={api} identity={id} config={enrollmentConfig()} navigate={navigate} prepareWorkspaceToken={prepare} trialChargeCopyOpen/>));
   let resolve!:(status:EnrollmentStatus)=>void,signal:AbortSignal|undefined;
   vi.mocked(api.status).mockImplementationOnce(async(_identity,abort)=>{signal=abort;return new Promise<EnrollmentStatus>(done=>{resolve=done;});});
   const receipt=button('View agreement receipt');receipt.focus();await act(async()=>vi.advanceTimersByTimeAsync(15_000));

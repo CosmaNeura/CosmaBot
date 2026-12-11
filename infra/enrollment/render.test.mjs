@@ -139,9 +139,114 @@ test('production path render stays dark until production_qualified and never mar
   assert.equal(output['public-env.json'].ENROLLMENT_PRODUCTION_QUALIFIED, 'false');
   assert.equal(output['public-env.json'].ENROLLMENT_STRIPE_ACQUISITION_ENABLED, 'false');
   assert.equal(output['public-env.json'].ENROLLMENT_ACTIVATION_AVAILABLE, 'false');
+  assert.equal('ENROLLMENT_WORKSPACE_ALLOCATION_ENABLED' in output['public-env.json'], false);
   value.qualification.journey_sha256 = '4'.repeat(64);
   value.readiness.enabled = true;
   assert.throws(() => render(value), /production qualification/i);
+});
+
+test('production render output stays byte-for-byte unchanged when allocation is gated', () => {
+  const value = sample();
+  value.environment = 'production';
+  value.app_origin = 'https://app.cosmas.ai';
+  value.api_origin = 'https://enrollment-api.cosmas.ai';
+  value.clerk.issuer = 'https://clerk.cosmas.ai';
+  value.clerk.publishable_key = `pk_live_${Buffer.from('clerk.cosmas.ai$').toString('base64')}`;
+  value.workspace_origins = ['https://11111111-1111-4111-8111-111111111111.workspace.cosmas.ai'];
+  value.readiness = {
+    enabled: false,
+    clerk_methods_verified: false,
+    stripe_integration_enabled: false,
+    stripe_acquisition_enabled: false,
+    commercial_terms_verified: false,
+    activation_available: false,
+    production_qualified: false,
+    provisioning_enabled: true,
+  };
+  const output = render(value);
+  // Pinned from main before ENROLLMENT_WORKSPACE_ALLOCATION_ENABLED existed.
+  // Any key add/remove/reorder or value change fails this assert.
+  assert.equal(JSON.stringify(output), JSON.stringify({
+    'public-env.json': {
+      ENROLLMENT_ENABLED: 'false',
+      ENROLLMENT_CLERK_METHODS_VERIFIED: 'false',
+      ENROLLMENT_STRIPE_INTEGRATION_ENABLED: 'false',
+      ENROLLMENT_STRIPE_ACQUISITION_ENABLED: 'false',
+      ENROLLMENT_COMMERCIAL_TERMS_VERIFIED: 'false',
+      ENROLLMENT_ACTIVATION_AVAILABLE: 'false',
+      ENROLLMENT_PRODUCTION_QUALIFIED: 'false',
+      ENROLLMENT_PROVISIONING_ENABLED: 'true',
+      ENROLLMENT_DATA_MODE: 'production',
+      ENROLLMENT_PUBLIC_APP_ORIGIN: 'https://app.cosmas.ai',
+      ENROLLMENT_ALLOWED_ORIGINS: '["https://app.cosmas.ai"]',
+      ENROLLMENT_ALLOWED_WORKSPACE_ORIGINS: '["https://11111111-1111-4111-8111-111111111111.workspace.cosmas.ai"]',
+      ENROLLMENT_CLERK_PUBLISHABLE_KEY: value.clerk.publishable_key,
+      ENROLLMENT_CLERK_ISSUER: 'https://clerk.cosmas.ai',
+      ENROLLMENT_CLERK_SESSION_POLICY: 'default_session',
+      ENROLLMENT_CLERK_AUTHORIZED_PARTIES: '["https://app.cosmas.ai"]',
+      ENROLLMENT_STRIPE_API_VERSION: '2025-09-30.clover',
+      ENROLLMENT_STRIPE_LIVE_MODE: 'true',
+    },
+    'secret-references.json': { secret_definitions: {}, secret_env: {} },
+    'web-build-env.json': {
+      VITE_ENROLLMENT_ENABLED: 'true',
+      VITE_ENROLLMENT_ACCOUNT_ONLY: 'true',
+      VITE_ENROLLMENT_ACCOUNT_ORIGIN: 'https://app.cosmas.ai',
+      VITE_ENROLLMENT_API_BASE: 'https://enrollment-api.cosmas.ai',
+      VITE_ENROLLMENT_CLERK_ISSUER: 'https://clerk.cosmas.ai',
+      VITE_ENROLLMENT_CLERK_PUBLISHABLE_KEY: value.clerk.publishable_key,
+      VITE_BUILD_SHA: '1'.repeat(40),
+    },
+    'workspace-account-env.json': {
+      'https://11111111-1111-4111-8111-111111111111.workspace.cosmas.ai': {
+        CLERK_ISSUER: 'https://clerk.cosmas.ai',
+        CLERK_JWKS_URL: 'https://clerk.cosmas.ai/.well-known/jwks.json',
+        CLERK_SESSION_POLICY: 'enrollment_default',
+        CLERK_AUDIENCE: '',
+        CLERK_AUTHORIZED_PARTIES: 'https://app.cosmas.ai,https://11111111-1111-4111-8111-111111111111.workspace.cosmas.ai',
+        CORS_ALLOWED_ORIGINS: 'https://11111111-1111-4111-8111-111111111111.workspace.cosmas.ai',
+        WORKSPACE_ENROLLMENT_MANAGED: 'true',
+        WORKSPACE_ENROLLMENT_API_ORIGIN: 'https://enrollment-api.cosmas.ai',
+        WORKSPACE_ENROLLMENT_ORIGIN_ALLOWLIST: 'https://enrollment-api.cosmas.ai,https://app.cosmas.ai',
+        WORKSPACE_ENROLLMENT_ACCOUNT_ORIGIN: 'https://app.cosmas.ai',
+      },
+    },
+    'deployment-contract.json': {
+      version: 1,
+      environment: 'production',
+      source_commit: '1'.repeat(40),
+      image: value.image,
+      application_origin: 'https://app.cosmas.ai',
+      enrollment_api_origin: 'https://enrollment-api.cosmas.ai',
+      api_prefix: '/enrollment/v1',
+      signup_path: '/onboarding',
+      sign_in_path: '/sign-in',
+      pricing: {
+        currency: 'usd', interval: 'month', seat_cents: 30000,
+        max_self_serve_humans: 10, trial_days: 14,
+        paid_roles: 'every_human_user', above_limit: 'negotiated',
+      },
+      qualification: { source_commit: '1'.repeat(40) },
+      startup_command: ['uvicorn', 'cosmas_os.enrollment.api:app', '--host', '0.0.0.0', '--port', '8000'],
+      migration_command: ['python', '-m', 'cosmas_os.enrollment.migration', 'upgrade'],
+      rendered_only: true,
+      deployed: false,
+    },
+  }));
+});
+
+test('staging onboarding host emits workspace allocation only when provisioning is on', () => {
+  const value = sample();
+  value.app_origin = 'https://onboarding.staging.cosmas.ai';
+  value.readiness = { ...value.readiness, provisioning_enabled: false };
+  const closed = render(value)['public-env.json'];
+  assert.equal('ENROLLMENT_WORKSPACE_ALLOCATION_ENABLED' in closed, false);
+  value.readiness.provisioning_enabled = true;
+  const open = render(value)['public-env.json'];
+  assert.equal(open.ENROLLMENT_WORKSPACE_ALLOCATION_ENABLED, 'true');
+  value.app_origin = 'https://staging.cosmas.ai';
+  const otherHost = render(value)['public-env.json'];
+  assert.equal('ENROLLMENT_WORKSPACE_ALLOCATION_ENABLED' in otherHost, false);
 });
 
 test('trial activation cannot precede provisioning or a complete admitted billing contract', () => {

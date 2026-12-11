@@ -34,7 +34,7 @@ type StatusScreenProps = {
 export function StatusScreen({ title, detail, role = "alert", children }: StatusScreenProps) {
   return (
     <main className="shell">
-      <h1 className="brand">Cosmas OS</h1>
+      <h1 className="brand">CosmaBot</h1>
       <section className="panel" role={role}>
         <h2>{title}</h2>
         <p>{detail}</p>
@@ -169,7 +169,7 @@ function OwnerQueue({ bootstrap, clinicName, lede, headerActions, afterQueue }: 
   return (
     <main className="shell">
       <div className="row app-header">
-        <h1 className="brand">Cosmas OS</h1>
+        <h1 className="brand">CosmaBot</h1>
         {headerActions}
       </div>
       <p className="lede">{lede}</p>
@@ -464,7 +464,7 @@ export function ClerkBetaApp({ workspace = false }: { workspace?: boolean }) {
   if (auth.isSignedIn !== true) {
     return (
       <main className="shell">
-        <h1 className="brand">{standalone ? "CosmaBot" : "Cosmas OS"}</h1>
+        <h1 className="brand">CosmaBot</h1>
         <p className="lede">{standalone ? "Sign in to open your practice." : "Sign in with your invited Cosmas Beta Lab account."}</p>
         <BetaSignIn />
       </main>
