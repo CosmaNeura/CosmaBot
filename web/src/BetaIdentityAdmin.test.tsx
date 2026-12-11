@@ -183,6 +183,9 @@ describe("BetaIdentityAdmin", () => {
 
     await act(async () => button(container, "Deactivate").click());
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith(
+      `Deactivate ${member.display_name} in CosmaBot?`,
+    );
     await act(async () => button(container, "Deactivate").click());
     await settle();
 

@@ -99,13 +99,18 @@ it('shows pending activation with no trial dates or unconfirmed Chief access',as
   expect(host.textContent).toContain('First chargeNot started');
 });
 it('keeps trial and charge wording closed by default even on synthetic staging',async()=>{
-  current=enrollmentStatus('activation_pending',3);await render();
-  expect(host.textContent).toContain('Your trial clock has not started');
-  expect(host.textContent).not.toContain('First charge');
-  expect(host.textContent).not.toContain('Due today');
-  expect(host.textContent).not.toContain('Start your 14-day free trial');
-  expect(host.querySelector('[aria-label="Activation blockers"]')?.textContent)
-    .toContain('ENROLLMENT_ACTIVATION_AVAILABLE is false');
+  current=enrollmentStatus('activation_pending',3);currentConfig={...currentConfig,activation_blockers:[]};await render();
+  expect(host.textContent).toContain('Your workspace is being prepared.');
+  expect(host.textContent).toMatch(/Setup/);
+  expect(host.textContent).not.toMatch(/trial|charge|card/i);
+  expect(button('Continue securely with Stripe')).toBeUndefined();
+});
+it('holds the Stripe checkout button closed when the gate is closed even if activation is available',async()=>{
+  current=enrollmentStatus('payment',3);current.workspace.status='ready';
+  currentConfig={...currentConfig,activation_available:true,activation_blockers:[]};
+  await render();
+  expect(button('Continue securely with Stripe')).toBeUndefined();
+  expect(host.textContent).not.toMatch(/trial|charge|card/i);
 });
 it('opens trial and charge wording only when the gate is explicitly enabled on synthetic config',async()=>{
   current=enrollmentStatus('payment',3);current.workspace.status='ready';currentConfig={...currentConfig,activation_available:true};
@@ -113,19 +118,21 @@ it('opens trial and charge wording only when the gate is explicitly enabled on s
   expect(host.querySelector('h1')?.textContent).toBe('Start your 14-day free trial');
   expect(host.textContent).toContain('First charge');
   expect(host.textContent).toContain('Your first subscription charge follows the confirmed 14-day trial');
+  expect(button('Continue securely with Stripe')?.disabled).toBe(false);
 });
-it('keeps trial and charge wording closed for production config even when the gate prop is true',async()=>{
+it('keeps trial and charge wording closed for production, disabled, and omitted data modes even when the gate prop is true',async()=>{
   expect(resolveTrialChargeCopyOpen({data_mode:'production'},true)).toBe(false);
+  expect(resolveTrialChargeCopyOpen({data_mode:'disabled'},true)).toBe(false);
+  expect(resolveTrialChargeCopyOpen({data_mode:undefined},true)).toBe(false);
+  expect(resolveTrialChargeCopyOpen({},true)).toBe(false);
   expect(resolveTrialChargeCopyOpen({data_mode:'synthetic'},false)).toBe(false);
   expect(resolveTrialChargeCopyOpen({data_mode:'synthetic'},true)).toBe(true);
   current=enrollmentStatus('payment',3);current.workspace.status='ready';
   currentConfig={...currentConfig,data_mode:'production',production_qualified:true,clerk_publishable_key:'pk_live_invented',activation_available:true,activation_blockers:[]};
   await render('',{trialChargeCopyOpen:true});
   expect(host.querySelector('h1')?.textContent).toBe('Continue setup');
-  expect(host.textContent).not.toContain('First charge');
-  expect(host.textContent).not.toContain('Due today');
-  expect(host.textContent).not.toContain('Your first subscription charge');
-  expect(host.textContent).not.toContain('Start your 14-day free trial');
+  expect(button('Continue securely with Stripe')).toBeUndefined();
+  expect(host.textContent).not.toMatch(/trial|charge|card/i);
 });
 it('waits for saved status before reading configuration in progress and explicit recovery',async()=>{
   current=enrollmentStatus('activation_pending',3);current.workspace.status='failed';
@@ -234,7 +241,7 @@ it('refreshes strict same-origin availability and enables payment after reopenin
     return new Response(JSON.stringify(currentConfig),{headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
   });vi.stubGlobal('fetch',requests);
   const checkout=vi.spyOn(api,'checkout').mockImplementation(async()=>({status:'open',url:'https://checkout.stripe.com/c/pay/invented',enrollment:current}));
-  await render();expect(button('Continue securely with Stripe').disabled).toBe(true);expect(host.textContent).not.toContain('A card is required.');
+  await render('',{trialChargeCopyOpen:true});expect(button('Continue securely with Stripe').disabled).toBe(true);expect(host.textContent).not.toContain('A card is required.');
   currentConfig={...currentConfig,activation_available:true};await act(async()=>vi.advanceTimersByTimeAsync(15_000));
   expect(button('Continue securely with Stripe').disabled).toBe(false);expect(checkout).not.toHaveBeenCalled();expect(navigate).not.toHaveBeenCalled();
   expect(requests).toHaveBeenCalledTimes(2);await click('Continue securely with Stripe');
@@ -242,7 +249,7 @@ it('refreshes strict same-origin availability and enables payment after reopenin
 });
 it('rechecks availability before explicit checkout and preserves saved setup when the server closes it',async()=>{
   current=enrollmentStatus('payment',4);current.workspace={...enrollmentStatus('ready',4).workspace,url:null,confirmation_available:true};currentConfig={...currentConfig,activation_available:true};
-  const checkout=vi.spyOn(api,'checkout');await render();expect(button('Continue securely with Stripe').disabled).toBe(false);
+  const checkout=vi.spyOn(api,'checkout');await render('',{trialChargeCopyOpen:true});expect(button('Continue securely with Stripe').disabled).toBe(false);
   currentConfig={...currentConfig,activation_available:false};await click('Continue securely with Stripe');
   expect(checkout).not.toHaveBeenCalled();expect(navigate).not.toHaveBeenCalled();expect(button('Continue securely with Stripe').disabled).toBe(true);
   expect(host.textContent).toContain('Trial activation is not available yet.');expect(button('Retry the same submission')).toBeUndefined();
@@ -252,7 +259,7 @@ it.each([
   ['payment',true,false],['payment',false,true],['finishing_setup',true,false],['finishing_setup',false,true],
 ] as const)('holds %s checkout when billing=%s and activation=%s',async(stage,billing,activation)=>{
   current=enrollmentStatus(stage,4);current.workspace={...enrollmentStatus('ready',4).workspace,url:null,confirmation_available:true};if(stage==='finishing_setup')current.billing.status='pending';
-  currentConfig={...currentConfig,billing_configured:billing,activation_available:activation,checkout_recovery_available:activation};const checkout=vi.spyOn(api,'checkout');await render();
+  currentConfig={...currentConfig,billing_configured:billing,activation_available:activation,checkout_recovery_available:activation};const checkout=vi.spyOn(api,'checkout');await render('',{trialChargeCopyOpen:true});
   const label=stage==='payment'?'Continue securely with Stripe':'Resume secure checkout';expect(button(label).disabled).toBe(true);
   await click(label);expect(checkout).not.toHaveBeenCalled();expect(navigate).not.toHaveBeenCalled();expect(host.textContent).toContain('Trial activation is not available yet.');
 });
@@ -260,14 +267,14 @@ it('rejects a config response from another origin and keeps saved setup closed f
   vi.useFakeTimers();vi.spyOn(document,'visibilityState','get').mockReturnValue('visible');
   current=enrollmentStatus('payment',4);current.workspace={...enrollmentStatus('ready',4).workspace,url:null,confirmation_available:true};vi.mocked(api.config).mockRestore();
   const response=()=>new Response(JSON.stringify(currentConfig),{headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
-  const requests=vi.fn(async()=>response());vi.stubGlobal('fetch',requests);await render();currentConfig={...currentConfig,activation_available:true};
+  const requests=vi.fn(async()=>response());vi.stubGlobal('fetch',requests);await render('',{trialChargeCopyOpen:true});currentConfig={...currentConfig,activation_available:true};
   requests.mockImplementationOnce(async()=>{const value=response();Object.defineProperty(value,'url',{value:'https://other.example.invalid/enrollment/v1/config'});return value;});
   await act(async()=>vi.advanceTimersByTimeAsync(15_000));expect(button('Continue securely with Stripe').disabled).toBe(true);expect(host.querySelector('[role="alert"]')).not.toBeNull();
   expect(button('View agreement receipt')).toBeDefined();expect(navigate).not.toHaveBeenCalled();
 });
 it.each(['Clerk key','approved origins','origin policy','BAA'])('rejects a refreshed %s change without opening payment or repeating onboarding',async change=>{
   vi.useFakeTimers();vi.spyOn(document,'visibilityState','get').mockReturnValue('visible');
-  current=enrollmentStatus('payment',4);current.workspace={...enrollmentStatus('ready',4).workspace,url:null,confirmation_available:true};const checkout=vi.spyOn(api,'checkout');await render();
+  current=enrollmentStatus('payment',4);current.workspace={...enrollmentStatus('ready',4).workspace,url:null,confirmation_available:true};const checkout=vi.spyOn(api,'checkout');await render('',{trialChargeCopyOpen:true});
   currentConfig={...currentConfig,activation_available:true};
   if(change==='Clerk key')currentConfig={...currentConfig,clerk_publishable_key:'pk_test_other'};
   if(change==='approved origins')currentConfig={...currentConfig,allowed_workspace_origins:[...currentConfig.allowed_workspace_origins,'https://other.example.invalid']};
@@ -284,13 +291,13 @@ it('keeps failed preparation after billing recovery and reads independent provis
   const prepare=vi.fn().mockResolvedValue('fresh.scoped.fixture');
   const recover=vi.spyOn(api,'recover').mockImplementation(async()=>structuredClone(current));
   const confirm=vi.spyOn(api,'confirmWorkspace').mockImplementation(async()=>{current={...current,revision:6,stage:'payment',action_required:null,workspace:{...current.workspace,status:'ready'}};return current;});
-  await act(async()=>root.render(<EnrollmentFlow api={api} identity={id} config={currentConfig} navigate={navigate} prepareWorkspaceToken={prepare}/>));
+  await act(async()=>root.render(<EnrollmentFlow api={api} identity={id} config={currentConfig} navigate={navigate} prepareWorkspaceToken={prepare} trialChargeCopyOpen/>));
   expect(host.textContent).toContain('workspace preparation could not finish');expect(button('Continue setup')).toBeUndefined();
   await click('Check setup and payment');expect(button('Continue setup')).toBeUndefined();expect(prepare).not.toHaveBeenCalled();expect(confirm).not.toHaveBeenCalled();
   expect(current.workspace.status).toBe('failed');expect(host.textContent).toContain('workspace preparation could not finish');
   // A separate private provisioner resumes work. Returning to saved setup observes it by GET.
   current={...current,revision:4,workspace:{...current.workspace,status:'provisioning'}};
-  await act(async()=>root.render(<EnrollmentFlow key="returned" api={api} identity={id} config={currentConfig} navigate={navigate} prepareWorkspaceToken={prepare}/>));
+  await act(async()=>root.render(<EnrollmentFlow key="returned" api={api} identity={id} config={currentConfig} navigate={navigate} prepareWorkspaceToken={prepare} trialChargeCopyOpen/>));
   expect(recover).toHaveBeenCalledOnce();expect(button('Continue setup')).toBeUndefined();expect(host.textContent).toContain('Your workspace is being prepared.');
   current={...current,revision:5,workspace:{...current.workspace,confirmation_available:true}};
   await act(async()=>vi.advanceTimersByTimeAsync(15_000));expect(button('Continue setup').disabled).toBe(false);expect(current.workspace.url).toBeNull();expect(confirm).not.toHaveBeenCalled();
@@ -300,12 +307,12 @@ it('keeps failed preparation after billing recovery and reads independent provis
 });
 it('rechecks saved-checkout recovery before a resume and stops when recovery itself is closed',async()=>{
   current=enrollmentStatus('finishing_setup',4);current.billing.status='pending';current.workspace={...enrollmentStatus('ready',4).workspace,url:null,confirmation_available:true};currentConfig={...currentConfig,activation_available:false,checkout_recovery_available:true};
-  const checkout=vi.spyOn(api,'checkout');await render();expect(button('Resume secure checkout').disabled).toBe(false);
+  const checkout=vi.spyOn(api,'checkout');await render('',{trialChargeCopyOpen:true});expect(button('Resume secure checkout').disabled).toBe(false);
   currentConfig={...currentConfig,checkout_recovery_available:false};await click('Resume secure checkout');
   expect(checkout).not.toHaveBeenCalled();expect(navigate).not.toHaveBeenCalled();expect(button('Resume secure checkout').disabled).toBe(true);expect(button('Retry the same submission')).toBeUndefined();
 });
 it.each(['payment','finishing_setup'] as const)('does not use checkout recovery availability for new or nonpending %s enrollment',async stage=>{
-  current=enrollmentStatus(stage,4);currentConfig={...currentConfig,activation_available:false,checkout_recovery_available:true};const checkout=vi.spyOn(api,'checkout');await render();
+  current=enrollmentStatus(stage,4);currentConfig={...currentConfig,activation_available:false,checkout_recovery_available:true};const checkout=vi.spyOn(api,'checkout');await render('',{trialChargeCopyOpen:true});
   expect(button('Resume secure checkout')).toBeUndefined();if(stage==='payment')expect(button('Continue securely with Stripe').disabled).toBe(true);
   expect(checkout).not.toHaveBeenCalled();expect(navigate).not.toHaveBeenCalled();
 });
@@ -392,7 +399,7 @@ it('lets the accepted owner continue prebilling setup through the existing confi
   await click('Continue setup');expect(posted).toHaveBeenCalledOnce();expect(button('Continue setup')).toBeDefined();
   expect(button('Continue securely with Stripe')).toBeUndefined();expect(button('Open Chief')).toBeUndefined();
   await click('Continue setup');expect(posted).toHaveBeenCalledTimes(2);expect(prepare).toHaveBeenCalledTimes(2);
-  expect(button('Continue setup')).toBeUndefined();expect(button('Continue securely with Stripe').disabled).toBe(true);
+  expect(button('Continue setup')).toBeUndefined();expect(button('Continue securely with Stripe')).toBeUndefined();
   expect(button('Open Chief')).toBeUndefined();expect(current.billing.status).toBe('none');expect(current.billing.trial_ends_at).toBeNull();
   expect(navigate).not.toHaveBeenCalled();expect(localStorage.length).toBe(0);expect(sessionStorage.length).toBe(0);
 });

@@ -42,7 +42,7 @@ it("mounts Clerk SignIn with signup closed and transferable signup off", async (
   expect(host.textContent).toContain("Clerk sign in");
   expect(host.textContent).not.toMatch(/sign up|create account/i);
   expect(host.textContent).toContain("CosmaBot does not offer open signup");
-  expect(host.textContent).not.toContain("Cosmas OS");
+  expect(host.querySelector(".beta-sign-in-help")?.textContent).toMatch(/CosmaBot does not offer open signup/);
 });
 
 it("keeps invite-only SignIn rules exactly and omits the onboarding cross-link when env is unset", async () => {
