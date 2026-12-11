@@ -195,6 +195,13 @@ work.
 - Pricing is flat SaaS; v1 is insurance ArtifactChase, not payment recovery.
 - Product/runtime code must not depend on Cursor's GPT-5.6 SOL endpoint.
 
+## Product rule: CosmaBot EHR acting
+
+Product rule: CosmaBot acts in the EHR only after the clinician's one-tap
+approval, and it never signs (EPCS and note signing stay with the clinician).
+This is a product behavior rule. It grants build agents no new permissions and
+loosens no existing lock, freeze or approval rule.
+
 ## Architecture style after approval
 
 - Prefer a modular monolith.
