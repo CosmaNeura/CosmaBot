@@ -41,7 +41,30 @@ it("mounts Clerk SignIn with signup closed and transferable signup off", async (
   });
   expect(host.textContent).toContain("Clerk sign in");
   expect(host.textContent).not.toMatch(/sign up|create account/i);
-  expect(host.textContent).toContain("does not offer open signup");
+  expect(host.textContent).toContain("CosmaBot does not offer open signup");
+  expect(host.querySelector(".beta-sign-in-help")?.textContent).toMatch(/CosmaBot does not offer open signup/);
+});
+
+it("keeps invite-only SignIn rules exactly and omits the onboarding cross-link when env is unset", async () => {
+  vi.stubEnv("VITE_ENROLLMENT_ACCOUNT_ORIGIN", undefined);
+  await act(async () => root.render(<BetaSignIn />));
+  expect(signInProps).toHaveLength(1);
+  expect(signInProps[0]).toEqual({
+    routing: "hash",
+    withSignUp: false,
+    transferable: false,
+  });
+  expect(host.querySelector("a.beta-onboarding-link")).toBeNull();
+  expect(host.querySelector('[data-testid="clerk-sign-in-mock"]')).toBeTruthy();
+});
+
+it("adds the practice-setup cross-link only when VITE_ENROLLMENT_ACCOUNT_ORIGIN is an exact https origin", async () => {
+  vi.stubEnv("VITE_ENROLLMENT_ACCOUNT_ORIGIN", "https://onboarding.staging.cosmas.ai");
+  await act(async () => root.render(<BetaSignIn />));
+  expect(signInProps[0]).toMatchObject({ withSignUp: false, transferable: false });
+  const link = host.querySelector<HTMLAnchorElement>("a.beta-onboarding-link");
+  expect(link?.getAttribute("href")).toBe("https://onboarding.staging.cosmas.ai/onboarding");
+  expect(link?.textContent).toBe("Practice account setup");
 });
 
 it("Forgot password jumps into Clerk hash reset without opening signup", async () => {

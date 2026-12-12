@@ -71,7 +71,7 @@ export function BetaIdentityAdmin({ identity }: { identity: BetaIdentity }) {
       !window.confirm(
         operation === "transfer"
           ? `Transfer ownership to ${member.display_name}? You will immediately lose owner access.`
-          : `Deactivate ${member.display_name} in Cosmas OS?`,
+          : `Deactivate ${member.display_name} in CosmaBot?`,
       )
     ) {
       return;

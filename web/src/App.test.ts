@@ -1,8 +1,25 @@
 import { StrictMode, act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App, resolveRuntimeMode } from "./App";
+import { App, BlockedRuntime, ClerkBetaApp, StatusScreen, resolveRuntimeMode } from "./App";
 import { api, type QueueItem } from "./api";
+
+const clerkAuth = vi.hoisted(() => ({
+  isLoaded: true,
+  isSignedIn: false as boolean | undefined,
+  userId: null as string | null,
+  sessionId: null as string | null,
+  orgId: null as string | null,
+  getToken: vi.fn(),
+}));
+vi.mock("@clerk/react", () => ({
+  useAuth: () => clerkAuth,
+  useClerk: () => ({}),
+  useUser: () => ({ isLoaded: true, user: null }),
+  OrganizationSwitcher: () => null,
+  UserButton: () => null,
+  SignIn: () => createElement("div", { "data-testid": "clerk-sign-in-mock" }, "Clerk sign in"),
+}));
 
 const seed = {
   box_id: "00000000-0000-4000-8000-000000000001",
@@ -43,6 +60,12 @@ describe("owner queue", () => {
 
   beforeEach(() => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    clerkAuth.isLoaded = true;
+    clerkAuth.isSignedIn = false;
+    clerkAuth.userId = null;
+    clerkAuth.sessionId = null;
+    clerkAuth.orgId = null;
+    clerkAuth.getToken.mockReset();
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -77,6 +100,30 @@ describe("owner queue", () => {
     expect(requestHeaders(fetchMock, 1).has("Authorization")).toBe(false);
     expect(container.textContent).toContain("Northside Synth Clinic");
     expect(container.textContent).toContain("pending approval");
+    expect(container.querySelector("h1.brand")?.textContent).toBe("CosmaBot");
+  });
+
+  it("renders the CosmaBot brand on StatusScreen and blocked beta runtime", async () => {
+    await act(async () => {
+      root.render(createElement(StatusScreen, { title: "Invented title", detail: "Invented detail" }));
+    });
+    expect(container.querySelector("h1.brand")?.textContent).toBe("CosmaBot");
+    await act(async () => {
+      root.render(createElement(BlockedRuntime, { mode: "early_adopter_beta" }));
+    });
+    expect(container.querySelector("h1.brand")?.textContent).toBe("CosmaBot");
+    expect(container.textContent).toContain("Beta login is not configured");
+  });
+
+  it("renders the CosmaBot brand on signed-out ClerkBetaApp", async () => {
+    clerkAuth.isLoaded = true;
+    clerkAuth.isSignedIn = false;
+    await act(async () => {
+      root.render(createElement(ClerkBetaApp));
+    });
+    expect(container.querySelector("h1.brand")?.textContent).toBe("CosmaBot");
+    expect(container.textContent).toContain("Sign in with your invited Cosmas Beta Lab account.");
+    expect(container.querySelector('[data-testid="clerk-sign-in-mock"]')).toBeTruthy();
   });
 
   it("binds approval to the revision displayed to the human", async () => {
