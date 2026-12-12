@@ -1,0 +1,9 @@
+{
+  "name": "com.cosmasos.desktop.runtime_host.loopback",
+  "description": "CosmaBot native-messaging runtime host — loopback and unit-test only. Not registered for live installs; pairing stays off by default.",
+  "path": "../entry.mjs",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://cccccccccccccccccccccccccccccccc/"
+  ]
+}
