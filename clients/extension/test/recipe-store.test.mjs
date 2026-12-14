@@ -158,6 +158,13 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   // "for" is in the allowlist vocabulary (fixture sentence); names still collapse to [TEXT].
   assert.equal(stripPageText('Open chart for Smith, John'), `${PLACEHOLDERS.text} chart for ${PLACEHOLDERS.text}`);
   assert.equal(stripPageText('Patient: Jane'), `Patient: ${PLACEHOLDERS.text}`);
+  // Punctuation-glued names: final letter/digit-run guard fails the whole string.
+  assert.equal(stripPageText('Patient:Smith'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('(smith)'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('[Smith]'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('"Smith"'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('@jsmith'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('Smith,John'), PLACEHOLDERS.text);
   assert.equal(stripPageText('03/05/80'), PLACEHOLDERS.text);
   assert.match(stripPageText('Seen 01/02/1990'), new RegExp(PLACEHOLDERS.date.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('DOB 01/02/1990'), new RegExp(PLACEHOLDERS.date.replace(/[[\]]/g, '\\$&')));
@@ -170,7 +177,9 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.equal(stripPageText('Visit 12'), `Visit ${PLACEHOLDERS.text}`);
   assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input[name="q"]');
   assert.equal(sanitizeCssLocator('button#search-btn'), 'button');
-  assert.equal(sanitizeCssLocator('div[contenteditable="true"]'), 'div');
+  // Disallowed attrs leave quotes/brackets → null (do not split on ">" inside quotes).
+  assert.equal(sanitizeCssLocator('div[contenteditable="true"]'), null);
+  assert.equal(sanitizeCssLocator('a[aria-label="Chart > John Smith"]'), null);
   assert.equal(sanitizeCssLocator('#only-id'), null);
 });
 

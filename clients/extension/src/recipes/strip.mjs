@@ -111,6 +111,18 @@ function defaultDenyWords(text) {
   return out.join('').replace(/\s+/g, ' ').trim();
 }
 
+const PLACEHOLDER_STRIP_RE = /\[(?:NAME|DATE|MRN|PHONE|EMAIL|ADDRESS|DIGITS|TEXT)\]/g;
+
+/** After redaction: any leftover letter/digit run outside the allowlist fails the whole string. */
+function finalWordRunGuard(text) {
+  const remainder = String(text).replace(PLACEHOLDER_STRIP_RE, ' ');
+  const runs = remainder.match(/[\p{L}\p{N}]+/gu) || [];
+  for (const run of runs) {
+    if (!isAllowlistedWord(run)) return PLACEHOLDERS.text;
+  }
+  return text;
+}
+
 /** Replace patient-looking spans in page text. Default-deny at word level. */
 export function stripPageText(text) {
   if (text == null) return null;
@@ -129,32 +141,45 @@ export function stripPageText(text) {
     isAllowlistedLabel(match) ? match : PLACEHOLDERS.name
   ));
   out = defaultDenyWords(out);
-  return out;
+  return finalWordRunGuard(out);
 }
+
+const ALLOWED_ATTR_RE = /\[(name|type|role)\s*=\s*["'][a-z][a-z0-9_-]{0,40}["']\s*\]/gi;
 
 /**
  * Keep only tag names, `>`, `:nth-of-type(n)`, and [name|type|role="ident"].
  * Drop #ids and other attribute selectors. Null if nothing remains.
+ * Rejects selectors whose quotes/brackets are not confined to allowed attrs
+ * (so `>` inside quoted values cannot fake a combinator).
  */
 export function sanitizeCssLocator(css) {
   if (css == null) return null;
   const raw = String(css).trim();
   if (!raw) return null;
 
-  const segments = raw.split(/\s*>\s*/);
+  const savedAttrs = [];
+  const withoutAttrs = raw.replace(ALLOWED_ATTR_RE, (match) => {
+    const token = `\0ATTR${savedAttrs.length}\0`;
+    savedAttrs.push(match);
+    return token;
+  });
+  if (/["'\[\]]/.test(withoutAttrs)) return null;
+
+  const segments = withoutAttrs.split(/\s*>\s*/);
   const cleaned = [];
   for (const segment of segments) {
-    const tagMatch = segment.match(/^([a-z][a-z0-9-]{0,40})/i);
+    const restored = segment.replace(/\0ATTR(\d+)\0/g, (_, idx) => savedAttrs[Number(idx)] || '');
+    const tagMatch = restored.match(/^([a-z][a-z0-9-]{0,40})/i);
     if (!tagMatch) continue;
     let piece = tagMatch[1].toLowerCase();
     if (!TAG_RE.test(piece)) continue;
 
-    const nth = segment.match(/:nth-of-type\((\d+)\)/i);
+    const nth = restored.match(/:nth-of-type\((\d+)\)/i);
     if (nth) piece += `:nth-of-type(${nth[1]})`;
 
     for (const attr of ['name', 'type', 'role']) {
       const attrRe = new RegExp(`\\[\\s*${attr}\\s*=\\s*["']([^"']+)["']\\s*\\]`, 'i');
-      const found = segment.match(attrRe);
+      const found = restored.match(attrRe);
       if (!found) continue;
       const ident = found[1].toLowerCase();
       if (!IDENT_RE.test(ident)) continue;
