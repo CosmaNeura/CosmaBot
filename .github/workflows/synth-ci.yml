@@ -496,11 +496,170 @@ jobs:
           cd web
           corepack pnpm exec vitest run src/EnrollmentServerJourney.test.tsx --maxWorkers=1
 
+  # Platform-neutral desktop recorder + ubuntu-passing desktop *.test.mjs.
+  # Mac-only vitest (workspace-capture-host.test.ts, recording-operational.test.ts)
+  # stays local until #409 runs on MacStadium Cursor worker mac-studio (by 26 Nov 2026).
+  desktop-recorder:
+    name: desktop-recorder-neutral
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Enable pnpm
+        run: corepack enable
+      - name: Install
+        run: ./scripts/install-client-deps.sh
+      - name: Platform-neutral desktop recorder and ubuntu node suites
+        run: |
+          set -euo pipefail
+          INCLUDED_VITEST=(
+            clients/desktop/recorder/native-provider-presentation-cleanup.test.ts
+            clients/desktop/recorder/native-continuation.test.ts
+            clients/desktop/recorder/continuous-capture.test.ts
+            clients/desktop/recorder/durable-queue-store.test.ts
+            clients/desktop/recorder/audio-retention.test.ts
+          )
+          EXCLUDED_VITEST=(
+            clients/desktop/recorder/workspace-capture-host.test.ts # Mac-only; see #409
+            clients/desktop/recorder/recording-operational.test.ts # Mac-only; see #409
+          )
+          INCLUDED_NODE=(
+            clients/desktop/api-proxy.test.mjs
+            clients/desktop/auth-helper-client.test.mjs
+            clients/desktop/auth-ipc.test.mjs
+            clients/desktop/auth-session.test.mjs
+            clients/desktop/capture-content-security.test.mjs
+            clients/desktop/close-protection.electron.test.mjs
+            clients/desktop/close-protection.test.mjs
+            clients/desktop/connector-api-routes.agent-research.test.mjs
+            clients/desktop/connector-api-routes.conversations.test.mjs
+            clients/desktop/connector-api-routes.ehr-read.test.mjs
+            clients/desktop/connector-api-routes.google-message.test.mjs
+            clients/desktop/connector-api-routes.microsoft-calendar.test.mjs
+            clients/desktop/connector-api-routes.microsoft-message.test.mjs
+            clients/desktop/connector-api-routes.scheduling-patient.test.mjs
+            clients/desktop/connector-auth-http.test.mjs
+            clients/desktop/connector-auth-proxy.test.mjs
+            clients/desktop/connector-catalog-v2.test.mjs
+            clients/desktop/core-connection-auth-proxy.test.mjs
+            clients/desktop/core-record-auth-proxy.test.mjs
+            clients/desktop/cosmaneura-navigation-dom.test.mjs
+            clients/desktop/cosmaneura-navigation.test.mjs
+            clients/desktop/desktop-update-guidance.test.mjs
+            clients/desktop/finance-setup-auth-http.test.mjs
+            clients/desktop/finance-setup-auth-proxy.test.mjs
+            clients/desktop/google-navigation.test.mjs
+            clients/desktop/handoff-review-auth-proxy.test.mjs
+            clients/desktop/hosted-auth-http.test.mjs
+            clients/desktop/inbox-auth-proxy.test.mjs
+            clients/desktop/installation-state.test.mjs
+            clients/desktop/local-auth-http.test.mjs
+            clients/desktop/membership-auth-http.test.mjs
+            clients/desktop/membership-auth-proxy.test.mjs
+            clients/desktop/membership-retirement-auth-http.test.mjs
+            clients/desktop/membership-retirement-auth-proxy.test.mjs
+            clients/desktop/membership-saved-evidence-auth-http.test.mjs
+            clients/desktop/membership-saved-evidence-auth-proxy.test.mjs
+            clients/desktop/microphone-permissions.test.mjs
+            clients/desktop/microsoft-navigation.test.mjs
+            clients/desktop/model-activity-auth-proxy.test.mjs
+            clients/desktop/native-identity-config.test.mjs
+            clients/desktop/practice-access-proxy.test.mjs
+            clients/desktop/practice-https-wire.test.mjs
+            clients/desktop/practice-infos-config.test.mjs
+            clients/desktop/practice-ipc.test.mjs
+            clients/desktop/practice-session.test.mjs
+            clients/desktop/research-routes.test.mjs
+            clients/desktop/routine-run-auth-proxy.test.mjs
+            clients/desktop/scheduling-navigation.test.mjs
+            clients/desktop/scribe-source-requests.test.mjs
+            clients/desktop/sign-in-presentation.test.mjs
+            clients/desktop/startup-recovery.test.mjs
+            clients/desktop/team-contract-v5.test.mjs
+            clients/desktop/vendor-setup-auth-http.test.mjs
+            clients/desktop/vendor-setup-auth-proxy.test.mjs
+            clients/desktop/workspace-auth-proxy.test.mjs
+            clients/desktop/workspace-lifecycle.test.mjs
+            clients/desktop/workspace-protocol.test.mjs
+          )
+          EXCLUDED_NODE=(
+            # Hard-coded /private/tmp mkdtemp path fails on Linux; #410
+            clients/desktop/auth-access-store.test.mjs
+            # Product assert drift vs connector Google Calendar contract (not OS); #408
+            clients/desktop/connector-api-routes.google-calendar.test.mjs
+            # Requires COSMAS_DESKTOP_COMPOSED composed app directory; #410
+            clients/desktop/reused-boundary.test.mjs
+            # Native session unavailable on Linux (1 of 3 cases); #410
+            clients/desktop/spawn-auth-helper.test.mjs
+          )
+
+          for path in "${INCLUDED_VITEST[@]}" "${EXCLUDED_VITEST[@]}" "${INCLUDED_NODE[@]}" "${EXCLUDED_NODE[@]}"; do
+            if [[ ! -f "$path" ]]; then
+              echo "listed path is not a regular file: $path" >&2
+              exit 1
+            fi
+          done
+
+          mapfile -t on_disk < <(printf '%s\n' clients/desktop/recorder/*.test.ts | LC_ALL=C sort)
+          mapfile -t expected < <(printf '%s\n' "${INCLUDED_VITEST[@]}" "${EXCLUDED_VITEST[@]}" | LC_ALL=C sort)
+          if [[ "${#on_disk[@]}" -ne "${#expected[@]}" ]]; then
+            echo "clients/desktop/recorder/*.test.ts count ${#on_disk[@]} != INCLUDED_VITEST+EXCLUDED_VITEST ${#expected[@]}" >&2
+            printf 'on_disk:\n'; printf '  %s\n' "${on_disk[@]}"
+            printf 'expected:\n'; printf '  %s\n' "${expected[@]}"
+            exit 1
+          fi
+          for i in "${!on_disk[@]}"; do
+            if [[ "${on_disk[$i]}" != "${expected[$i]}" ]]; then
+              echo "clients/desktop/recorder/*.test.ts inventory drift at index $i:" >&2
+              echo "  on_disk=${on_disk[$i]}" >&2
+              echo "  expected=${expected[$i]}" >&2
+              exit 1
+            fi
+          done
+
+          mapfile -t on_disk < <(printf '%s\n' clients/desktop/*.test.mjs | LC_ALL=C sort)
+          mapfile -t expected < <(printf '%s\n' "${INCLUDED_NODE[@]}" "${EXCLUDED_NODE[@]}" | LC_ALL=C sort)
+          if [[ "${#on_disk[@]}" -ne "${#expected[@]}" ]]; then
+            echo "clients/desktop/*.test.mjs count ${#on_disk[@]} != INCLUDED_NODE+EXCLUDED_NODE ${#expected[@]}" >&2
+            printf 'on_disk:\n'; printf '  %s\n' "${on_disk[@]}"
+            printf 'expected:\n'; printf '  %s\n' "${expected[@]}"
+            exit 1
+          fi
+          for i in "${!on_disk[@]}"; do
+            if [[ "${on_disk[$i]}" != "${expected[$i]}" ]]; then
+              echo "clients/desktop/*.test.mjs inventory drift at index $i:" >&2
+              echo "  on_disk=${on_disk[$i]}" >&2
+              echo "  expected=${expected[$i]}" >&2
+              exit 1
+            fi
+          done
+
+          clients/capture/node_modules/.bin/vitest run --root clients/desktop \
+            "${INCLUDED_VITEST[@]#clients/desktop/}"
+          node --test "${INCLUDED_NODE[@]}"
+
+  # Lab-only local-model router (developer tool under lab/). Not shipped product.
+  lab-local-model-router:
+    name: lab-local-model-router
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Lab local-model-router pytest
+        working-directory: lab/local-model-router
+        run: uv run --no-project --with pytest --with pyyaml python -m pytest -q
+
   synth-gate:
     name: synth-ci-gate
     runs-on: ubuntu-24.04
     if: always()
-    needs: [ci-mode, python-quality, python-tests, web, container-image, beta-infra-static, enrollment-journey]
+    needs: [ci-mode, python-quality, python-tests, web, container-image, beta-infra-static, enrollment-journey, desktop-recorder, lab-local-model-router]
     steps:
       - name: Require every needed job succeeded
         env:
@@ -535,5 +694,5 @@ jobs:
           PY
       - name: Confirm all synth gates passed
         run: |
-          echo "python-quality, python-tests, web, container-image, beta-infra-static, enrollment-journey all green"
+          echo "python-quality, python-tests, web, container-image, beta-infra-static, enrollment-journey, desktop-recorder, lab-local-model-router all green"
           echo "No production secrets used. No deploy performed."
