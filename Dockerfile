@@ -4,19 +4,34 @@ FROM python:3.13-slim@sha256:d0a9e379c0c588befb0e427db17ca9731751d281f32c6cb1a90
 # libpcre2 pin from the prior base refresh.
 # zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1 closes CVE-2026-76844 and
 # CVE-2026-85091 (DSA-6613-1) on Debian trixie.
+# libzstd1 1.5.7+dfsg-1+deb13u1 closes CVE-2026-124851 on Debian trixie
+# (trixie-security); newest python:3.13-slim still ships 1.5.7+dfsg-1.
+# openssl 3.5.10-1~deb13u1 closes CVE-2026-107494 and CVE-2026-124709
+# (libssl3t64 / openssl / openssl-provider-legacy); pinned base still
+# ships 3.5.7-1~deb13u3.
+# libc6 / libc-bin 2.41-12+deb13u6 closes CVE-2026-136270 on Debian trixie
+# (trixie-security); pinned base still ships 2.41-12+deb13u4.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         apt=3.0.4 \
         libapt-pkg7.0=3.0.4 \
         libpcre2-8-0=10.46-1~deb13u3 \
         zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
+        libssl3t64=3.5.10-1~deb13u1 \
+        openssl=3.5.10-1~deb13u1 \
+        openssl-provider-legacy=3.5.10-1~deb13u1 \
+        libc6=2.41-12+deb13u6 \
+        libc-bin=2.41-12+deb13u6 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/src \
     PATH=/app/.venv/bin:$PATH \
-    COSMAS_ENV=synth_os
+    COSMAS_ENV=synth_os \
+    AUTH_MODE=clerk_jwt \
+    SYNTH_SEED=false
 COPY pyproject.toml uv.lock README.md ./
 RUN printf '%s\n' 'uv==0.12.5 --hash=sha256:3e195ccf1ed60c8bb24a6447ce306441a4181d54b602407e09bc56e963911c15' >/tmp/uv-bootstrap.lock \
     && python -m pip install --no-cache-dir --require-hashes --only-binary=:all: --requirement /tmp/uv-bootstrap.lock \

@@ -11,20 +11,27 @@ type Operation = { key:string;revision:number;replayable?:boolean;run:(key:strin
 type OperationResult = { enrollment:EnrollmentStatus;available?:EnrollmentPractices;config?:EnrollmentConfig;url?:string|null;invitation?:EnrollmentInvitation;invitationPurpose?:'team'|'signer';joined?:boolean };
 type Errors = Record<string,string>;
 const emptyPractice:PracticeDraft = {legal_name:'',display_name:'',address_line1:'',address_line2:'',city:'',region:'',postal_code:'',administrative_email:''};
-const steps = ['Account','Practice','Agreement','Trial','Chief'];
+const stepsOpen = ['Account','Practice','Agreement','Trial','Chief'] as const;
+const stepsClosed = ['Account','Practice','Agreement','Setup','Chief'] as const;
+/** Server action_required match for workspace preparation; display copy is gated separately. */
 const workspacePreparationNotice = 'Your workspace is being prepared. Your trial has not been activated.';
+const workspacePreparationNoticeNeutral = 'Your workspace is being prepared.';
 function stageIndex(stage:EnrollmentStage) { return stage==='account'?0:stage==='practice'?1:stage==='agreement'?2:stage==='ready'?4:3; }
 const formatDate = (date:string|null) => date ? new Intl.DateTimeFormat('en-US',{dateStyle:'long'}).format(new Date(date)) : 'Not started';
 const validEmail = (value:string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) && value.length<=320;
 const runtimeNameControls=(value:string)=>/[\u0000-\u001f\u007f]/.test(value);
-function failure(error:unknown):string {
+function failure(error:unknown, trialChargeCopyOpen=false):string {
   if (error instanceof EnrollmentError) {
     if (error.code==='enrollment_signer_required') return 'An authorized representative must sign for this practice. Your progress is saved.';
     if (error.code==='enrollment_human_seat_limit') return 'Every invited person needs a purchased human seat. Your practice has no available seat; contact us to change your seat count.';
-    if (error.code==='enrollment_trial_already_received') return 'This practice already received its trial. Manage the saved subscription or contact us.';
+    if (error.code==='enrollment_trial_already_received') return trialChargeCopyOpen
+      ? 'This practice already received its trial. Manage the saved subscription or contact us.'
+      : 'This practice already has a subscription. Manage the saved subscription or contact us.';
     if (error.code==='enrollment_document_changed') return 'The agreement changed. Reload the agreement and review it before accepting.';
     if (error.code==='enrollment_agreement_eligibility') return 'This agreement requires a HIPAA covered entity. Contact us for the appropriate agreement.';
-    if (error.code==='enrollment_activation_unavailable') return 'Trial activation is not available yet. Your completed steps are saved. Check progress to try again.';
+    if (error.code==='enrollment_activation_unavailable') return trialChargeCopyOpen
+      ? 'Trial activation is not available yet. Your completed steps are saved. Check progress to try again.'
+      : 'Setup is not available yet. Your completed steps are saved. Check progress to try again.';
     if (error.code==='enrollment_configuration_changed') return 'The account configuration could not be confirmed. Your completed steps are saved. Check progress or contact us.';
     if (error.code==='enrollment_workspace_preparation_pending') return 'Your workspace is still being prepared. Your completed steps are saved. Check progress before continuing.';
     if (error.code==='enrollment_destination_invalid') return 'Opening your practice was interrupted. Try Open Chief again.';
@@ -55,14 +62,25 @@ function Receipt({value}:{value:EnrollmentReceipt}) { const r=value.receipt; ret
     <dt>Agreement</dt><dd>{r.doc_id} v{r.version}</dd><dt>Receipt</dt><dd>{r.id}</dd><dt>Authority</dt><dd>{r.authority_statement}</dd>
   </dl><a href={value.document.pdf_url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">Download agreement</a></section>; }
 
+/** Trial/charge marketing copy stays closed until synthetic staging explicitly opens it. Fail closed. */
+export function resolveTrialChargeCopyOpen(
+  config: Pick<EnrollmentConfig, 'data_mode'> | {data_mode?: string | undefined},
+  explicit = false,
+): boolean {
+  return config.data_mode === 'synthetic' && explicit === true;
+}
+
 export function EnrollmentFlow({api,identity,config,accountControls,initialName='',initialEmail='',search=window.location.search,
-  navigate=url=>window.location.assign(url),openWorkspace,openNativeWorkspace,prepareWorkspaceToken,brand,invitationOrigin}:{
+  navigate=url=>window.location.assign(url),openWorkspace,openNativeWorkspace,prepareWorkspaceToken,brand,invitationOrigin,
+  trialChargeCopyOpen: trialChargeCopyOpenProp = false}:{
   api:EnrollmentApi;identity:EnrollmentIdentity;config:EnrollmentConfig;accountControls?:ReactNode;initialName?:string;initialEmail?:string;search?:string;
   navigate?:(url:string)=>void;openWorkspace?:(status:EnrollmentStatus,url:string)=>Promise<void>;
   /** The owned native host fetches its own registered profile; no URL is supplied. */
   openNativeWorkspace?:()=>Promise<void>;
   prepareWorkspaceToken?:(status:EnrollmentStatus,signal:AbortSignal)=>Promise<string>;
   brand?:ReactNode;invitationOrigin?:string;
+  /** Explicit staging gate for trial/charge wording. Defaults closed; production ignores true. */
+  trialChargeCopyOpen?: boolean;
 }) {
   const [status,setStatus]=useState<EnrollmentStatus|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[errors,setErrors]=useState<Errors>({});
   const [name,setName]=useState(initialName),[title,setTitle]=useState(''),[practice,setPractice]=useState<PracticeDraft>({...emptyPractice,administrative_email:initialEmail});
@@ -76,6 +94,8 @@ export function EnrollmentFlow({api,identity,config,accountControls,initialName=
   const [review,setReview]=useState<'account'|'practice'|null>(null),[uncertain,setUncertain]=useState(false);
   const [practices,setPractices]=useState<EnrollmentPractices|null>(null),[chosenPractice,setChosenPractice]=useState('');
   const [liveConfig,setLiveConfig]=useState(config),[configChecked,setConfigChecked]=useState(true);
+  const trialChargeCopyOpen=resolveTrialChargeCopyOpen(liveConfig,trialChargeCopyOpenProp);
+  const trialChargeCopyOpenRef=useRef(trialChargeCopyOpen);trialChargeCopyOpenRef.current=trialChargeCopyOpen;
   const stageHeading=useRef<HTMLHeadingElement|null>(null),pending=useRef<Operation|null>(null),request=useRef<AbortController|null>(null),mounted=useRef(false),currentStatus=useRef(status);currentStatus.current=status;
   const backgroundRequest=useRef(false);
   const [checkedPending,setCheckedPending]=useState(false),documentRequested=useRef(false),inviteReviewed=useRef(false);
@@ -110,7 +130,7 @@ export function EnrollmentFlow({api,identity,config,accountControls,initialName=
     const live=()=>mounted.current&&identity.isCurrent()&&!controller.signal.aborted;
     try{const value=await work(controller.signal);if(live())consume(value);}
     catch(error){if(live()){
-      setMessage(failure(error));
+      setMessage(failure(error,trialChargeCopyOpenRef.current));
       if(error instanceof EnrollmentError && error.code==='enrollment_signer_required'){setNeedsSigner(true);pending.current=null;setUncertain(false);}
       else if(error instanceof EnrollmentError && [401,403].includes(error.status)){
         setStatus(null);currentStatus.current=null;setPractice({...emptyPractice});setName('');setTitle('');setSignatureName('');setSignatureTitle('');
@@ -168,7 +188,7 @@ export function EnrollmentFlow({api,identity,config,accountControls,initialName=
       if(result.available){setPractices(result.available);setChosenPractice(result.enrollment.practice?.id??'');}
       if(result.joined)setInviteToken('');
       if(result.invitation){setInvitation(result.invitation);setMessage(result.invitationPurpose==='team'?(result.invitation.email_sent?'The invitation is saved and the email was sent. You can still share the link.':'The invitation is saved. Share this link with your teammate.'):'Your progress is saved. Share this invitation with the authorized representative.');}
-      if(result.url){try{navigate(stripeDestination(result.url));}catch(error){setMessage(failure(error));}}
+      if(result.url){try{navigate(stripeDestination(result.url));}catch(error){setMessage(failure(error,trialChargeCopyOpenRef.current));}}
     });
   };
   const mutation=(work:Operation['run'])=>{if(!status)return;submit({key:crypto.randomUUID(),revision:status.revision,run:work});};
@@ -251,17 +271,20 @@ export function EnrollmentFlow({api,identity,config,accountControls,initialName=
   const ownsPractice=status?.practice?.role==='owner';
   const ownerSetupPending=ownsPractice&&status?.stage==='activation_pending'&&status.workspace.status!=='ready';
   const newTrial=status?.billing.status==='none'||status?.billing.status==='pending'&&!status.billing.trial_ends_at;
+  const progressSteps=trialChargeCopyOpen?stepsOpen:stepsClosed;
   const inviteLink=invitation?new URL('/onboarding?invite='+encodeURIComponent(invitation.token),invitationOrigin??window.location.origin).href:'';
   const errorSummary=Object.keys(errors).length>0&&<ul>{Object.entries(errors).map(([key,value])=><li key={key}><a href={`#enrollment-${key}`}>{value}</a></li>)}</ul>;
+  const activationBlockers=liveConfig.activation_blockers??[];
   return <main className="enrollment-page">
     <header className="enrollment-header">{brand??<a className="enrollment-brand" href="/onboarding">CosmaBot</a>}<nav aria-label="Account">{accountControls}</nav></header>
     {config.data_mode==='synthetic'&&<p className="enrollment-synthetic-note" role="note">Synthetic staging · Use invented account and practice information only.</p>}
     <section className="enrollment-card" aria-busy={busy}>
-      <ol className="enrollment-progress" aria-label="Enrollment progress">{steps.map((step,index)=><li key={step} aria-current={status&&index===stageIndex(status.stage)?'step':undefined}>{step}</li>)}</ol>
+      <ol className="enrollment-progress" aria-label="Enrollment progress">{progressSteps.map((step,index)=><li key={step} aria-current={status&&index===stageIndex(status.stage)?'step':undefined}>{step}</li>)}</ol>
       {status&&practices&&practices.practices.length>1&&<div className="enrollment-actions"><label className="enrollment-field">Your practices<select value={chosenPractice} disabled={busy||uncertain} onChange={event=>setChosenPractice(event.target.value)}>{practices.practices.map(practice=><option key={practice.id} value={practice.id}>{practice.display_name}</option>)}</select></label><button onClick={switchPractice} disabled={busy||uncertain||chosenPractice===status.practice?.id}>Open selected practice</button></div>}
       {message&&<div className="enrollment-error" role="alert">{message}{errorSummary}</div>}
       {uncertain&&<div className="enrollment-status" role="status"><p>Your submission may be saved. Check progress before retrying.</p>
         <div className="enrollment-actions"><button onClick={check} disabled={busy}>Check saved progress</button>{pending.current?.replayable!==false&&<button onClick={retry} disabled={busy||!pending.current||!checkedPending}>Retry the same submission</button>}</div></div>}
+      {liveConfig.data_mode==='synthetic'&&activationBlockers.length>0&&<div className="enrollment-status" role="status" aria-label="Activation blockers"><ul>{activationBlockers.map(item=><li key={item}>{item}</li>)}</ul></div>}
       {!status?<><h1 ref={stageHeading} tabIndex={-1}>{busy?'Loading saved setup…':'Continue your setup'}</h1><p>Sign-in and saved progress are checked before any practice or payment is created.</p><button onClick={check} disabled={busy}>Check saved progress</button></>:
       stage==='account'?<><p className="enrollment-eyebrow">Your account</p><h1 ref={stageHeading} tabIndex={-1}>Welcome to CosmaBot</h1><p>Confirm your name to continue.</p>
         <form className="enrollment-form" onSubmit={saveProfile} noValidate>
@@ -308,27 +331,27 @@ export function EnrollmentFlow({api,identity,config,accountControls,initialName=
             <label className="enrollment-check" htmlFor="enrollment-accepted"><input id="enrollment-accepted" type="checkbox" checked={accepted} disabled={formDisabled} aria-invalid={errors.accepted?true:undefined} onChange={e=>setAccepted(e.target.checked)}/>I have read and accept the full Customer Business Associate Agreement v2.3.</label>
             <div className="enrollment-actions"><button className="primary" disabled={formDisabled||!document}>Accept agreement</button><button type="button" onClick={()=>setNeedsSigner(true)} disabled={formDisabled}>I need an authorized representative</button><button type="button" onClick={()=>setReview('practice')} disabled={formDisabled}>Back</button></div>
           </form>}</>:
-      <><p className="enrollment-eyebrow">{stage==='ready'?'Your practice is ready':'Your trial'}</p><h1 ref={stageHeading} tabIndex={-1}>{stage==='ready'?'Welcome to '+status.practice?.display_name:stage==='negotiated'?'Let’s agree your practice price':stage==='activation_pending'?'Your setup is saved':stage==='finishing_setup'?'Finishing setup':stage==='canceled'?'Continue when you’re ready':stage==='payment_action_required'?'Review your payment setup':'Start your 14-day free trial'}</h1>
+      <><p className="enrollment-eyebrow">{stage==='ready'?'Your practice is ready':trialChargeCopyOpen?'Your trial':'Your setup'}</p><h1 ref={stageHeading} tabIndex={-1}>{stage==='ready'?'Welcome to '+status.practice?.display_name:stage==='negotiated'?'Let’s agree your practice price':stage==='activation_pending'?'Your setup is saved':stage==='finishing_setup'?'Finishing setup':stage==='canceled'?'Continue when you’re ready':stage==='payment_action_required'?'Review your payment setup':trialChargeCopyOpen?'Start your 14-day free trial':'Continue setup'}</h1>
         {status.quote?.self_serve?<dl className="enrollment-summary"><dt>Human users</dt><dd>{status.quote.human_seats}, including the owner and staff</dd><dt>Monthly total</dt><dd>{dollars(status.quote.monthly_total_cents!)}/month (USD)</dd>
-          {newTrial?<><dt>Due today</dt><dd>$0</dd><dt>Trial duration</dt><dd>14 days of usable access</dd><dt>First charge</dt><dd>{formatDate(status.billing.first_charge_at)}</dd></>:
-            <><dt>Billing status</dt><dd>{status.billing.status==='trialing'?'Free trial':status.billing.status==='active'?'Active subscription':status.billing.status==='canceled'?'Canceled':'Payment review needed'}</dd>
+          {newTrial&&trialChargeCopyOpen?<><dt>Due today</dt><dd>$0</dd><dt>Trial duration</dt><dd>14 days of usable access</dd><dt>First charge</dt><dd>{formatDate(status.billing.first_charge_at)}</dd></>:
+            !newTrial?<><dt>Billing status</dt><dd>{status.billing.status==='trialing'?'Free trial':status.billing.status==='active'?'Active subscription':status.billing.status==='canceled'?'Canceled':'Payment review needed'}</dd>
               {status.billing.status==='trialing'&&<><dt>Trial ends</dt><dd>{formatDate(status.billing.trial_ends_at)}</dd></>}
-              <dt>Invoices and payments</dt><dd>Review current invoices, payment amounts and dates in the Stripe billing portal.</dd></>}
+              <dt>Invoices and payments</dt><dd>Review current invoices, payment amounts and dates in the Stripe billing portal.</dd></>:null}
         </dl>:<p>{status.practice?.human_seats} human users. Your negotiated recurring price must be agreed before checkout.</p>}
-        {stage==='activation_pending'&&<p role="status">{preparingWorkspace?'Your practice details and signed agreement are saved. Your workspace is being prepared. Your trial clock has not started.':status.workspace.status==='failed'?'Your completed steps are saved, but workspace preparation could not finish. Your trial clock has not started. Check setup or contact us for help.':activationAvailable?'Your workspace is almost ready. Check progress, then continue securely with Stripe to start the 14-day trial.':'Your workspace is being prepared. Your trial clock has not started. We will ask for a card through Stripe when activation is available.'}</p>}
+        {stage==='activation_pending'&&<p role="status">{preparingWorkspace?(trialChargeCopyOpen?'Your practice details and signed agreement are saved. Your workspace is being prepared. Your trial clock has not started.':'Your practice details and signed agreement are saved. '+workspacePreparationNoticeNeutral):status.workspace.status==='failed'?(trialChargeCopyOpen?'Your completed steps are saved, but workspace preparation could not finish. Your trial clock has not started. Check setup or contact us for help.':'Your completed steps are saved, but workspace preparation could not finish. Check setup or contact us for help.'):activationAvailable&&trialChargeCopyOpen?'Your workspace is almost ready. Check progress, then continue securely with Stripe to start the 14-day trial.':activationAvailable?'Your workspace is almost ready. Check progress to continue.':trialChargeCopyOpen?'Your workspace is being prepared. Your trial clock has not started. We will ask for a card through Stripe when activation is available.':workspacePreparationNoticeNeutral}</p>}
         {preparingWorkspace&&<p className="enrollment-hint">{message||uncertain?'Use Check progress to reconnect.':'This page checks progress automatically.'} You can return later; your completed steps are saved.</p>}
         {stage==='finishing_setup'&&<p role="status">We are confirming payment setup and your workspace. A checkout return alone does not confirm access. Your saved attempt will be recovered when you check.</p>}
         {stage==='negotiated'&&<p role="status">Your enrollment is saved for a negotiated quote. No unpriced subscription or trial has started. <a href="mailto:john@cosmaneura.com?subject=CosmaBot%20larger-practice%20pricing">Contact us about your practice price</a>.</p>}
         {stage==='canceled'&&<p>Your subscription is canceled. Manage your saved billing details or contact us; another trial is not created automatically.</p>}
-        {stage==='payment'&&newTrial&&activationAvailable&&<><p>A card is required. Stripe handles card entry and verification. Your first subscription charge follows the confirmed 14-day trial unless you cancel before it ends.</p><p className="enrollment-hint">The hosted checkout confirms the final tax treatment and billing terms before you agree. No card details are saved in this browser.</p></>}
-        {(stage==='payment'&&!activationAvailable||stage==='finishing_setup'&&status.billing.status==='pending'&&!checkoutRecoveryAvailable)&&newTrial&&<p role="status">Trial activation is not available yet. Your completed steps are saved. Check progress to see when you can continue.</p>}
-        {stage==='payment_action_required'&&<p>Use your saved billing account to review payment details. Check setup after completing any required payment action. Your original trial dates are preserved.</p>}
+        {trialChargeCopyOpen&&stage==='payment'&&newTrial&&activationAvailable&&<><p>A card is required. Stripe handles card entry and verification. Your first subscription charge follows the confirmed 14-day trial unless you cancel before it ends.</p><p className="enrollment-hint">The hosted checkout confirms the final tax treatment and billing terms before you agree. No card details are saved in this browser.</p></>}
+        {(stage==='payment'&&!activationAvailable||stage==='finishing_setup'&&status.billing.status==='pending'&&!checkoutRecoveryAvailable)&&newTrial&&<p role="status">{trialChargeCopyOpen?'Trial activation is not available yet. Your completed steps are saved. Check progress to see when you can continue.':'Setup is not available yet. Your completed steps are saved. Check progress to see when you can continue.'}</p>}
+        {stage==='payment_action_required'&&<p>Use your saved billing account to review payment details. Check setup after completing any required payment action.{trialChargeCopyOpen?' Your original trial dates are preserved.':''}</p>}
         {stage==='ready'&&<><p role="status">Your practice, agreement and subscription are confirmed. Open Chief continues into your CosmaBot practice workspace in this browser.</p>{status.billing.cancel_at_period_end&&<p>Cancellation is scheduled. Review its effective date in the billing portal.</p>}</>}
         {status.action_required&&!preparingWorkspace&&<p className="enrollment-hint">An additional setup action is required. Check progress or contact your practice owner.</p>}
         <div className="enrollment-actions">
           {stage==='ready'&&<button className="primary" onClick={chief} disabled={formDisabled}>Open Chief</button>}
           {stage==='ready'&&ownsPractice&&<button onClick={()=>{setTeamOpen(value=>!value);setInvitation(null);}} disabled={formDisabled}>Invite a teammate</button>}
-          {stage==='payment'&&newTrial&&ownsPractice&&status.quote?.self_serve&&<button className="primary" onClick={checkout} disabled={formDisabled||!activationAvailable}>Continue securely with Stripe</button>}
+          {trialChargeCopyOpen&&stage==='payment'&&newTrial&&ownsPractice&&status.quote?.self_serve&&<button className="primary" onClick={checkout} disabled={formDisabled||!activationAvailable}>Continue securely with Stripe</button>}
           {stage==='finishing_setup'&&ownsPractice&&status.billing.status==='pending'&&<button className="primary" onClick={checkout} disabled={formDisabled||!checkoutRecoveryAvailable}>Resume secure checkout</button>}
           {stage!=='ready'&&status.workspace.confirmation_available&&status.workspace.organization_id&&status.agreement?.accepted&&(ownerSetupPending||['trialing','active'].includes(status.billing.status))&&prepareWorkspaceToken&&<button className="primary" onClick={confirmWorkspace} disabled={formDisabled}>{ownerSetupPending?'Continue setup':'Confirm practice account'}</button>}
           <button onClick={preparingWorkspace||waitingForActivation?check:ownsPractice?recover:check} disabled={formDisabled}>{preparingWorkspace||waitingForActivation?'Check progress':ownsPractice?'Check setup and payment':'Check saved progress'}</button>

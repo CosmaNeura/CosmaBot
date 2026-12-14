@@ -32,8 +32,8 @@ it.skipIf(!base)('runs signed account, legal practice, denied staff signer, pend
   async function fill(host:HTMLElement,name:string,value:string){await wait(()=>expect(host.querySelector('#enrollment-'+name),host.textContent??'').toBeTruthy());await act(async()=>{
     const input=host.querySelector<HTMLInputElement>('#enrollment-'+name)!;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));});}
   async function checked(host:HTMLElement,name:string){await act(async()=>host.querySelector<HTMLInputElement>('#enrollment-'+name)!.click());}
-  const ownerFlow=()=>ownerRoot.render(<EnrollmentFlow api={api} identity={ownerId} config={config} initialName={owner.display_name} initialEmail={owner.email} search="?plan=small&seats=5&price=1" navigate={url=>navigations.push(url)}/>);
-  await act(ownerFlow);await fill(ownerHost,'name','Invented Owner');await fill(ownerHost,'title','Owner');await click(ownerHost,'Save and continue');
+  const ownerFlow=(trialChargeCopyOpen=false)=>ownerRoot.render(<EnrollmentFlow api={api} identity={ownerId} config={config} initialName={owner.display_name} initialEmail={owner.email} search="?plan=small&seats=5&price=1" navigate={url=>navigations.push(url)} trialChargeCopyOpen={trialChargeCopyOpen}/>);
+  await act(()=>ownerFlow());await fill(ownerHost,'name','Invented Owner');await fill(ownerHost,'title','Owner');await click(ownerHost,'Save and continue');
   await wait(()=>expect(ownerHost.textContent).toContain('Set up your practice'));
   expect(ownerHost.textContent).toContain('$1,500/month');
   for(const [field,value]of Object.entries({legal_name:'Invented Onboarding Clinic',address_line1:'123 Invented Street',city:'Invented City',region:'NY',postal_code:'10001',administrative_email:'office@example.invalid'}))await fill(ownerHost,field,value);
@@ -51,15 +51,23 @@ it.skipIf(!base)('runs signed account, legal practice, denied staff signer, pend
   expect((await api.status(staffId)).agreement?.accepted).toBe(false);
   expect(navigations).toEqual([]);
   // Staff membership changed the practice revision; reload before the owner signs.
-  await act(async()=>ownerRoot.unmount());roots=roots.filter(root=>root!==ownerRoot);ownerRoot=createRoot(ownerHost);roots.push(ownerRoot);await act(ownerFlow);
+  await act(async()=>ownerRoot.unmount());roots=roots.filter(root=>root!==ownerRoot);ownerRoot=createRoot(ownerHost);roots.push(ownerRoot);await act(()=>ownerFlow());
   await wait(()=>expect(ownerHost.querySelector('iframe')).toBeTruthy());await checked(ownerHost,'authority');await checked(ownerHost,'accepted');await click(ownerHost,'Accept agreement');
-  await wait(()=>expect(ownerHost.textContent).toContain('Your trial clock has not started'));
+  // Gate closed by default: neutral setup copy only; no trial/card/charge wording or Stripe checkout.
+  await wait(()=>expect(ownerHost.textContent).toContain('Your workspace is being prepared.'));
+  expect(ownerHost.textContent).toMatch(/Setup/);
+  expect(ownerHost.textContent).not.toMatch(/trial|charge|card/i);
+  expect(button(ownerHost,'Continue securely with Stripe')).toBeUndefined();
   const accepted=await api.status(ownerId);expect(accepted.billing.trial_ends_at).toBeNull();expect(accepted.stage).toBe('activation_pending');
+  // Explicit synthetic flag opens the same gate used in staging; trial wording and Stripe checkout appear.
+  await act(async()=>ownerRoot.unmount());roots=roots.filter(root=>root!==ownerRoot);ownerRoot=createRoot(ownerHost);roots.push(ownerRoot);await act(()=>ownerFlow(true));
+  await wait(()=>expect(ownerHost.textContent).toContain('Your trial clock has not started'));
+  expect(ownerHost.textContent).toMatch(/Trial/);
   await click(ownerHost,'View agreement receipt');await wait(()=>expect(ownerHost.textContent).toContain('Agreement acceptance receipt'));
   await lab('/lab/qualify',{practice_id:accepted.practice!.id});await click(ownerHost,'Check progress');await click(ownerHost,'Continue securely with Stripe');
   await wait(()=>expect(navigations).toHaveLength(1));const firstCheckout=navigations[0];expect(firstCheckout).toContain('https://checkout.stripe.com/');
   // Browser cancellation abandons hosted Checkout; reopening recovers the same server/provider attempt.
-  await act(async()=>ownerRoot.unmount());roots=roots.filter(root=>root!==ownerRoot);ownerRoot=createRoot(ownerHost);roots.push(ownerRoot);await act(ownerFlow);
+  await act(async()=>ownerRoot.unmount());roots=roots.filter(root=>root!==ownerRoot);ownerRoot=createRoot(ownerHost);roots.push(ownerRoot);await act(()=>ownerFlow(true));
   await wait(()=>expect(ownerHost.textContent).toContain('Finishing setup'));expect((await api.status(ownerId)).billing.trial_ends_at).toBeNull();
   await click(ownerHost,'Check setup and payment');await click(ownerHost,'Resume secure checkout');await wait(()=>expect(navigations).toHaveLength(2));expect(navigations[1]).toBe(firstCheckout);
   const checkoutNumber=new URL(firstCheckout).pathname.match(/^\/c\/synthetic([0-9]+)$/)?.[1];expect(checkoutNumber).toBeTruthy();await lab('/lab/checkout/complete',{session_id:'cs_synthetic'+checkoutNumber});

@@ -641,6 +641,12 @@ jobs:
             "${INCLUDED_VITEST[@]#clients/desktop/}"
           node --test "${INCLUDED_NODE[@]}"
 
+      - name: CosmaBot ticket-transport schema and loopback e2e
+        working-directory: clients/desktop/ticket-transport
+        run: |
+          set -euo pipefail
+          node --test ./*.test.mjs
+
   # Lab-only local-model router (developer tool under lab/). Not shipped product.
   lab-local-model-router:
     name: lab-local-model-router

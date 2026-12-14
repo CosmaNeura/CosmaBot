@@ -30,6 +30,10 @@ class AccessDenied(Exception):
     """A verified identity is not bound to the requested beta boundary."""
 
 
+class VerifierUnavailable(RuntimeError):
+    """Clerk verification is selected but its issuer configuration is incomplete."""
+
+
 @dataclass(frozen=True)
 class RequestIdentity:
     box_id: str
@@ -109,7 +113,7 @@ class ClerkTokenVerifier:
             or not runtime_settings.clerk_issuer
             or runtime_settings.clerk_session_configuration_errors()
         ):
-            raise RuntimeError("Clerk verifier configuration is incomplete")
+            raise VerifierUnavailable("Clerk verifier configuration is incomplete")
         if native_origin is not None and native_clerk_origin(runtime_settings, [native_origin]) != native_origin:
             raise RuntimeError("Native Clerk transport is not configured")
         self._settings = runtime_settings

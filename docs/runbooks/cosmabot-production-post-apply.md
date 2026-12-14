@@ -108,10 +108,12 @@ vault window, and SSH identity. Still synthetic; still no staging names.
 
 1. `#389` host bootstrap on the VM (§3) — run
    `infra/beta/vm/host/bootstrap_host.py --profile cosmabot-vm-prod-v1` with the
-   prod creation receipt (`infra/beta/vm/host/creation-receipt.prod.example.json`
-   as the field template) (T-PROD-2-BOOTSTRAP). Creates `/etc/cosmabot` (required
-   before secrets). The `cosmabot-prod.service` **file** exists; do not install
-   or enable the unit yet. Do not run staging-hardwired names against prod.
+   receipt built by `build_creation_receipt.py` and placed on the VM at
+   `/root/cosmabot-creation-receipt.json` (T-PROD-2-BOOTSTRAP). Bootstrap is
+   what creates `/etc/cosmabot` (including `host-bootstrap.json`); do not create
+   that directory or place the receipt under it beforehand. The
+   `cosmabot-prod.service` **file** exists; do not install or enable the unit
+   yet. Do not run staging-hardwired names against prod.
 2. Install mode-0400 secret files from the names John pasted (§4) with
    `infra/beta/vm/host/secrets_transport.py` (T-PROD-3-SECRETS / `#388`):
    **second vault window** + `TEMP-JOHN-SSH-SECRETS-INSTALL` — re-open with
@@ -281,24 +283,48 @@ John only. The prod vault (`kv-cbot-prd-*`) uses **RBAC** and starts with
 and the other six secrets, including generated passwords) must sit inside the
 temporary public-access window from John's own `/32`, **before** restoring
 `Disabled`. **Shell:** bash 3.2+ or default macOS zsh (no `mapfile`). Agents
-never run the write. **Before any fence**, export these once in the shell (do
-**not** put placeholder assignments or a second `KEYFILE=` inside fences):
+never run the write.
 
-- `PROD_KV_NAME` must match `^kv-cbot-prd-[a-z0-9]+$`
-- `RG=rg-cosmabot-prod-eus2-01`
-- `KEYFILE=$HOME/.cosmabot-sitting2/llm-key1` — **this exact path** everywhere
-  in Sitting 2 (mkdir the dir with mode `700`; file mode `600` via `umask 077`;
-  **no trailing newline**). Define it **once** here; fences only read
-  `"$KEYFILE"`. If unset mid-sitting, STOP and re-export this §4.1 path (never
-  print PASS for an unset `KEYFILE`).
+**Sitting 2 start — paste once** (logs in, prints account **name** and **id**
+only, then exports `RG`, `PROD_KV_NAME`, and `KEYFILE`). Every later Sitting 2
+paste box uses these exact names. `PROD_KV_NAME` must match
+`^kv-cbot-prd-[a-z0-9]+$` and come from exactly one vault whose name starts with
+`kv-cbot-prd-` in the prod RG. `KEYFILE=$HOME/.cosmabot-sitting2/llm-key1` —
+**this exact path** everywhere in Sitting 2 (mkdir the dir with mode `700`;
+file mode `600` via `umask 077`; **no trailing newline**). If `KEYFILE` is
+unset mid-sitting, STOP and re-paste this box (never print PASS for an unset
+`KEYFILE`). You should see account name/id JSON, then
+`PASS: Sitting 2 start exports set` (no secret values):
 
-**SSH reach (host install only; not vault):** host =
-`<foundation.public_ip from tofu output foundation>` (never paste a live IP
-into this doc), user = `<admin_username from reviewed prod inputs>` (IaC var
-`admin_username`), private key path =
-`<local private key file that matches admin_ssh_public_key from reviewed prod
-inputs>`. Temporary NSG rule name **`TEMP-JOHN-SSH-SECRETS-INSTALL`** — see
-§4.1 “Server access for secrets install” and [`#388`](https://github.com/CosmaNeura/cosmaneura-os/pull/388).
+```bash
+az login
+az account show --query "{name:name, id:id}" -o json
+export RG=rg-cosmabot-prod-eus2-01
+if ! _kv_matches=$(az keyvault list --resource-group "$RG" --query "[?starts_with(name, 'kv-cbot-prd-')].name" -o tsv); then
+  echo "STOP: Sitting 2 start az keyvault list failed" >&2
+elif
+  _kv_count=$(printf '%s\n' "$_kv_matches" | sed '/^$/d' | wc -l | tr -d '[:space:]')
+  ! test "$_kv_count" = "1"
+then
+  echo "STOP: Sitting 2 start expected exactly one kv-cbot-prd-* vault in $RG (found ${_kv_count})" >&2
+  unset _kv_matches _kv_count PROD_KV_NAME
+elif ! printf '%s' "$_kv_matches" | grep -Eq '^kv-cbot-prd-[a-z0-9]+$'; then
+  echo "STOP: Sitting 2 start PROD_KV_NAME must match kv-cbot-prd-<suffix>" >&2
+  unset _kv_matches _kv_count PROD_KV_NAME
+else
+  export PROD_KV_NAME="$_kv_matches"
+  export KEYFILE=$HOME/.cosmabot-sitting2/llm-key1
+  unset _kv_matches _kv_count
+  echo "PASS: Sitting 2 start exports set (RG PROD_KV_NAME KEYFILE; values not printed beyond account name/id)"
+fi
+```
+
+**SSH reach (host install only; not vault):** derive `VM_PUBLIC_IP` in the
+§4.5 session box from `pip-cosmabot-prod-eus2-01`. Set `ADMIN_USERNAME` to the
+reviewed prod `admin_username`, and `SSH_IDENTITY_PATH` to the private key that
+matches `admin_ssh_public_key`. Temporary NSG rule name
+**`TEMP-JOHN-SSH-SECRETS-INSTALL`** — see §4.1 “Server access for secrets
+install” and [`#388`](https://github.com/CosmaNeura/cosmaneura-os/pull/388).
 
 **Hard rule:** no step may **print** a secret value or put it in shell history /
 process **argv**. Never `echo` a secret value. Never `az keyvault secret show`.
@@ -1391,27 +1417,431 @@ host README / checklist): `#389` bootstrap → **second vault window** +
 Sitting 2 row 1 already closed the vault and deleted local sitting2 files.
 For host install (`#388`):
 
-0. `#389` host bootstrap so `/etc/cosmabot` exists. Remote path pre-checks
-   `/etc/cosmabot`, then `install -d -o root -g root -m 0700` for the release
-   root (does not invent `/etc/cosmabot`; bootstrap must have created it).
+0. `#389` host bootstrap so `/etc/cosmabot` exists (paste boxes below; before any
+   SSH secrets install). Build the creation receipt on the workstation with
+   `build_creation_receipt.py` (receipt-tool paste), open a temporary SSH `/32`
+   with the existing §4.5 open fence, copy the reviewed `host/` + sibling
+   `logging/` tree onto the VM, place the receipt as a root-owned mode-0600
+   file at `/root/cosmabot-creation-receipt.json` (receipt-place paste; outside
+   `/etc/cosmabot`), then run bootstrap from a root shell. Do not create
+   `/etc/cosmabot` and do not place the receipt under it before bootstrap.
+   Close-and-verify that SSH rule (and confirm
+   `/etc/cosmabot/host-bootstrap.json` exists) before the second vault window
+   or secrets session. After a successful bootstrap, remote secrets install
+   pre-checks `/etc/cosmabot`, then `install -d -o root -g root -m 0700` for
+   the release root (does not invent `/etc/cosmabot`; bootstrap must have
+   created it).
 1. Re-open the vault with the **same** §4.1 open fence
-   (`cosmabot_kv_open_john_32`).
-2. Workstation: `LOCAL_STAGING=$(mktemp -d /tmp/cosmabot-staging.XXXXXX)` then
-   `--stage-from-vault` into that new/empty mode-700 dir (values never printed).
-   Path shape + `--check-staging-complete` / session gate: every expected
-   catalog host name must be present and non-empty — bad path, empty, or
-   partial staging is STOP before SSH open (nothing opened; no PASS).
+   (`cosmabot_kv_open_john_32`) only after bootstrap-close PASSes (including
+   the `host-bootstrap.json` guard).
+2. Workstation stage-from-vault paste box below (`LOCAL_STAGING` + full catalog;
+   values never printed). Path shape + session `--check-staging-complete`:
+   every expected catalog host name must be present and non-empty — bad path,
+   empty, or partial staging is STOP before SSH open (nothing opened; no PASS).
 3. §4.5: open `TEMP-JOHN-SSH-SECRETS-INSTALL` (John `/32`, priority 200) →
    ssh-stdin install to final mode-0400 destinations (no VM `/tmp` or `/root`
-   value staging; no `scp` of values; `ADMIN_USERNAME` + `-i` identity
-   placeholders) → close-and-verify NSG.
+   value staging; no `scp` of values; `ADMIN_USERNAME` + `-i` identity from the
+   §4.5 session box) → close-and-verify NSG.
 4. Close the vault with the **same** §4.1 close-first fence
    (`cosmabot_kv_close_john_32`) and the read-only verify — Disabled first,
    remove every listed rule, verify last.
 5. If the terminal closed partway: §4.5 recovery **always** deletes
    `TEMP-JOHN-SSH-SECRETS-INSTALL`, verifies NSG closed, and prints the result.
-   Missing LOCAL_STAGING is a **NOTE**, not a STOP before verify; also close
-   the vault.
+   Wrong-shape `LOCAL_STAGING` is a STOP before recovery runs. Unset
+   `LOCAL_STAGING` prints a NOTE (check and remove any leftover staging folder
+   by hand) and still runs recovery so the SSH `/32` rule is deleted. Valid
+   shape runs as now; also close the vault.
+
+**Before the bootstrap SSH boxes:** export `ADMIN_USERNAME` to the reviewed
+prod `admin_username` and `SSH_IDENTITY_PATH` to the private key path that
+matches `admin_ssh_public_key`. You should see both already set (`test -n`
+succeeds) before you paste. `RG` comes from the Sitting 2 start box.
+`VM_PUBLIC_IP` and `SECRETS_TRANSPORT_PY` are derived in the open box.
+`bootstrap_host.py` reads `../logging/retention.py` and
+`../logging/retention.json` relative to the script file, so the copy box places
+the whole `infra/beta/vm/host` tree beside `infra/beta/vm/logging` under
+`/opt/cosmabot/vm/` on the VM. Build the creation receipt first with the
+receipt-tool paste below (`build_creation_receipt.py`, same flags as
+`infra/beta/vm/host/README.md`). That paste exports the local workstation path
+and sha256 under `$HOME/.cosmabot-sitting2/`. After SSH is open, the
+receipt-place paste pipes that local JSON over the same ssh target used by the
+host/logging copy box into a root-owned mode-0600 regular file at the fixed VM
+path `/root/cosmabot-creation-receipt.json` (outside `/etc/cosmabot`; do not
+create `/etc/cosmabot` yet). It verifies `sha256sum` on the VM against the
+local `.sha256` sidecar and prints the two `export` lines to paste into the VM
+root shell (`BOOTSTRAP_CREATION_RECEIPT` and
+`BOOTSTRAP_CREATION_RECEIPT_SHA256`). Do not run the receipt tool's printed
+`sudo install` lines for Sitting 2. Before the bootstrap paste, also set
+`FORMAT_APPROVAL_DISK_ID` by hand to the exact data-disk ARM ID you read from
+the receipt tool's printed `disk_id=` line (or the portal); the bootstrap paste
+STOPs unless that value exactly equals the receipt `disk_id`, and only that
+hand-set value is passed to `--format-new-empty-disk`. The receipt field
+`apply_started_utc` must be less than 24 hours old; the bootstrap paste STOPs
+before any host change when that window has passed (stop and tell the CTO; do
+not invent a re-apply step here).
+
+**Paste — build creation receipt** (workstation; after Sitting 2 start / `az
+login`). Calls `build_creation_receipt.py` exactly as
+`infra/beta/vm/host/README.md` documents (`--profile cosmabot-vm-prod-v1`,
+`--out-dir "$HOME/.cosmabot-sitting2"`). Read-only `az vm show` / `az disk
+show` only; no Azure writes. You should see the tool `PASS:` lines plus
+`PASS: creation receipt built` with exports set (sha256 value not re-printed
+by this wrapper):
+
+```bash
+if ! test -f infra/beta/vm/host/build_creation_receipt.py; then
+  echo "STOP: build-creation-receipt build_creation_receipt.py missing - run from the repo root" >&2
+elif ! mkdir -p "$HOME/.cosmabot-sitting2"; then
+  echo "STOP: build-creation-receipt mkdir out-dir failed" >&2
+elif ! chmod 700 "$HOME/.cosmabot-sitting2"; then
+  echo "STOP: build-creation-receipt chmod 700 out-dir failed" >&2
+elif ! python3 infra/beta/vm/host/build_creation_receipt.py --profile cosmabot-vm-prod-v1 --out-dir "$HOME/.cosmabot-sitting2"; then
+  echo "STOP: build-creation-receipt tool failed" >&2
+elif ! test -f "$HOME/.cosmabot-sitting2/creation-receipt.json"; then
+  echo "STOP: build-creation-receipt creation-receipt.json missing after tool" >&2
+elif ! test -f "$HOME/.cosmabot-sitting2/creation-receipt.sha256"; then
+  echo "STOP: build-creation-receipt creation-receipt.sha256 missing after tool" >&2
+elif ! BOOTSTRAP_CREATION_RECEIPT_SHA256=$(tr -d '[:space:]' < "$HOME/.cosmabot-sitting2/creation-receipt.sha256"); then
+  echo "STOP: build-creation-receipt could not read creation-receipt.sha256" >&2
+elif ! test -n "$BOOTSTRAP_CREATION_RECEIPT_SHA256"; then
+  echo "STOP: build-creation-receipt sha256 empty" >&2
+else
+  export BOOTSTRAP_CREATION_RECEIPT="$HOME/.cosmabot-sitting2/creation-receipt.json"
+  export BOOTSTRAP_CREATION_RECEIPT_SHA256
+  echo "PASS: creation receipt built; BOOTSTRAP_CREATION_RECEIPT and BOOTSTRAP_CREATION_RECEIPT_SHA256 exported"
+fi
+```
+
+**Paste — open SSH `/32` and root shell for `#389` bootstrap** (workstation;
+uses the existing §4.5 open fence and the same SSH variables the session box
+uses). After the NSG open, pins the VM ed25519 host key the same way
+`fence-ssh-secrets-install.sh` does (`az vm run-command` + temporary
+`UserKnownHostsFile`), exports `SSH_KNOWN_HOSTS_FILE` for later bootstrap ssh
+and for the close-verify probe, then opens an interactive root shell with
+`StrictHostKeyChecking=yes`. You should see
+`PASS: bootstrap-ssh TEMP-JOHN-SSH-SECRETS-INSTALL open`, then the root prompt.
+Exit that shell when ready for the copy paste; the `/32` rule stays open until
+bootstrap-close. If this interactive `ssh -t ... sudo -i` fails, or if any of
+the five host-key pin steps after `cosmabot_ssh_nsg_open` STOPs (mktemp,
+run-command, parse, shape, write), go straight to the bootstrap-close paste or
+paste the Terminal closed partway recovery box so the temporary SSH rule is
+closed and verified:
+
+```bash
+if ! test -n "${RG:-}"; then
+  echo "STOP: bootstrap-ssh RG unset - paste Sitting 2 start box first" >&2
+elif ! test -n "${ADMIN_USERNAME:-}"; then
+  echo "STOP: bootstrap-ssh ADMIN_USERNAME unset - export the reviewed admin_username first" >&2
+elif ! test -n "${SSH_IDENTITY_PATH:-}"; then
+  echo "STOP: bootstrap-ssh SSH_IDENTITY_PATH unset - export the private key path matching admin_ssh_public_key first" >&2
+elif ! test -f "$SSH_IDENTITY_PATH"; then
+  echo "STOP: bootstrap-ssh SSH_IDENTITY_PATH missing" >&2
+elif ! test -f infra/beta/vm/host/secrets_transport.py; then
+  echo "STOP: bootstrap-ssh secrets_transport.py missing - run from the repo root" >&2
+elif ! test -f infra/beta/vm/host/fences/fence-ssh-nsg-open.sh; then
+  echo "STOP: bootstrap-ssh fence-ssh-nsg-open.sh missing - run from the repo root" >&2
+elif ! VM_PUBLIC_IP=$(az network public-ip show --resource-group "$RG" --name pip-cosmabot-prod-eus2-01 --query ipAddress -o tsv); then
+  echo "STOP: bootstrap-ssh could not read pip-cosmabot-prod-eus2-01" >&2
+elif ! test -n "$VM_PUBLIC_IP"; then
+  echo "STOP: bootstrap-ssh VM_PUBLIC_IP empty" >&2
+else
+  export RG ADMIN_USERNAME SSH_IDENTITY_PATH VM_PUBLIC_IP
+  export SECRETS_TRANSPORT_PY="$PWD/infra/beta/vm/host/secrets_transport.py"
+  source infra/beta/vm/host/fences/fence-ssh-nsg-open.sh
+  if ! cosmabot_ssh_nsg_open; then
+    echo "STOP: bootstrap-ssh cosmabot_ssh_nsg_open failed" >&2
+  elif ! SSH_KNOWN_HOSTS_FILE=$(mktemp "${TMPDIR:-/tmp}/cosmabot-known-hosts.XXXXXX"); then
+    echo "STOP: bootstrap-ssh known_hosts mktemp failed - paste the Terminal closed partway recovery box" >&2
+  else
+    export SSH_KNOWN_HOSTS_FILE
+    if ! HOSTKEY_JSON=$(az vm run-command invoke --resource-group "$RG" --name vm-cosmabot-prod-eus2-01 --command-id RunShellScript --scripts "cat /etc/ssh/ssh_host_ed25519_key.pub" -o json); then
+      echo "STOP: bootstrap-ssh host-key run-command failed - paste the Terminal closed partway recovery box" >&2
+      rm -f "$SSH_KNOWN_HOSTS_FILE"
+    elif ! HOSTKEY_LINE=$(printf '%s' "$HOSTKEY_JSON" | jq -r '.value[0].message | split("\n") | map(select(test("^ssh-ed25519 "))) | .[0] // empty'); then
+      echo "STOP: bootstrap-ssh host-key parse failed - paste the Terminal closed partway recovery box" >&2
+      rm -f "$SSH_KNOWN_HOSTS_FILE"
+    elif ! printf '%s' "$HOSTKEY_LINE" | grep -Eq '^ssh-ed25519 [A-Za-z0-9+/=]+'; then
+      echo "STOP: bootstrap-ssh host-key shape invalid - paste the Terminal closed partway recovery box" >&2
+      rm -f "$SSH_KNOWN_HOSTS_FILE"
+    else
+      HOSTKEY_BODY=$(printf '%s' "$HOSTKEY_LINE" | awk '{print $1" "$2}')
+      if ! printf '%s %s\n' "$VM_PUBLIC_IP" "$HOSTKEY_BODY" >"$SSH_KNOWN_HOSTS_FILE"; then
+        echo "STOP: bootstrap-ssh known_hosts write failed - paste the Terminal closed partway recovery box" >&2
+        rm -f "$SSH_KNOWN_HOSTS_FILE"
+      else
+        echo "PASS: bootstrap-ssh TEMP-JOHN-SSH-SECRETS-INSTALL open; host key pinned"
+        echo "NOTE: if this interactive ssh fails, or if a host-key pin STOP printed above, paste bootstrap-close or the Terminal closed partway recovery box to close the TEMP SSH rule"
+        ssh -i "$SSH_IDENTITY_PATH" -t -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" 'sudo -i'
+      fi
+    fi
+  fi
+fi
+```
+
+**Paste — copy host + logging bootstrap folders to the VM** (workstation; SSH
+`/32` still open from the box above). Places `host/` and sibling `logging/`
+under `/opt/cosmabot/vm/` so `../logging/retention.py` and
+`../logging/retention.json` resolve next to `bootstrap_host.py`. Uses the
+pinned `SSH_KNOWN_HOSTS_FILE` from the open box on every ssh. You should see
+`PASS: bootstrap folders on VM under /opt/cosmabot/vm`:
+
+```bash
+if ! test -n "${ADMIN_USERNAME:-}"; then
+  echo "STOP: bootstrap-copy ADMIN_USERNAME unset - export the reviewed admin_username first" >&2
+elif ! test -n "${SSH_IDENTITY_PATH:-}"; then
+  echo "STOP: bootstrap-copy SSH_IDENTITY_PATH unset - export the private key path matching admin_ssh_public_key first" >&2
+elif ! test -f "$SSH_IDENTITY_PATH"; then
+  echo "STOP: bootstrap-copy SSH_IDENTITY_PATH missing" >&2
+elif ! test -n "${VM_PUBLIC_IP:-}"; then
+  echo "STOP: bootstrap-copy VM_PUBLIC_IP unset - paste the bootstrap-ssh open box first" >&2
+elif ! test -n "${SSH_KNOWN_HOSTS_FILE:-}"; then
+  echo "STOP: bootstrap-copy SSH_KNOWN_HOSTS_FILE unset - paste the bootstrap-ssh open box first" >&2
+elif ! test -f "$SSH_KNOWN_HOSTS_FILE"; then
+  echo "STOP: bootstrap-copy SSH_KNOWN_HOSTS_FILE missing" >&2
+elif ! test -d infra/beta/vm/host; then
+  echo "STOP: bootstrap-copy infra/beta/vm/host missing - run from the repo root" >&2
+elif ! test -d infra/beta/vm/logging; then
+  echo "STOP: bootstrap-copy infra/beta/vm/logging missing - run from the repo root" >&2
+elif ! test -f infra/beta/vm/logging/retention.py; then
+  echo "STOP: bootstrap-copy infra/beta/vm/logging/retention.py missing" >&2
+elif ! test -f infra/beta/vm/logging/retention.json; then
+  echo "STOP: bootstrap-copy infra/beta/vm/logging/retention.json missing" >&2
+else
+  if ! tar -C infra/beta/vm -cf - host logging | ssh -i "$SSH_IDENTITY_PATH" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" 'sudo mkdir -p /opt/cosmabot/vm && sudo tar -C /opt/cosmabot/vm -xf - && sudo chown -R root:root /opt/cosmabot/vm'; then
+    echo "STOP: bootstrap-copy could not place host and logging under /opt/cosmabot/vm" >&2
+  else
+    if ! ssh -i "$SSH_IDENTITY_PATH" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" 'test -f /opt/cosmabot/vm/host/bootstrap_host.py && test -f /opt/cosmabot/vm/logging/retention.py && test -f /opt/cosmabot/vm/logging/retention.json'; then
+      echo "STOP: bootstrap-copy remote retention or bootstrap_host.py missing after transfer" >&2
+    else
+      echo "PASS: bootstrap folders on VM under /opt/cosmabot/vm"
+    fi
+  fi
+fi
+```
+
+**Paste — place creation receipt on the VM** (workstation; SSH `/32` still
+open; same ssh target, `-i` identity, and pinned `SSH_KNOWN_HOSTS_FILE` as the
+host/logging copy box). Pipes `$HOME/.cosmabot-sitting2/creation-receipt.json`
+into a root-owned mode-0600 regular file at the fixed path
+`/root/cosmabot-creation-receipt.json` (outside `/etc/cosmabot`; do not create
+`/etc/cosmabot` here). Verifies remote `sudo sha256sum` against the local
+`.sha256` sidecar (ssh exit status checked before parsing the hash) and STOPs
+on missing file or mismatch. On PASS it prints the two `export` lines to paste
+into the VM root shell before the bootstrap box
+(`BOOTSTRAP_CREATION_RECEIPT` fixed path and the 64-hex
+`BOOTSTRAP_CREATION_RECEIPT_SHA256`):
+
+```bash
+if ! test -n "${ADMIN_USERNAME:-}"; then
+  echo "STOP: receipt-place ADMIN_USERNAME unset - export the reviewed admin_username first" >&2
+elif ! test -n "${SSH_IDENTITY_PATH:-}"; then
+  echo "STOP: receipt-place SSH_IDENTITY_PATH unset - export the private key path matching admin_ssh_public_key first" >&2
+elif ! test -f "$SSH_IDENTITY_PATH"; then
+  echo "STOP: receipt-place SSH_IDENTITY_PATH missing" >&2
+elif ! test -n "${VM_PUBLIC_IP:-}"; then
+  echo "STOP: receipt-place VM_PUBLIC_IP unset - paste the bootstrap-ssh open box first" >&2
+elif ! test -n "${SSH_KNOWN_HOSTS_FILE:-}"; then
+  echo "STOP: receipt-place SSH_KNOWN_HOSTS_FILE unset - paste the bootstrap-ssh open box first" >&2
+elif ! test -f "$SSH_KNOWN_HOSTS_FILE"; then
+  echo "STOP: receipt-place SSH_KNOWN_HOSTS_FILE missing" >&2
+elif ! test -f "$HOME/.cosmabot-sitting2/creation-receipt.json"; then
+  echo "STOP: receipt-place local creation-receipt.json missing - paste the build-creation-receipt box first" >&2
+elif ! test -f "$HOME/.cosmabot-sitting2/creation-receipt.sha256"; then
+  echo "STOP: receipt-place local creation-receipt.sha256 missing - paste the build-creation-receipt box first" >&2
+elif ! LOCAL_RECEIPT_SHA256=$(tr -d '[:space:]' < "$HOME/.cosmabot-sitting2/creation-receipt.sha256"); then
+  echo "STOP: receipt-place could not read local creation-receipt.sha256" >&2
+elif ! test -n "$LOCAL_RECEIPT_SHA256"; then
+  echo "STOP: receipt-place local sha256 empty" >&2
+elif ! printf '%s' "$LOCAL_RECEIPT_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "STOP: receipt-place local sha256 must be 64 lowercase hex chars" >&2
+else
+  if ! ssh -i "$SSH_IDENTITY_PATH" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" "sudo sh -c 'cat > /root/cosmabot-creation-receipt.json && chown root:root /root/cosmabot-creation-receipt.json && chmod 0600 /root/cosmabot-creation-receipt.json'" < "$HOME/.cosmabot-sitting2/creation-receipt.json"; then
+    echo "STOP: receipt-place could not write /root/cosmabot-creation-receipt.json on the VM" >&2
+  else
+    if ! REMOTE_SHA_RAW=$(ssh -n -i "$SSH_IDENTITY_PATH" -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" 'sudo sha256sum /root/cosmabot-creation-receipt.json'); then
+      echo "STOP: receipt-place remote sudo sha256sum failed" >&2
+    else
+      REMOTE_RECEIPT_SHA256=${REMOTE_SHA_RAW%% *}
+      if ! test -n "$REMOTE_RECEIPT_SHA256"; then
+        echo "STOP: receipt-place remote sha256 empty" >&2
+      elif ! test "$REMOTE_RECEIPT_SHA256" = "$LOCAL_RECEIPT_SHA256"; then
+        echo "STOP: receipt-place remote sha256 does not match local creation-receipt.sha256" >&2
+      else
+        echo "PASS: receipt placed at /root/cosmabot-creation-receipt.json (sha256 matched)"
+        echo "Paste these two lines into the VM root shell before the bootstrap box:"
+        echo "export BOOTSTRAP_CREATION_RECEIPT=/root/cosmabot-creation-receipt.json"
+        echo "export BOOTSTRAP_CREATION_RECEIPT_SHA256=${LOCAL_RECEIPT_SHA256}"
+      fi
+    fi
+  fi
+fi
+```
+
+**Paste — `#389` host bootstrap** (run as root in the prod VM root shell;
+creates `/etc/cosmabot`). Exact command shape from
+`infra/beta/vm/host/README.md`
+(`python3 bootstrap_host.py --profile cosmabot-vm-prod-v1 ...`). After the
+receipt-place paste, open a root shell again if needed with the pinned host
+key (`ssh -i "$SSH_IDENTITY_PATH" -t -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" 'sudo -i'`),
+paste the two `export` lines that box printed, then `cd /opt/cosmabot/vm/host`
+so `bootstrap_host.py` and `../logging/retention.py` /
+`../logging/retention.json` are present. This box runs as root, sets
+`BOOTSTRAP_CREATION_RECEIPT` to the fixed VM path
+`/root/cosmabot-creation-receipt.json`, and STOPs unless that file exists and
+its `sha256sum` equals the pasted `BOOTSTRAP_CREATION_RECEIPT_SHA256`. Set
+`FORMAT_APPROVAL_DISK_ID` by hand first to the exact data-disk ARM ID from the
+receipt tool's printed `disk_id=` line or the portal; this paste STOPs if that
+export is unset or does not exactly equal the receipt `disk_id`, and passes
+only `FORMAT_APPROVAL_DISK_ID` to `--format-new-empty-disk` (so the format
+approval is not a circular re-read of the same receipt field). The 24-hour
+window is the receipt field `apply_started_utc`: this paste reads that field
+and STOPs before any host change when the receipt is older than 24 hours or in
+the future (stop and tell the CTO; no re-apply step here). Retention files are
+checked before `bootstrap_host.py` runs so package install cannot start with a
+missing sibling. You should see the receipt exports and
+`FORMAT_APPROVAL_DISK_ID` already set, then the bootstrap JSON receipt print
+(no secret values). Do **not** enable `cosmabot-prod.service` yet:
+
+```bash
+BOOTSTRAP_CREATION_RECEIPT=/root/cosmabot-creation-receipt.json
+if ! test -f bootstrap_host.py; then
+  echo "STOP: bootstrap_host.py missing - cd to /opt/cosmabot/vm/host first" >&2
+elif ! test -f ../logging/retention.py; then
+  echo "STOP: bootstrap ../logging/retention.py missing - paste the bootstrap-copy box first" >&2
+elif ! test -f ../logging/retention.json; then
+  echo "STOP: bootstrap ../logging/retention.json missing - paste the bootstrap-copy box first" >&2
+elif ! test -n "${BOOTSTRAP_CREATION_RECEIPT_SHA256:-}"; then
+  echo "STOP: bootstrap BOOTSTRAP_CREATION_RECEIPT_SHA256 unset - paste the two export lines from the receipt-place box first" >&2
+elif ! test -f "$BOOTSTRAP_CREATION_RECEIPT"; then
+  echo "STOP: bootstrap /root/cosmabot-creation-receipt.json missing - paste the receipt-place box first" >&2
+elif ! BOOTSTRAP_REMOTE_SHA256=$(sha256sum "$BOOTSTRAP_CREATION_RECEIPT" | awk '{print $1}'); then
+  echo "STOP: bootstrap could not sha256sum /root/cosmabot-creation-receipt.json" >&2
+elif ! test "$BOOTSTRAP_REMOTE_SHA256" = "$BOOTSTRAP_CREATION_RECEIPT_SHA256"; then
+  echo "STOP: bootstrap receipt sha256sum does not equal BOOTSTRAP_CREATION_RECEIPT_SHA256" >&2
+elif ! python3 -c 'import datetime as dt, json, sys
+receipt = json.load(open(sys.argv[1], encoding="utf-8"))
+started = dt.datetime.fromisoformat(str(receipt["apply_started_utc"]).replace("Z", "+00:00"))
+now = dt.datetime.now(dt.timezone.utc)
+age = now - started
+if age < dt.timedelta(0) or age > dt.timedelta(hours=24):
+    raise SystemExit(1)
+' "$BOOTSTRAP_CREATION_RECEIPT"; then
+  echo "STOP: bootstrap apply_started_utc older than 24 hours or in the future - stop and tell the CTO" >&2
+elif ! BOOTSTRAP_EXPECTED_DEVICE=$(readlink -f /dev/disk/azure/scsi1/lun0); then
+  echo "STOP: bootstrap could not resolve /dev/disk/azure/scsi1/lun0" >&2
+elif ! printf '%s' "$BOOTSTRAP_EXPECTED_DEVICE" | grep -Eq '^/dev/sd[a-z]+$'; then
+  echo "STOP: bootstrap expected device must be /dev/sdX from lun0" >&2
+elif ! BOOTSTRAP_VM_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["vm_id"])' "$BOOTSTRAP_CREATION_RECEIPT"); then
+  echo "STOP: bootstrap could not read vm_id from receipt" >&2
+elif ! BOOTSTRAP_DISK_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["disk_id"])' "$BOOTSTRAP_CREATION_RECEIPT"); then
+  echo "STOP: bootstrap could not read disk_id from receipt" >&2
+elif ! test -n "${FORMAT_APPROVAL_DISK_ID:-}"; then
+  echo "STOP: bootstrap FORMAT_APPROVAL_DISK_ID unset - set it by hand to the disk_id from the receipt tool print or the portal" >&2
+elif ! test "$FORMAT_APPROVAL_DISK_ID" = "$BOOTSTRAP_DISK_ID"; then
+  echo "STOP: bootstrap FORMAT_APPROVAL_DISK_ID must exactly equal the receipt disk_id" >&2
+else
+  python3 bootstrap_host.py \
+    --profile cosmabot-vm-prod-v1 \
+    --vm-id "$BOOTSTRAP_VM_ID" \
+    --disk-id "$BOOTSTRAP_DISK_ID" \
+    --expected-device "$BOOTSTRAP_EXPECTED_DEVICE" \
+    --creation-receipt "$BOOTSTRAP_CREATION_RECEIPT" \
+    --creation-receipt-sha256 "$BOOTSTRAP_CREATION_RECEIPT_SHA256" \
+    --format-new-empty-disk "$FORMAT_APPROVAL_DISK_ID"
+fi
+```
+
+**Paste — close SSH `/32` after `#389` bootstrap** (workstation; same open
+rule name the secrets session will reuse). Design: when prerequisites are
+present, `cosmabot_ssh_nsg_close_and_verify` **always** runs so the temporary
+SSH `/32` rule is closed and verified no matter what the host-file check
+returns. The host check must use SSH, so it runs first with
+`sudo test -f /etc/cosmabot/host-bootstrap.json` when `SSH_KNOWN_HOSTS_FILE` is
+set (`/etc/cosmabot` is root-owned mode 0700 after bootstrap). If that file is
+unset or missing, skip the host check, leave `BOOTSTRAP_HOST_OK=0`, and still
+run close-and-verify (the close fence falls back to `/dev/null` for
+`UserKnownHostsFile`). Then close runs on both the present and missing
+branches. If the host file is missing after a successful close, print STOP
+(secrets window blocked; rule already closed) and name the Terminal closed
+partway recovery box if the rule may still exist from another session. Exports
+`SSH_KNOWN_HOSTS_FILE` for the close-verify SSH probe when present. You should
+see the close PASS (and host-bootstrap present) before any second vault window
+or §4.5 secrets session:
+
+```bash
+if ! test -n "${RG:-}"; then
+  echo "STOP: bootstrap-close RG unset - paste Sitting 2 start box first" >&2
+elif ! test -n "${SECRETS_TRANSPORT_PY:-}"; then
+  echo "STOP: bootstrap-close SECRETS_TRANSPORT_PY unset - paste the bootstrap-ssh open box first" >&2
+elif ! test -f "$SECRETS_TRANSPORT_PY"; then
+  echo "STOP: bootstrap-close SECRETS_TRANSPORT_PY missing" >&2
+elif ! test -n "${VM_PUBLIC_IP:-}"; then
+  echo "STOP: bootstrap-close VM_PUBLIC_IP unset - paste the bootstrap-ssh open box first" >&2
+elif ! test -n "${ADMIN_USERNAME:-}"; then
+  echo "STOP: bootstrap-close ADMIN_USERNAME unset - export the reviewed admin_username first" >&2
+elif ! test -n "${SSH_IDENTITY_PATH:-}"; then
+  echo "STOP: bootstrap-close SSH_IDENTITY_PATH unset - export the private key path matching admin_ssh_public_key first" >&2
+elif ! test -f "$SSH_IDENTITY_PATH"; then
+  echo "STOP: bootstrap-close SSH_IDENTITY_PATH missing" >&2
+elif ! test -f infra/beta/vm/host/fences/fence-ssh-nsg-close-verify.sh; then
+  echo "STOP: bootstrap-close fence-ssh-nsg-close-verify.sh missing - run from the repo root" >&2
+else
+  export RG SECRETS_TRANSPORT_PY VM_PUBLIC_IP ADMIN_USERNAME SSH_IDENTITY_PATH
+  if test -n "${SSH_KNOWN_HOSTS_FILE:-}"; then
+    export SSH_KNOWN_HOSTS_FILE
+  fi
+  source infra/beta/vm/host/fences/fence-ssh-nsg-close-verify.sh
+  BOOTSTRAP_HOST_OK=0
+  if test -n "${SSH_KNOWN_HOSTS_FILE:-}" && test -f "$SSH_KNOWN_HOSTS_FILE"; then
+    if ssh -n -i "$SSH_IDENTITY_PATH" -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS_FILE}" "${ADMIN_USERNAME}@${VM_PUBLIC_IP}" 'sudo test -f /etc/cosmabot/host-bootstrap.json'; then
+      BOOTSTRAP_HOST_OK=1
+    fi
+  fi
+  if ! cosmabot_ssh_nsg_close_and_verify; then
+    echo "STOP: bootstrap-close cosmabot_ssh_nsg_close_and_verify failed" >&2
+  elif ! test "$BOOTSTRAP_HOST_OK" = "1"; then
+    echo "STOP: bootstrap-close /etc/cosmabot/host-bootstrap.json missing - TEMP SSH rule already closed and verified; secrets window blocked; if a TEMP rule may still exist use the Terminal closed partway recovery box" >&2
+  else
+    echo "PASS: TEMP SSH rule closed and verified; /etc/cosmabot/host-bootstrap.json present"
+  fi
+fi
+```
+
+**Paste — workstation `--stage-from-vault` (full secret set)** (after the
+second vault window is open with `cosmabot_kv_open_john_32`; uses Sitting 2
+start exports `RG` / `PROD_KV_NAME`). Omitting `--secret-name` stages the full
+catalog so `--check-staging-complete` / the §4.5 session gate can PASS. STOPs
+if `LOCAL_STAGING` is already set and that directory exists (use guarded rm or
+the Terminal closed partway recovery box first) instead of re-running
+`mktemp`. Keep the same `$LOCAL_STAGING` for §4.5 after a successful stage.
+You should see `PASS: workstation stage complete` (names / pass-fail only;
+values not printed):
+
+```bash
+if ! test -n "${RG:-}"; then
+  echo "STOP: stage-from-vault RG unset - paste Sitting 2 start box first" >&2
+elif ! test -n "${PROD_KV_NAME:-}"; then
+  echo "STOP: stage-from-vault PROD_KV_NAME unset - paste Sitting 2 start box first" >&2
+elif ! test -f infra/beta/vm/host/secrets_transport.py; then
+  echo "STOP: stage-from-vault secrets_transport.py missing - run from the repo root" >&2
+elif test -n "${LOCAL_STAGING:-}" && test -d "${LOCAL_STAGING}"; then
+  echo "STOP: stage-from-vault LOCAL_STAGING already set and exists - use guarded rm or the Terminal closed partway recovery box first" >&2
+elif ! LOCAL_STAGING=$(mktemp -d /tmp/cosmabot-staging.XXXXXX); then
+  echo "STOP: stage-from-vault mktemp failed" >&2
+elif ! chmod 700 "$LOCAL_STAGING"; then
+  echo "STOP: stage-from-vault chmod 700 failed" >&2
+elif ! python3 infra/beta/vm/host/secrets_transport.py \
+  --profile cosmabot-vm-prod-v1 \
+  --resource-group "$RG" \
+  --vault-name "$PROD_KV_NAME" \
+  --stage-from-vault \
+  --staging-dir "$LOCAL_STAGING"; then
+  echo "STOP: stage-from-vault tool failed" >&2
+else
+  export LOCAL_STAGING
+  echo "PASS: workstation stage complete"
+fi
+```
 
 **Close-and-verify (vault + NSG) is MANDATORY before any tofu plan or apply** —
 otherwise the temporary NSG rule shows as drift and/or the vault stays open.
@@ -1982,7 +2412,9 @@ cosmabot_compare_bundle_to_baseline() {
 
 Do not ship or admit a candidate that fails the STOP checks or the baseline
 compare. Re-record the baseline only when John accepts a new known-good build.
-Keep N3 marked **Pending** until that acceptance exists.
+Keep N3 marked **Pending** until that acceptance exists. When John approves the
+first package admission, run the [go-live latch step](#step-9-go-live-latch-at-first-package-admit)
+before opening access to that package.
 
 ### 4.3 Interrupted Key Vault access window
 
@@ -2175,18 +2607,50 @@ live in `infra/beta/vm/host/fences/`:
 Use the same terminal and the same `$LOCAL_STAGING` folder from §4.1 step 2
 (do not run `mktemp` again — a second folder would orphan the staged secrets).
 
+**Before the session box:** export `RELEASE_ID` to the reviewed release id for
+this install, `ADMIN_USERNAME` to the reviewed prod `admin_username`, and
+`SSH_IDENTITY_PATH` to the private key path that matches
+`admin_ssh_public_key`. You should see all three already set (`test -n`
+succeeds) before you paste. `RG`, `PROD_KV_NAME`, and `LOCAL_STAGING` come from
+the Sitting 2 start box and the stage-from-vault box. `VM_PUBLIC_IP` and
+`SECRETS_TRANSPORT_PY` are derived in the box.
+
 **Order:** with that `$LOCAL_STAGING` still set, source the open/install/close
 fences, then invoke the session wrapper (it traps EXIT/INT/TERM so
 close-and-verify always runs):
 
 ```bash
-chmod 700 "$LOCAL_STAGING"
-export RG=rg-cosmabot-prod-eus2-01 VM_PUBLIC_IP=… RELEASE_ID=… LOCAL_STAGING PROD_KV_NAME=… SECRETS_TRANSPORT_PY=…/secrets_transport.py ADMIN_USERNAME=… SSH_IDENTITY_PATH=…/id_ed25519
-source infra/beta/vm/host/fences/fence-ssh-nsg-open.sh
-source infra/beta/vm/host/fences/fence-ssh-secrets-install.sh
-source infra/beta/vm/host/fences/fence-ssh-nsg-close-verify.sh
-source infra/beta/vm/host/fences/fence-ssh-secrets-session.sh
-cosmabot_ssh_secrets_session
+if ! test -n "${LOCAL_STAGING:-}"; then
+  echo "STOP: session LOCAL_STAGING unset - paste the stage-from-vault box first" >&2
+elif ! test -n "${RG:-}"; then
+  echo "STOP: session RG unset - paste Sitting 2 start box first" >&2
+elif ! test -n "${PROD_KV_NAME:-}"; then
+  echo "STOP: session PROD_KV_NAME unset - paste Sitting 2 start box first" >&2
+elif ! test -n "${RELEASE_ID:-}"; then
+  echo "STOP: session RELEASE_ID unset - export the reviewed release id first" >&2
+elif ! test -n "${ADMIN_USERNAME:-}"; then
+  echo "STOP: session ADMIN_USERNAME unset - export the reviewed admin_username first" >&2
+elif ! test -n "${SSH_IDENTITY_PATH:-}"; then
+  echo "STOP: session SSH_IDENTITY_PATH unset - export the private key path matching admin_ssh_public_key first" >&2
+elif ! test -f "$SSH_IDENTITY_PATH"; then
+  echo "STOP: session SSH_IDENTITY_PATH missing" >&2
+elif ! test -f infra/beta/vm/host/secrets_transport.py; then
+  echo "STOP: session secrets_transport.py missing - run from the repo root" >&2
+elif ! VM_PUBLIC_IP=$(az network public-ip show --resource-group "$RG" --name pip-cosmabot-prod-eus2-01 --query ipAddress -o tsv); then
+  echo "STOP: session could not read pip-cosmabot-prod-eus2-01" >&2
+elif ! test -n "$VM_PUBLIC_IP"; then
+  echo "STOP: session VM_PUBLIC_IP empty" >&2
+elif ! chmod 700 "$LOCAL_STAGING"; then
+  echo "STOP: session chmod 700 LOCAL_STAGING failed" >&2
+else
+  export RELEASE_ID ADMIN_USERNAME SSH_IDENTITY_PATH LOCAL_STAGING RG PROD_KV_NAME VM_PUBLIC_IP
+  export SECRETS_TRANSPORT_PY="$PWD/infra/beta/vm/host/secrets_transport.py"
+  source infra/beta/vm/host/fences/fence-ssh-nsg-open.sh
+  source infra/beta/vm/host/fences/fence-ssh-secrets-install.sh
+  source infra/beta/vm/host/fences/fence-ssh-nsg-close-verify.sh
+  source infra/beta/vm/host/fences/fence-ssh-secrets-session.sh
+  cosmabot_ssh_secrets_session
+fi
 ```
 
 `LOCAL_STAGING` must match `mktemp -d /tmp/cosmabot-staging.XXXXXX` (six random
@@ -2198,12 +2662,45 @@ fences print names / rule metadata / pass-fail only.
 
 #### Terminal closed partway — recovery
 
-If the session dies while `TEMP-JOHN-SSH-SECRETS-INSTALL` may still exist, source
-**only** `fence-ssh-nsg-recovery.sh` (self-contained) and invoke
-`cosmabot_ssh_nsg_recovery_if_stranded` (deletes the rule by fixed name,
-verifies absence + deny-all at 4000, removes stranded local staging via its own
-guarded rm). If staging remains afterwards: STOP, never PASS. Then do not
-plan/apply until that PASS prints.
+If the session dies while `TEMP-JOHN-SSH-SECRETS-INSTALL` may still exist, use
+the paste box below. Prefer a terminal that still has `LOCAL_STAGING` set to
+the same folder from §4.1 step 2 (the `mktemp -d /tmp/cosmabot-staging.XXXXXX`
+path). Behaviour:
+
+- `LOCAL_STAGING` set but the wrong shape: STOP (recovery does not run).
+- `LOCAL_STAGING` unset (new or dead terminal): print a NOTE that any leftover
+  staging folder must be checked and removed by hand, then still source
+  **only** `fence-ssh-nsg-recovery.sh` and run
+  `cosmabot_ssh_nsg_recovery_if_stranded` so the SSH `/32` rule is deleted.
+- `LOCAL_STAGING` set with a valid shape: run as now (delete rule, verify
+  deny-all at 4000, guarded staging rm).
+
+If staging remains afterwards under a valid path: STOP, never PASS. Do not
+plan/apply until the recovery PASS prints. Also close the vault (§4.1 /
+`cosmabot_kv_close_john_32`) if it is still open.
+
+```bash
+if test -n "${LOCAL_STAGING:-}" && ! printf '%s' "$LOCAL_STAGING" | grep -Eq '^(/private)?/tmp/cosmabot-staging\.[A-Za-z0-9]{6}$'; then
+  echo "STOP: recovery LOCAL_STAGING must match /tmp/cosmabot-staging.XXXXXX or /private/tmp/cosmabot-staging.XXXXXX" >&2
+else
+  if test -z "${RG:-}"; then
+    RG=rg-cosmabot-prod-eus2-01
+  fi
+  if ! printf '%s' "$RG" | grep -Eq '^rg-cosmabot-prod-eus2-01$'; then
+    echo "STOP: recovery RG must be rg-cosmabot-prod-eus2-01" >&2
+  else
+    if ! test -n "${LOCAL_STAGING:-}"; then
+      echo "NOTE: recovery LOCAL_STAGING unset - check and remove any leftover cosmabot-staging folder by hand; continuing NSG recovery" >&2
+    fi
+    export RG
+    if test -n "${LOCAL_STAGING:-}"; then
+      export LOCAL_STAGING
+    fi
+    source infra/beta/vm/host/fences/fence-ssh-nsg-recovery.sh
+    cosmabot_ssh_nsg_recovery_if_stranded
+  fi
+fi
+```
 
 ### 4.4 Mac-side fence syntax proof
 
@@ -2384,11 +2881,12 @@ continue-prep yes, then John's hands-on bootstrap/secrets, then agents):**
    path). Host reach via `TEMP-JOHN-SSH-SECRETS-INSTALL` (#388 / §4.5).
 4. **One order — John's hands-on** (Sitting 2 row 5 / after format-disk yes +
    continue-prep yes / checklist): `#389` prod host bootstrap with
-   `--profile cosmabot-vm-prod-v1` and the prod creation receipt
-   (`infra/beta/vm/host/bootstrap_host.py`,
-   `infra/beta/vm/host/creation-receipt.prod.example.json`) so `/etc/cosmabot`
-   exists. The `cosmabot-prod.service` **file** exists; enable only after
-   secrets and acceptance (step 10). Matches §1 John's hands-on step 1.
+   `--profile cosmabot-vm-prod-v1`, the receipt from `build_creation_receipt.py`
+   placed at `/root/cosmabot-creation-receipt.json`, and hand-set
+   `FORMAT_APPROVAL_DISK_ID` (`infra/beta/vm/host/bootstrap_host.py`) so
+   `/etc/cosmabot` (including `host-bootstrap.json`) exists. The
+   `cosmabot-prod.service` **file** exists; enable only after secrets and
+   acceptance (step 10). Matches §1 John's hands-on step 1.
 5. **Install — John's hands-on** mode-0400 secret files with
    `infra/beta/vm/host/secrets_transport.py` (T-PROD-3-SECRETS / `#388`):
    **second vault window** + `TEMP-JOHN-SSH-SECRETS-INSTALL` — re-open §4.1 →
@@ -2453,6 +2951,273 @@ continue-prep yes, then John's hands-on bootstrap/secrets, then agents):**
     this doc mirrors `release-r7` pointer-switch + in-repo host/runtime READMEs.
 
 ---
+
+### (c) Workload recreate day (off-by-default; `--recreate-workload`)
+
+Use only when John has approved a recreate of `azurerm_linux_virtual_machine.workload`
+and `azurerm_managed_disk.data` for `rg-cosmabot-prod-eus2-01`. Mode is off by
+default (`allow_workload_recreate=false`). Do not touch
+`infra/beta/vm/host/bootstrap_host.py` or its 24h rule from this path. Coding
+agents must not run apply. Order is mandatory. After go-live, the private
+directory holds `workload-live.json` (mode 0600); `--recreate-workload` then
+refuses in prepare, plan, and apply.
+
+Pasteable fences below are wrapped in functions so a failed check stops the
+paste with `return 1` without killing the operator SSH session. Do not add
+`set -e` or bare `exit` at the top level of these pastes.
+
+The recreated VM has a **new SSH host key**. Sitting 2 boxes must re-pin it;
+start with a fresh `known_hosts` file for this VM and do not reuse a pre-recreate file.
+
+#### Step 0. Fingerprint for John's review (before any refresh)
+
+Print the reviewed foundation digests and stop for John's eyes before a
+module-snapshot refresh:
+
+```bash
+cosmabot_recreate_print_fingerprint() {
+  SOURCE_SHA256="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "infra/beta/vm/prod/foundation"); import bootstrap_local as b; print(b.fingerprint()["source_sha256"])')" || return 1
+  LOCK_SHA256="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "infra/beta/vm/prod/foundation"); import bootstrap_local as b; print(b.fingerprint()["lock_sha256"])')" || return 1
+  echo "SOURCE_SHA256=${SOURCE_SHA256}"
+  echo "LOCK_SHA256=${LOCK_SHA256}"
+  echo "STOP: John reviews SOURCE_SHA256 and LOCK_SHA256 before any refresh or recreate continue"
+  return 1
+}
+cosmabot_recreate_print_fingerprint
+```
+
+If the live private `module/` still pins the first-apply `*.tf` snapshot and
+`--recheck` / `--recover` / `--recreate-workload` refuse with
+`Private module snapshot changed`, run the sanctioned refresh first (clean
+checkout of a commit on `origin/main` only; prints `*.tf` diffs; backs up
+prior `manifest.source` to `manifest.source.pre-refresh-<UTC>.json` before
+overwrite; binds the new digests John must approve):
+
+```bash
+cosmabot_refresh_module_snapshot() {
+  test -n "${PRIVATE_DIR:-}" || { echo "STOP: PRIVATE_DIR unset" >&2; return 1; }
+  test -n "${SOURCE_SHA256:-}" || { echo "STOP: SOURCE_SHA256 unset" >&2; return 1; }
+  test -n "${LOCK_SHA256:-}" || { echo "STOP: LOCK_SHA256 unset" >&2; return 1; }
+  python3 infra/beta/vm/prod/foundation/bootstrap_local.py refresh-module-snapshot \
+    --private-dir "$PRIVATE_DIR" \
+    --source-sha256 "$SOURCE_SHA256" \
+    --lock-sha256 "$LOCK_SHA256" \
+    --confirm-refresh || return 1
+  echo "PASS: module snapshot refresh bound new digests; prior manifest.source backed up under PRIVATE_DIR"
+}
+cosmabot_refresh_module_snapshot
+```
+
+#### Step 1. Disk metadata check
+
+This fence checks Azure disk **metadata only** (`createOption`, size, attachment).
+It does not prove the volume has never been written. Write-bytes / ops evidence
+is Sitting 2 host bootstrap with the reviewed creation receipt
+(`infra/beta/vm/host/bootstrap_host.py --format-new-empty-disk`, after step 7).
+John's typed approval on the recreate plan hashes is John's acceptance that
+recreating the data disk means **data loss** of whatever was on that volume.
+
+```bash
+cosmabot_recreate_disk_evidence() {
+  test -n "${RG:-}" || { echo "STOP: RG unset" >&2; return 1; }
+  test -n "${SUBSCRIPTION_ID:-}" || { echo "STOP: SUBSCRIPTION_ID unset" >&2; return 1; }
+  echo "INFO: metadata-only check; write-bytes/ops evidence is Sitting 2 format with creation receipt"
+  echo "INFO: recreate approval is John's acceptance of data loss on data-vm-cosmabot-prod-eus2-01"
+  az disk show \
+    --resource-group "$RG" \
+    --subscription "$SUBSCRIPTION_ID" \
+    --name data-vm-cosmabot-prod-eus2-01 \
+    --query "{name:name,createOption:creationData.createOption,sizeGb:diskSizeGb,managedBy:managedBy}" \
+    --output json || return 1
+}
+cosmabot_recreate_disk_evidence
+```
+
+Stop unless `createOption` is `Empty`, `sizeGb` is `128`, and `managedBy` is empty or the full workload VM ID.
+
+#### Step 2. Recheck is clean
+
+Precondition: TEMP SSH is closed via the existing bootstrap-close box before
+this step and through step 6. Do not open a TEMP SSH rule during recreate
+plan/apply.
+
+```bash
+cosmabot_recreate_recheck() {
+  test -n "${SUBSCRIPTION_ID:-}" || { echo "STOP: SUBSCRIPTION_ID unset" >&2; return 1; }
+  test -n "${SOURCE_SHA256:-}" || { echo "STOP: SOURCE_SHA256 unset" >&2; return 1; }
+  test -n "${LOCK_SHA256:-}" || { echo "STOP: LOCK_SHA256 unset" >&2; return 1; }
+  test -n "${TOFU_BIN:-}" || { echo "STOP: TOFU_BIN unset" >&2; return 1; }
+  test -n "${PROVIDER_MIRROR:-}" || { echo "STOP: PROVIDER_MIRROR unset" >&2; return 1; }
+  test -n "${PROD_INPUTS:-}" || { echo "STOP: PROD_INPUTS unset" >&2; return 1; }
+  test -n "${PRIVATE_DIR:-}" || { echo "STOP: PRIVATE_DIR unset" >&2; return 1; }
+  bash infra/beta/review-cosmabot-prod-foundation.sh \
+    --recheck \
+    --subscription-id "$SUBSCRIPTION_ID" \
+    --inputs "$PROD_INPUTS" \
+    --private-dir "$PRIVATE_DIR" \
+    --source-sha256 "$SOURCE_SHA256" \
+    --lock-sha256 "$LOCK_SHA256" \
+    --tofu "$TOFU_BIN" \
+    --provider-mirror "$PROVIDER_MIRROR" || return 1
+}
+cosmabot_recreate_recheck
+```
+
+Stop unless this exits 0 (0 add / 0 change / 0 destroy / 0 replace).
+
+#### Step 3. Recreate plan
+
+```bash
+cosmabot_recreate_plan() {
+  test -n "${SUBSCRIPTION_ID:-}" || { echo "STOP: SUBSCRIPTION_ID unset" >&2; return 1; }
+  test -n "${SOURCE_SHA256:-}" || { echo "STOP: SOURCE_SHA256 unset" >&2; return 1; }
+  test -n "${LOCK_SHA256:-}" || { echo "STOP: LOCK_SHA256 unset" >&2; return 1; }
+  test -n "${TOFU_BIN:-}" || { echo "STOP: TOFU_BIN unset" >&2; return 1; }
+  test -n "${PROVIDER_MIRROR:-}" || { echo "STOP: PROVIDER_MIRROR unset" >&2; return 1; }
+  test -n "${PROD_INPUTS:-}" || { echo "STOP: PROD_INPUTS unset" >&2; return 1; }
+  test -n "${PRIVATE_DIR:-}" || { echo "STOP: PRIVATE_DIR unset" >&2; return 1; }
+  bash infra/beta/review-cosmabot-prod-foundation.sh \
+    --recreate-workload \
+    --subscription-id "$SUBSCRIPTION_ID" \
+    --inputs "$PROD_INPUTS" \
+    --private-dir "$PRIVATE_DIR" \
+    --source-sha256 "$SOURCE_SHA256" \
+    --lock-sha256 "$LOCK_SHA256" \
+    --tofu "$TOFU_BIN" \
+    --provider-mirror "$PROVIDER_MIRROR" || return 1
+}
+cosmabot_recreate_plan
+```
+
+Record the printed `plan_sha256` and `summary_sha256`. Confirm the summary lists
+exact create-or-replace addresses for the workload VM, data disk, and data-disk
+attachment (mid-replace recovery may be create-only for addresses absent from
+state). Keep TEMP SSH closed (bootstrap-close) through this step.
+
+#### Step 4. John's typed yes on both hashes
+
+John types **yes** on the exact recreate `plan_sha256` and `summary_sha256`, then
+binds a four-key approval file (mode 0600, outside the repo) with `reviewer`,
+`review_reference`, `plan_sha256`, and `summary_sha256` only. That **yes** is
+John's acceptance of data loss on the recreated data disk.
+
+#### Step 5. Apply
+
+```bash
+cosmabot_recreate_apply() {
+  test -n "${PRIVATE_DIR:-}" || { echo "STOP: PRIVATE_DIR unset" >&2; return 1; }
+  test -n "${RECREATE_APPROVAL:-}" || { echo "STOP: RECREATE_APPROVAL unset" >&2; return 1; }
+  bash infra/beta/apply-cosmabot-prod-foundation.sh \
+    --recreate-workload \
+    --confirm-apply \
+    --approval "$RECREATE_APPROVAL" \
+    --private-dir "$PRIVATE_DIR" || return 1
+}
+cosmabot_recreate_apply
+```
+
+Pre-apply refuses an unattached / wrong-VM `osdisk-vm-cosmabot-prod-eus2-01`.
+Pre-apply runs `az disk list` filtered to `data-vm-cosmabot-prod-eus2-01`.
+The recomputed plan summary determines whether the disk must exist. A replace
+requires exactly one disk record. A create-only action also allows an empty
+list. Any returned disk must have `createOption` of `Empty`, `diskSizeGb` of
+`128`, and `managedBy` empty or matching the workload VM id. CLI failures,
+invalid JSON, non-array output, and multiple disk records all cause refusal.
+Post-apply (and ApplyAttempted) refuse if the OS disk is missing or unattached.
+Keep TEMP SSH closed (bootstrap-close) through this step.
+
+#### Step 5a. Orphan OS disk resolution (human decision; never deletes)
+
+If preflight or post-apply refuses because `osdisk-vm-cosmabot-prod-eus2-01`
+exists unattached or attached to the wrong VM, paste this fence. It only lists
+facts and stops for John's decision. It never deletes, updates, or detaches.
+
+```bash
+cosmabot_recreate_os_disk_orphan_inspect() {
+  test -n "${RG:-}" || { echo "STOP: RG unset" >&2; return 1; }
+  test -n "${SUBSCRIPTION_ID:-}" || { echo "STOP: SUBSCRIPTION_ID unset" >&2; return 1; }
+  echo "INFO: inspect-only; this fence never deletes or detaches disks"
+  az disk show \
+    --resource-group "$RG" \
+    --subscription "$SUBSCRIPTION_ID" \
+    --name osdisk-vm-cosmabot-prod-eus2-01 \
+    --query "{name:name,managedBy:managedBy,diskState:diskState,timeCreated:timeCreated}" \
+    --output json || return 1
+  echo "STOP: human decision required before any recreate continue; do not delete from this paste"
+  return 1
+}
+cosmabot_recreate_os_disk_orphan_inspect
+```
+
+#### Step 5b. Mid-replace recovery
+
+If a prior recreate apply stopped after destroying the VM and/or data disk,
+re-run prepare then plan then apply with `--recreate-workload`. The planner lists
+state and passes `-replace` only for addresses still present; addresses absent
+from state are planned as create-only. The sanitiser still requires the exact
+three-address set (VM + data disk + attachment) and refuses any other touch.
+If the data disk has a create-only action, preflight can proceed when the
+filtered Azure disk list is empty. If Azure returns the disk, it must pass
+the metadata checks in step 5. An absent data disk with a replace action
+causes preflight to refuse.
+If Azure still holds an orphan `osdisk-vm-cosmabot-prod-eus2-01` not attached to
+`vm-cosmabot-prod-eus2-01`, preflight refuses until that disk is resolved via the
+orphan-inspect fence above.
+
+#### Step 6. Recheck
+
+Repeat step 2. Stop unless the post-recreate recheck exits 0. Keep TEMP SSH
+closed (bootstrap-close) through this step.
+
+#### Step 7. Build the creation receipt and run Sitting 2 within 24h
+
+Build the host creation receipt with
+`infra/beta/vm/host/build_creation_receipt.py` (depends on PR #397 merging
+first; do not invent a substitute). Then run Sitting 2 (format empty disk +
+secrets install) within 24 hours of the recreate apply. Sitting 2 format with
+the creation receipt is the write-bytes / ops evidence for the data disk.
+Re-pin the new VM host key in Sitting 2; do not reuse pre-recreate `known_hosts`.
+
+```bash
+cosmabot_recreate_build_receipt() {
+  test -n "${RECEIPT_OUT_DIR:-}" || { echo "STOP: RECEIPT_OUT_DIR unset" >&2; return 1; }
+  test -f infra/beta/vm/host/build_creation_receipt.py || {
+    echo "STOP: build_creation_receipt.py missing - merge #397 first" >&2
+    return 1
+  }
+  python3 infra/beta/vm/host/build_creation_receipt.py \
+    --profile cosmabot-vm-prod-v1 \
+    --out-dir "$RECEIPT_OUT_DIR" || return 1
+}
+cosmabot_recreate_build_receipt
+```
+
+#### Step 8. If 24h lapses
+
+Stop. Do not continue Sitting 2 on a stale receipt. Restart at step 1 (disk
+metadata check), then continue through fingerprint/review as needed, a new
+recreate plan, a new typed **yes** on both new hashes, apply, recheck, rebuild
+the receipt, and only then restart Sitting 2.
+
+#### Step 9. Go-live latch at first package admit
+
+After Sitting 2 succeeds, run this as the first action of John's approved
+package admission, before granting access or admitting testers. Use the same
+`PRIVATE_DIR` as foundation prepare, plan, and apply. Stop admission if the
+command fails, including when a recreate is still running.
+
+```bash
+cosmabot_admit_first_package() {
+  test -n "${PRIVATE_DIR:-}" || { echo "STOP: PRIVATE_DIR unset" >&2; return 1; }
+  python3 infra/beta/vm/prod/foundation/bootstrap_local.py admit-first-package \
+    --private-dir "$PRIVATE_DIR" || return 1
+}
+cosmabot_admit_first_package
+```
+
+The command creates `workload-live.json` with mode `0600`. A retry checks
+the existing latch and preserves it. Recreate prepare, plan, and apply refuse
+while the latch is present.
 
 ## 10. Today's checklist (Fri 13 Nov)
 

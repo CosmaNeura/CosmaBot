@@ -34,9 +34,12 @@ services:
       DATABASE_URL: postgresql+psycopg://cosmas:cosmas@postgres:5432/cosmas_os
       REDIS_URL: redis://redis:6379/0
       COSMAS_ENV: synth_os
+      # Local-only opt-in; the image defaults to Clerk JWTs with seeding off.
+      AUTH_MODE: synth_headers
+      SYNTH_SEED: "true"
       BLOB_ROOT: /data/blobs
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./:/app
       - cosmas_blobs:/data/blobs

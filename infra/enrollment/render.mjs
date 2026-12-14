@@ -148,6 +148,11 @@ export function render(input, { preflightTrustFile } = {}) {
     ENROLLMENT_STRIPE_LIVE_MODE: String(environment === 'production'),
     ...stripe,
   };
+  // Emit allocation only for the dedicated staging onboarding host with provisioning
+  // on. Omit the key otherwise so production render stays byte-identical.
+  if (app === 'https://onboarding.staging.cosmas.ai' && flags.provisioning_enabled) {
+    publicEnv.ENROLLMENT_WORKSPACE_ALLOCATION_ENABLED = 'true';
+  }
   const contract = {
     version: 1, environment, source_commit: input.source_commit, image: input.image,
     application_origin: app, enrollment_api_origin: api, api_prefix: '/enrollment/v1',

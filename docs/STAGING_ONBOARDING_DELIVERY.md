@@ -104,6 +104,29 @@ exact application-secret scopes, and give the static account image only AcrPull.
 Bootstrap/migration, state, clinical, Core and other-Box authority never enter
 either public account container.
 
+## Staging Clerk Development banner
+
+Synthetic staging enrollment uses a Clerk **Development** instance
+(`.clerk.accounts.dev`), not the production issuer. Operator-facing Clerk
+consoles and hosted sign-in may show Clerk’s Development banner; that banner is
+expected for this host and does not authorize production identity changes.
+
+Coordinates (current `main`):
+
+- Staging account/API origins and synthetic data mode:
+  `src/cosmas_os/enrollment/environments.py` lines 44–47
+  (`HOSTING_ENVIRONMENTS["staging"]`).
+- Production Clerk issuer kept separate:
+  `src/cosmas_os/enrollment/environments.py` line 43
+  (`PRODUCTION_CLERK_ISSUER`) and lines 48–50
+  (`HOSTING_ENVIRONMENTS["production"]`).
+- Staging issuer allow rule (Development hosts only):
+  `src/cosmas_os/enrollment/environments.py` lines 33–36
+  (`HostingEnvironment.issuer_allowed`).
+
+Do not clear the Development banner by pointing staging at the production Clerk
+issuer. Production identity stays untouched for this workstream.
+
 ## Acceptance evidence
 
 Source checks cover account-host routing, restricted database roles, exact

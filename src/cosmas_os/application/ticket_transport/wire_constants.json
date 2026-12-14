@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "max_message_bytes": 16384,
+  "flag_name": "desktop_extension_pairing_enabled",
+  "flag_default": false,
+  "loopback_hosts": ["127.0.0.1", "localhost"],
+  "message_types": [
+    "ticket.request",
+    "ticket.deliver",
+    "ticket.ack",
+    "ticket.result",
+    "ticket.error"
+  ],
+  "id_pattern": "^[A-Za-z0-9:_-]{8,128}$",
+  "error_codes": [
+    "bad_version",
+    "unknown_field",
+    "oversize",
+    "malformed",
+    "bad_type",
+    "transport_disabled",
+    "not_loopback",
+    "ticket_not_found",
+    "idempotency_conflict"
+  ]
+}
