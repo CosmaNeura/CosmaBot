@@ -1,119 +1,100 @@
-import {WATCH_STORAGE_KEY} from './constants.mjs';
+import {isWatchOrigin, originFromUrl} from './constants.mjs';
 import {createSession, STATES} from './session.mjs';
+
+function bucketKey(tabId, origin) {
+  return `${tabId}\0${origin}`;
+}
 
 /**
  * Service-worker watch-mode collector.
- * Screenshots and buffer appends happen only while capturing after consent.
+ * Sessions and buffers are keyed by tabId + origin; new keys start at needs_consent.
+ * DOM/action appends happen only while capturing after consent. No screenshots.
  */
 export function createWatchWorker({
+  extensionId,
   tabs = globalThis.chrome?.tabs,
-  storage = globalThis.chrome?.storage?.session,
-  now = () => Date.now(),
-  settleMs = 700,
-  minShotGapMs = 550,
 } = {}) {
-  const session = createSession(STATES.NEEDS_CONSENT);
-  const store = {rr: [], acts: [], shots: []};
-  let timer = null;
-  let lastShot = 0;
+  const buckets = new Map();
 
-  async function persist(state) {
-    try { await storage?.set?.({[WATCH_STORAGE_KEY]: state}); }
-    catch { /* storage unavailable in unit tests without chrome */ }
+  function allowSender(sender) {
+    if (!extensionId || sender?.id !== extensionId) return null;
+    if (!sender?.tab?.id) return null;
+    const origin = originFromUrl(sender.url) || originFromUrl(sender.tab.url);
+    if (!isWatchOrigin(origin)) return null;
+    return {tabId: sender.tab.id, origin};
   }
 
-  async function shot(reason) {
-    if (!session.capturing) return;
-    const wait = Math.max(0, minShotGapMs - (now() - lastShot));
-    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
-    if (!session.capturing) return;
-    try {
-      const url = await tabs.captureVisibleTab(null, {format: 'jpeg', quality: 70});
-      lastShot = now();
-      store.shots.push({ts: lastShot, reason, dataUrl: url});
-    } catch (error) {
-      store.shots.push({ts: now(), reason, error: String(error)});
+  function bucketFor(tabId, origin) {
+    const key = bucketKey(tabId, origin);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        session: createSession(STATES.NEEDS_CONSENT),
+        rr: [],
+        acts: [],
+      };
+      buckets.set(key, bucket);
     }
+    return bucket;
   }
 
-  function scheduleShot(reason) {
-    if (!session.capturing) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => { void shot(reason); }, settleMs);
+  function broadcast(tabId, state) {
+    if (!tabs?.sendMessage || tabId == null) return;
+    try { tabs.sendMessage(tabId, {watch: true, t: 'watch-state', state}); }
+    catch { /* tab has no content script */ }
   }
 
-  function broadcastTabs(state) {
-    if (!tabs?.query) return;
-    void tabs.query({}).then(list => {
-      for (const tab of list) {
-        if (!tab?.id) continue;
-        try { tabs.sendMessage(tab.id, {watch: true, t: 'watch-state', state}); }
-        catch { /* tab has no content script */ }
-      }
-    }).catch(() => {});
+  function control(bucket, action, tabId) {
+    if (action === 'accept') bucket.session.acceptConsent();
+    else if (action === 'pause') bucket.session.pause();
+    else if (action === 'resume') bucket.session.resume();
+    broadcast(tabId, bucket.session.state);
+    return bucket.session.snapshot();
   }
 
-  function control(action) {
-    if (action === 'accept') session.acceptConsent();
-    else if (action === 'pause') {
-      session.pause();
-      clearTimeout(timer);
-      timer = null;
-    } else if (action === 'resume') session.resume();
-    void persist(session.state);
-    broadcastTabs(session.state);
-    return session.snapshot();
-  }
-
-  function ingest(message) {
+  function ingest(message, sender) {
     if (!message || message.watch !== true) return null;
+    const allowed = allowSender(sender);
+    if (!allowed) return {state: 'request_refused'};
+    const {tabId, origin} = allowed;
+    const bucket = bucketFor(tabId, origin);
+
     if (message.t === 'watch-hello' || message.t === 'watch-state-request') {
-      return session.snapshot();
+      return bucket.session.snapshot();
     }
     if (message.t === 'watch-control') {
-      return control(message.action);
+      if (sender.frameId !== 0) return {state: 'request_refused'};
+      return control(bucket, message.action, tabId);
     }
-    if (!session.capturing) return {state: session.state, ignored: true};
+    if (!bucket.session.capturing) return {state: bucket.session.state, ignored: true};
     if (message.t === 'rr' && Array.isArray(message.events)) {
-      for (const event of message.events) store.rr.push(event);
-      if (message.events.some(event => event.type === 3)) scheduleShot('settle');
+      for (const event of message.events) bucket.rr.push(event);
       return {ok: true};
     }
     if (message.t === 'act' && message.a) {
-      store.acts.push(message.a);
-      scheduleShot('after_action');
+      bucket.acts.push(message.a);
       return {ok: true};
     }
     return null;
   }
 
-  function dump() {
+  function dump(tabId, origin) {
+    const bucket = buckets.get(bucketKey(tabId, origin));
+    if (!bucket) return {state: STATES.NEEDS_CONSENT, rr: [], acts: []};
     const out = {
-      state: session.state,
-      rr: store.rr.slice(),
-      acts: store.acts.slice(),
-      shots: store.shots.slice(),
+      state: bucket.session.state,
+      rr: bucket.rr.slice(),
+      acts: bucket.acts.slice(),
     };
-    store.rr = [];
-    store.acts = [];
-    store.shots = [];
+    bucket.rr = [];
+    bucket.acts = [];
     return out;
   }
 
-  // Restore consent/pause across service-worker restarts within the browser session.
-  try {
-    storage?.get?.(WATCH_STORAGE_KEY, result => {
-      const saved = result?.[WATCH_STORAGE_KEY];
-      if (saved) session.sync(saved);
-    });
-  } catch { /* ignore */ }
-
   return {
-    session,
     ingest,
-    control,
     dump,
-    shotNow: () => shot('manual'),
-    get buffers() { return store; },
+    bucketFor,
+    get buckets() { return buckets; },
   };
 }

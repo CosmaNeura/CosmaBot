@@ -1,30 +1,52 @@
-import {record as rrwebRecord} from 'rrweb';
-import {describeAction} from './describe.mjs';
-import {frameOffset} from './describe.mjs';
+import {record as defaultRrwebRecord} from 'rrweb';
+import {describeAction, frameOffset} from './describe.mjs';
 import {nearestInteractiveAncestor} from './interactive.mjs';
 import {isPasswordField, storedActionValue} from './mask.mjs';
 import {mayCapture} from './session.mjs';
+import {bannerHostId} from './banner.mjs';
 
 function viewport(win) {
   try { return [win.top.innerWidth, win.top.innerHeight]; }
   catch { return [win.innerWidth, win.innerHeight]; }
 }
 
-/**
- * Content-script capture controller. Emits only when session.capturing is true.
- * Watch only: listens for trusted user events; never synthesizes clicks or fills.
- */
 function detectTop(win) {
   try { return win.top === win; }
   catch { return true; }
 }
 
-export function createCaptureController({window: win, session, send, isTop = detectTop(win)}) {
+/** rrweb options for watch-mode. Exported so tests can pin masking fields. */
+export function buildRrwebOptions(emit) {
+  return {
+    emit,
+    maskAllInputs: true,
+    maskInputFn: () => '*'.repeat(8),
+    maskTextSelector: '[contenteditable="true"],[contenteditable=""]',
+    inlineStylesheet: false,
+    recordCanvas: false,
+    sampling: {mousemove: false, scroll: 150, input: 'last'},
+    slimDOMOptions: {script: true, comment: true, headFavicon: true, headWhitespace: true},
+    blockClass: 'rr-block',
+  };
+}
+
+/**
+ * Content-script capture controller. Emits only when session.capturing is true.
+ * Watch only: listens for trusted user events; never synthesizes clicks or fills.
+ */
+export function createCaptureController({
+  window: win,
+  session,
+  send,
+  isTop = detectTop(win),
+  record = defaultRrwebRecord,
+} = {}) {
   let stopRrweb = null;
   let flushTimer = null;
   let rrBuffer = [];
   const pendingInput = new Map();
   let listening = false;
+  const hostId = bannerHostId();
 
   function emitAction(action) {
     if (!mayCapture(session)) return;
@@ -57,8 +79,8 @@ export function createCaptureController({window: win, session, send, isTop = det
 
   function onClick(ev) {
     if (!ev.isTrusted || !mayCapture(session)) return;
-    // Ignore interactions with the CosmaBot banner itself.
-    if (ev.target?.closest?.('[data-cosmabot-watch]')) return;
+    // Banner host (closed shadow retargets to the host).
+    if (ev.target?.id === hostId || ev.target?.closest?.(`#${hostId}`)) return;
     const el = nearestInteractiveAncestor(ev.target);
     if (el.tagName === 'SELECT'
         || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes((el.type || '').toLowerCase()))
@@ -115,8 +137,10 @@ export function createCaptureController({window: win, session, send, isTop = det
   function onKeyDown(ev) {
     if (!ev.isTrusted || !mayCapture(session)) return;
     if (ev.key !== 'Enter' && ev.key !== 'Escape' && ev.key !== 'Tab') return;
-    flushInputs();
+    if (isPasswordField(ev.target)) return;
     const el = nearestInteractiveAncestor(ev.target);
+    if (isPasswordField(el)) return;
+    flushInputs();
     const {target, a11y} = describeAction(el, win);
     emitAction({
       type: 'key',
@@ -131,19 +155,10 @@ export function createCaptureController({window: win, session, send, isTop = det
   function startRrweb() {
     if (!isTop || stopRrweb) return;
     rrBuffer = [];
-    stopRrweb = rrwebRecord({
-      emit(event) {
-        if (!mayCapture(session)) return;
-        rrBuffer.push(event);
-      },
-      maskInputOptions: {password: true},
-      maskInputFn: () => '*'.repeat(8),
-      inlineStylesheet: false,
-      recordCanvas: false,
-      sampling: {mousemove: false, scroll: 150, input: 'last'},
-      slimDOMOptions: {script: true, comment: true, headFavicon: true, headWhitespace: true},
-      blockClass: 'rr-block',
-    }) || (() => {});
+    stopRrweb = record(buildRrwebOptions(event => {
+      if (!mayCapture(session)) return;
+      rrBuffer.push(event);
+    })) || (() => {});
     flushTimer = win.setInterval(() => {
       if (!mayCapture(session)) {
         rrBuffer = [];
@@ -192,7 +207,6 @@ export function createCaptureController({window: win, session, send, isTop = det
   }
 
   return {
-    /** Start or resume all capture for the current session state. */
     sync() {
       if (mayCapture(session)) {
         bindListeners();

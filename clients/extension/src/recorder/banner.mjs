@@ -1,14 +1,15 @@
 import {STATES} from './session.mjs';
 
 const HOST_ID = 'cosmabot-watch-recorder-banner';
+const shadows = new WeakMap();
 
 function ensureHost(doc) {
-  let host = doc.getElementById(HOST_ID);
-  if (host) return host;
-  host = doc.createElement('div');
+  // Replace any pre-existing element with this id; never reuse a page-provided node.
+  const existing = doc.getElementById(HOST_ID);
+  if (existing) existing.remove();
+
+  const host = doc.createElement('div');
   host.id = HOST_ID;
-  host.setAttribute('data-cosmabot-watch', 'banner');
-  // Keep the banner out of the recorded page tree consumers care about.
   host.setAttribute('class', 'rr-block');
   Object.assign(host.style, {
     all: 'initial',
@@ -17,21 +18,15 @@ function ensureHost(doc) {
     top: '12px',
     right: '12px',
     left: 'auto',
-    fontFamily: 'system-ui, sans-serif',
-    fontSize: '14px',
-    lineHeight: '1.4',
-    color: '#102a33',
-    background: '#f7fbfa',
-    border: '1px solid #7a9aa6',
-    borderRadius: '8px',
-    boxShadow: '0 8px 24px rgba(16, 42, 51, 0.18)',
-    padding: '12px 14px',
     maxWidth: '340px',
-    boxSizing: 'border-box',
   });
+
+  const shadow = host.attachShadow({mode: 'closed'});
+  shadows.set(host, shadow);
+
   const root = doc.documentElement || doc.body;
   root.appendChild(host);
-  return host;
+  return {host, shadow};
 }
 
 function button(doc, label, id) {
@@ -54,13 +49,36 @@ function button(doc, label, id) {
   return el;
 }
 
+function trustedClick(handler) {
+  return event => {
+    if (!event.isTrusted) return;
+    event.preventDefault();
+    event.stopPropagation();
+    handler?.();
+  };
+}
+
 /**
- * Render the consent / pause banner. Watch only — no fill or programmatic page actions.
- * @returns {{destroy: Function, statusText: Function}}
+ * Render the consent / pause banner in a closed shadow root.
+ * Watch only — no fill or programmatic page actions.
  */
 export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
-  const host = ensureHost(doc);
-  host.replaceChildren();
+  const {host, shadow} = ensureHost(doc);
+  shadow.replaceChildren();
+
+  const shell = doc.createElement('div');
+  Object.assign(shell.style, {
+    fontFamily: 'system-ui, sans-serif',
+    fontSize: '14px',
+    lineHeight: '1.4',
+    color: '#102a33',
+    background: '#f7fbfa',
+    border: '1px solid #7a9aa6',
+    borderRadius: '8px',
+    boxShadow: '0 8px 24px rgba(16, 42, 51, 0.18)',
+    padding: '12px 14px',
+    boxSizing: 'border-box',
+  });
 
   const status = doc.createElement('p');
   status.setAttribute('role', 'status');
@@ -73,37 +91,26 @@ export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
   function setStatus(text) { status.textContent = text; }
 
   if (state === STATES.NEEDS_CONSENT) {
-    setStatus('CosmaBot watch mode wants to record this synthetic page session (DOM events, actions, screenshots). Nothing is recorded until you accept.');
+    setStatus('CosmaBot watch mode wants to record this synthetic page session (DOM events and actions). Nothing is recorded until you accept.');
     const accept = button(doc, 'Accept recording', 'accept');
-    accept.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      onAccept?.();
-    }, true);
+    accept.addEventListener('click', trustedClick(onAccept), true);
     actions.append(accept);
   } else if (state === STATES.RECORDING) {
     setStatus('Watch mode: recording. Pause stops all capture.');
     const pause = button(doc, 'Pause', 'pause');
-    pause.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      onPause?.();
-    }, true);
+    pause.addEventListener('click', trustedClick(onPause), true);
     actions.append(pause);
   } else if (state === STATES.PAUSED) {
-    setStatus('Watch mode: paused. No DOM, actions, or screenshots are captured.');
+    setStatus('Watch mode: paused. No DOM or actions are captured.');
     const resume = button(doc, 'Resume', 'resume');
-    resume.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      onResume?.();
-    }, true);
+    resume.addEventListener('click', trustedClick(onResume), true);
     actions.append(resume);
   }
 
-  host.append(status, actions);
+  shell.append(status, actions);
+  shadow.append(shell);
   return {
-    destroy() { host.remove(); },
+    destroy() { host.remove(); shadows.delete(host); },
     statusText() { return status.textContent; },
     host,
   };

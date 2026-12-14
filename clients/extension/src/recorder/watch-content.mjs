@@ -1,28 +1,25 @@
 import {mountWatchBanner} from './banner.mjs';
 import {createCaptureController} from './capture.mjs';
-import {WATCH_HOSTS, WATCH_STORAGE_KEY} from './constants.mjs';
+import {isWatchOrigin} from './constants.mjs';
 import {createSession, STATES} from './session.mjs';
 
-export function isWatchHost(hostname) {
-  return WATCH_HOSTS.includes(hostname);
+export {isWatchOrigin};
+
+function detectTop(win) {
+  try { return win.top === win; }
+  catch { return true; }
 }
 
 /**
  * Boot watch-mode recorder in a content-script frame.
  * Consent banner (top frame only) gates all capture.
  */
-function detectTop(win) {
-  try { return win.top === win; }
-  catch { return true; }
-}
-
 export function bootWatchContent({
   window: win = globalThis,
   runtime = globalThis.chrome?.runtime,
-  storage = globalThis.chrome?.storage?.session,
   isTop = detectTop(win),
 } = {}) {
-  if (!isWatchHost(win.location?.hostname || '')) return null;
+  if (!isWatchOrigin(win.location?.origin || '')) return null;
   if (!runtime?.sendMessage) return null;
 
   const session = createSession(STATES.NEEDS_CONSENT);
@@ -74,14 +71,7 @@ export function bootWatchContent({
     }
   }
 
-  function onStorageChanged(changes, area) {
-    if (area !== 'session') return;
-    const change = changes?.[WATCH_STORAGE_KEY];
-    if (change && change.newValue) applyState(change.newValue);
-  }
-
   runtime.onMessage?.addListener?.(onMessage);
-  try { storage?.onChanged?.addListener?.(onStorageChanged); } catch { /* ignore */ }
 
   function ready() {
     renderBanner();
@@ -89,11 +79,6 @@ export function bootWatchContent({
     try {
       runtime.sendMessage({watch: true, t: 'watch-hello'}, response => {
         if (response?.state) applyState(response.state);
-      });
-    } catch { /* ignore */ }
-    try {
-      storage?.get?.(WATCH_STORAGE_KEY, result => {
-        if (result?.[WATCH_STORAGE_KEY]) applyState(result[WATCH_STORAGE_KEY]);
       });
     } catch { /* ignore */ }
   }
@@ -111,7 +96,6 @@ export function bootWatchContent({
       capture.stop();
       banner?.destroy?.();
       runtime.onMessage?.removeListener?.(onMessage);
-      try { storage?.onChanged?.removeListener?.(onStorageChanged); } catch { /* ignore */ }
     },
   };
 }

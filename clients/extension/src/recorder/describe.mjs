@@ -46,6 +46,14 @@ export function cssPath(el) {
   return parts.join(' > ');
 }
 
+/** Never read .value; inputs, textareas, selects and contenteditable return null. */
+export function elementText(el) {
+  if (!el || el.nodeType !== 1) return null;
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return null;
+  if (el.isContentEditable) return null;
+  return ((el.innerText || '') + '').trim().slice(0, 200) || null;
+}
+
 export function describeTarget(el, win = globalThis) {
   const off = frameOffset(win);
   const r = el.getBoundingClientRect?.() || {left: 0, top: 0, width: 0, height: 0};
@@ -53,7 +61,7 @@ export function describeTarget(el, win = globalThis) {
     tag: el.tagName.toLowerCase(),
     aria_role: roleOf(el),
     accessible_name: accessibleName(el),
-    element_text: ((el.innerText || el.value || '') + '').trim().slice(0, 200) || null,
+    element_text: elementText(el),
     context_label: contextLabel(el),
     css_selector: cssPath(el),
     frame_path: win.location?.pathname || null,

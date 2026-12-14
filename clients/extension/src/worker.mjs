@@ -4,7 +4,7 @@ import {handleMessage} from './worker-core.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
 
 const config = __CLERK_CONFIG__;
-const watch = createWatchWorker();
+const watch = createWatchWorker({extensionId: profile.extensionId, tabs: chrome.tabs});
 
 async function getClerk() {
   if (!config.publishableKey || chrome.runtime.id !== profile.extensionId) return null;
@@ -21,7 +21,7 @@ async function readFixture() {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.watch === true) {
-    reply(watch.ingest(message) ?? {state: watch.session.state});
+    reply(watch.ingest(message, sender) ?? {state: 'request_refused'});
     return false;
   }
   handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture}).then(reply, () => reply({state: 'request_refused'}));
@@ -29,6 +29,5 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 });
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true}).catch(() => {});
 
-// Test/dev hooks (service worker global). Synthetic sessions only.
-globalThis.__cosmabotWatchDump = () => watch.dump();
-globalThis.__cosmabotWatchShotNow = () => watch.shotNow();
+// Test/dev hook (service worker global). Synthetic sessions only.
+globalThis.__cosmabotWatchDump = (tabId, origin) => watch.dump(tabId, origin);
