@@ -21,7 +21,7 @@ export function buildRrwebOptions(emit) {
     emit,
     maskAllInputs: true,
     maskInputFn: () => '*'.repeat(8),
-    maskTextSelector: '[contenteditable="true"],[contenteditable=""]',
+    maskTextSelector: '[contenteditable]:not([contenteditable="false" i])',
     inlineStylesheet: false,
     recordCanvas: false,
     sampling: {mousemove: false, scroll: 150, input: 'last'},
