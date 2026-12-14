@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Invented OpenEMR watch fixture</title>
+</head>
+<body>
+  <header role="banner"><h1>Invented OpenEMR</h1></header>
+  <nav aria-label="Invented clinic nav"><a href="#main">Schedule</a></nav>
+  <main id="main">
+    <form aria-label="Invented patient lookup">
+      <fieldset>
+        <legend>Lookup</legend>
+        <label for="q">Name<input id="q" name="q" type="text" placeholder="Morgan Example"></label>
+        <label for="secret">Password<input id="secret" name="secret" type="password" autocomplete="off"></label>
+        <button type="button" id="search-btn">
+          <span class="icon" aria-hidden="true">🔍</span>
+          <span class="label">Search</span>
+        </button>
+        <a id="help-link" href="#help"><img alt="" width="12" height="12"> Help</a>
+      </fieldset>
+    </form>
+    <div id="toolbar" onclick="void 0">
+      <button type="button" id="nested-btn" role="button">
+        <span><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt=""> Save draft</span>
+      </button>
+    </div>
+    <label id="agree-label"><input type="checkbox" id="agree"> Agree to synthetic recording demo</label>
+    <select id="visit-type" name="visit-type">
+      <option>New visit</option>
+      <option>Follow-up</option>
+    </select>
+    <div role="tablist">
+      <div role="tab" id="tab-chart" aria-selected="true"><span>Chart</span></div>
+      <div role="tab" id="tab-msgs"><span>Messages</span></div>
+    </div>
+  </main>
+  <p id="help">Synthetic OpenEMR page for CosmaBot watch-mode recording. No PHI.</p>
+</body>
+</html>

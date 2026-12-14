@@ -15,9 +15,16 @@ test('manifest identity, bundled scripts, permissions and profile agree', () => 
   const id = [...digest].flatMap(b => [String.fromCharCode(97 + (b >> 4)), String.fromCharCode(97 + (b & 15))]).join('');
   assert.equal(id, profile.extensionId);
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'clipboardWrite']);
-  assert.deepEqual(manifest.host_permissions, ['http://127.0.0.1:8765/*', 'http://127.0.0.1:8766/*']);
-  assert.deepEqual(manifest.content_scripts[0].matches, ['http://127.0.0.1:8765/schedule.html']);
+  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'clipboardWrite', 'tabs']);
+  assert.ok(!manifest.permissions.includes('debugger'));
+  assert.deepEqual(manifest.host_permissions, [
+    'http://127.0.0.1/*', 'http://localhost/*', 'http://openemr/*',
+  ]);
+  assert.ok(!manifest.host_permissions.includes('<all_urls>'));
+  assert.deepEqual(manifest.content_scripts[0].matches, [
+    'http://127.0.0.1/*', 'http://localhost/*', 'http://openemr/*',
+  ]);
+  assert.equal(manifest.content_scripts[0].all_frames, true);
   assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'; object-src 'none'/);
   assert.equal(manifest.externally_connectable, undefined);
 });
