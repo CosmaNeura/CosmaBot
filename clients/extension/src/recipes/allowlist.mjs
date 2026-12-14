@@ -1,6 +1,7 @@
 /**
  * Static UI labels that survive PHI strip.
  * Exact match after whitespace collapse; case-insensitive.
+ * Word vocabulary is every alphanumeric token in these labels.
  */
 export const STATIC_LABEL_ALLOWLIST = Object.freeze([
   'Save',
@@ -26,6 +27,9 @@ export const STATIC_LABEL_ALLOWLIST = Object.freeze([
   'Password',
   'New visit',
   'Follow-up',
+  'Notes',
+  'Free text',
+  'Visit type',
   'Agree to synthetic recording demo',
   'Invented OpenEMR',
   'Invented clinic nav',
@@ -38,9 +42,27 @@ const NORMALIZED = new Set(
   STATIC_LABEL_ALLOWLIST.map(label => label.replace(/\s+/g, ' ').trim().toLowerCase()),
 );
 
+const WORD_VOCAB = new Set();
+for (const label of STATIC_LABEL_ALLOWLIST) {
+  for (const word of String(label).toLowerCase().match(/[a-z0-9]+/g) || []) {
+    WORD_VOCAB.add(word);
+  }
+}
+
 export function isAllowlistedLabel(text) {
   if (text == null) return false;
   const normalized = String(text).replace(/\s+/g, ' ').trim().toLowerCase();
   if (!normalized) return false;
   return NORMALIZED.has(normalized);
+}
+
+/** Case-insensitive membership in the allowlist word vocabulary. */
+export function isAllowlistedWord(word) {
+  if (word == null) return false;
+  const normalized = String(word).toLowerCase();
+  return WORD_VOCAB.has(normalized);
+}
+
+export function allowlistWordVocab() {
+  return new Set(WORD_VOCAB);
 }

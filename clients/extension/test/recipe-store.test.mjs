@@ -6,10 +6,12 @@ import {
   loadRecipeSchema,
   stripPhi,
   stripPageText,
+  sanitizeCssLocator,
   PLACEHOLDERS,
   isAllowlistedLabel,
   recipeFromSession,
   urlPatternFromHref,
+  scrubUrlPattern,
   createStubEmbedder,
   openRecipeStore,
   createMemoryPersist,
@@ -92,6 +94,16 @@ test('url patterns drop ids and query values', () => {
     '/openemr/interface/patient_file/{id}/summary',
   );
   assert.equal(urlPatternFromHref('/patient/abcd1234ef/chart'), '/patient/{id}/chart');
+  assert.equal(scrubUrlPattern('/find?name=Smith#x'), '/find');
+  assert.equal(scrubUrlPattern('/chart;jsessionid=ABC123/view'), '/chart/view');
+  assert.ok(!scrubUrlPattern('/chart;jsessionid=ABC123/view').includes('jsessionid'));
+  assert.ok(!scrubUrlPattern('/chart;jsessionid=ABC123/view').includes('ABC123'));
+  assert.equal(validateRecipe({
+    trigger: {kind: 'user_action', start_screen: 0},
+    screens: [{url_pattern: '/find?name=Smith', title: 'Save', landmarks: []}],
+    actions: [],
+    outcome: {end_screen: 0, success: true, signal: 'unknown'},
+  }).ok, false);
 });
 
 test('strip drops typed and input/select values entirely and never hashes them', () => {
@@ -125,7 +137,6 @@ test('strip drops typed and input/select values entirely and never hashes them',
   assert.ok(!json.includes('ZZTEST'));
   assert.ok(!json.includes('Jane'));
   assert.ok(!json.includes('still-here'));
-  // Dropped, not hashed: no digest of the typed secret is introduced.
   assert.ok(!json.includes('sha'));
   assert.ok(!json.includes('hash'));
   assert.equal(cleaned.actions[0].kind, 'type');
@@ -135,9 +146,19 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.equal(stripPageText('Save'), 'Save');
   assert.equal(stripPageText('Allergies'), 'Allergies');
   assert.equal(stripPageText('Patient Summary'), 'Patient Summary');
+  assert.equal(stripPageText('Notes'), 'Notes');
+  assert.equal(stripPageText('Free text'), 'Free text');
+  assert.equal(stripPageText('Visit type'), 'Visit type');
   assert.ok(isAllowlistedLabel('Patient Summary'));
 
   assert.equal(stripPageText('Jane Testpatient'), PLACEHOLDERS.name);
+  assert.equal(stripPageText('Smith, John'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('SMITH, JOHN'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('john smith'), PLACEHOLDERS.text);
+  // "for" is in the allowlist vocabulary (fixture sentence); names still collapse to [TEXT].
+  assert.equal(stripPageText('Open chart for Smith, John'), `${PLACEHOLDERS.text} chart for ${PLACEHOLDERS.text}`);
+  assert.equal(stripPageText('Patient: Jane'), `Patient: ${PLACEHOLDERS.text}`);
+  assert.equal(stripPageText('03/05/80'), PLACEHOLDERS.text);
   assert.match(stripPageText('Seen 01/02/1990'), new RegExp(PLACEHOLDERS.date.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('DOB 01/02/1990'), new RegExp(PLACEHOLDERS.date.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('MRN 998877'), new RegExp(PLACEHOLDERS.mrn.replace(/[[\]]/g, '\\$&')));
@@ -146,7 +167,11 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.match(stripPageText('jane.testpatient@example.test'), new RegExp(PLACEHOLDERS.email.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('12 Invented St'), new RegExp(PLACEHOLDERS.address.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('code 12345'), new RegExp(PLACEHOLDERS.digits.replace(/[[\]]/g, '\\$&')));
-  assert.equal(stripPageText('Visit 12'), 'Visit 12');
+  assert.equal(stripPageText('Visit 12'), `Visit ${PLACEHOLDERS.text}`);
+  assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input[name="q"]');
+  assert.equal(sanitizeCssLocator('button#search-btn'), 'button');
+  assert.equal(sanitizeCssLocator('div[contenteditable="true"]'), 'div');
+  assert.equal(sanitizeCssLocator('#only-id'), null);
 });
 
 test('recipeFromSession never copies typed values into the draft', () => {
@@ -194,6 +219,16 @@ test('ingest drops recipes that fail schema validation after strip — nothing i
   assert.equal(saves, 0);
   assert.equal((await store.list()).length, 0);
   assert.equal(Object.prototype.hasOwnProperty.call(dropped.recipe.actions[0], 'value'), false);
+
+  await assert.rejects(
+    () => store.save({
+      trigger: {kind: 'nope', start_screen: 0},
+      screens: [{url_pattern: '/', title: 'Save', landmarks: []}],
+      actions: [],
+      outcome: {end_screen: 0, success: true, signal: 'unknown'},
+    }, null),
+  );
+  assert.equal((await store.list()).length, 0);
   store.close();
 });
 
@@ -216,6 +251,7 @@ test('stub embedder is deterministic and store keeps a nullable embedding column
   const b = embedder.embed(stripped);
   assert.deepEqual(a, b);
   assert.equal(a.length, 8);
+  assert.equal(stripped.actions[0].target.locator.css, 'button');
 
   const store = await openRecipeStore({initSqlJs, wasmBinary, persist: createMemoryPersist()});
   await store.save(stripped, null);
@@ -237,11 +273,9 @@ test('G1: recorder-to-recipe-to-store path stores 0 typed values from synthetic 
   const store = await openRecipeStore({initSqlJs, wasmBinary, persist});
   const session = buildTypingSession();
 
-  // Mutation fence: the raw recorded session still carries synthetic typed secrets.
   const raw = JSON.stringify(session);
   for (const secret of TYPED_SECRETS) assert.ok(raw.includes(secret), secret);
 
-  // Fixed metadata so timestamps/ids cannot collide with synthetic digit runs under test.
   const gatedStore = {
     async save(recipe, embedding) {
       return store.save(recipe, embedding, {
@@ -253,7 +287,7 @@ test('G1: recorder-to-recipe-to-store path stores 0 typed values from synthetic 
   const result = await ingestWatchSession({
     dump: session,
     store: gatedStore,
-    embedder: null, // keep serialized DB free of embedding binary noise for digit scans
+    embedder: null,
   });
   assert.equal(result.stored, true);
   assert.equal(validateRecipe(result.recipe).ok, true);

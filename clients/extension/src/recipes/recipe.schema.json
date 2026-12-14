@@ -34,10 +34,13 @@
           "url_pattern": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 200,
+            "pattern": "^(/([A-Za-z][A-Za-z_.-]{0,63}|\\{id\\}))+/?$|^/$",
             "description": "Page path with ids and query values removed."
           },
           "title": {
             "type": "string",
+            "maxLength": 120,
             "description": "Document title after on-device PHI strip. Never a typed value."
           },
           "landmarks": {
@@ -49,10 +52,13 @@
               "properties": {
                 "role": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "^[a-z]{1,32}$",
+                  "minLength": 1,
+                  "maxLength": 32
                 },
                 "name": {
                   "type": ["string", "null"],
+                  "maxLength": 120,
                   "description": "Landmark accessible name after PHI strip, or null."
                 }
               }
@@ -84,10 +90,12 @@
             "required": ["role", "name", "nearest_interactive", "locator"],
             "properties": {
               "role": {
-                "type": ["string", "null"]
+                "type": ["string", "null"],
+                "pattern": "^[a-z]{1,32}$"
               },
               "name": {
                 "type": ["string", "null"],
+                "maxLength": 120,
                 "description": "Accessible name / label after PHI strip. Never the typed contents."
               },
               "nearest_interactive": {
@@ -96,13 +104,16 @@
                 "required": ["role", "name", "tag"],
                 "properties": {
                   "role": {
-                    "type": ["string", "null"]
+                    "type": ["string", "null"],
+                    "pattern": "^[a-z]{1,32}$"
                   },
                   "name": {
-                    "type": ["string", "null"]
+                    "type": ["string", "null"],
+                    "maxLength": 120
                   },
                   "tag": {
-                    "type": ["string", "null"]
+                    "type": ["string", "null"],
+                    "pattern": "^[a-z][a-z0-9-]{0,40}$"
                   }
                 }
               },
@@ -113,10 +124,13 @@
                 "properties": {
                   "css": {
                     "type": ["string", "null"],
+                    "maxLength": 200,
+                    "pattern": "^[a-z][a-z0-9-]{0,40}(:nth-of-type\\([0-9]+\\))?(\\[(name|type|role)=\"[a-z][a-z0-9_-]{0,40}\"\\])*(?: > [a-z][a-z0-9-]{0,40}(:nth-of-type\\([0-9]+\\))?(\\[(name|type|role)=\"[a-z][a-z0-9_-]{0,40}\"\\])*)*$",
                     "description": "Structural CSS path. Must not embed typed values."
                   },
                   "tag": {
-                    "type": ["string", "null"]
+                    "type": ["string", "null"],
+                    "pattern": "^[a-z][a-z0-9-]{0,40}$"
                   }
                 }
               }

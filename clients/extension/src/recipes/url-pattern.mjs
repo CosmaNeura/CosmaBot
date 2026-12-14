@@ -1,16 +1,37 @@
 /** Turn a page URL into a stable pattern with ids and query values removed. */
 
-function scrubPathSegment(segment) {
+/** Segment kept only when it is a plain alpha path token (no digits, no ;params). */
+const SAFE_SEGMENT = /^[A-Za-z][A-Za-z_.-]*$/;
+
+export function scrubPathSegment(segment) {
   if (!segment) return segment;
-  if (/[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i.test(segment)) {
-    return '{id}';
+  const cut = String(segment).split(';')[0];
+  if (!cut) return '{id}';
+  if (cut === '{id}') return '{id}';
+  if (SAFE_SEGMENT.test(cut)) return cut;
+  return '{id}';
+}
+
+/** Re-scrub an already-built or raw path/pattern. Query and hash never survive. */
+export function scrubUrlPattern(pattern) {
+  let raw = pattern == null ? '' : String(pattern);
+  // Drop query/hash if a caller passed a full or partial URL through ingestRecipe.
+  raw = raw.split('?')[0].split('#')[0];
+  let path = raw;
+  try {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+      path = new URL(raw).pathname || '/';
+    }
+  } catch {
+    path = raw;
   }
-  // Pure digit ids (4+), or hex-looking tokens of length 8+.
-  if (/^\d{4,}$/.test(segment)) return '{id}';
-  if (/^[0-9a-f]{8,}$/i.test(segment)) return '{id}';
-  // Mixed tokens that embed a long digit run (patient ids in slugs).
-  if (/\d{4,}/.test(segment)) return segment.replace(/\d{4,}/g, '{id}');
-  return segment;
+  if (!path) path = '/';
+  const parts = path.split('/').map(scrubPathSegment);
+  let out = parts.join('/');
+  if (!out.startsWith('/')) out = `/${out}`;
+  out = out.replace(/\/{2,}/g, '/');
+  if (out.length > 200) out = out.slice(0, 200);
+  return out || '/';
 }
 
 export function urlPatternFromHref(href, fallbackPath = '/') {
@@ -24,10 +45,5 @@ export function urlPatternFromHref(href, fallbackPath = '/') {
   } catch {
     path = raw.split('?')[0].split('#')[0] || fallbackPath;
   }
-
-  // Drop query and hash entirely (values never belong in the pattern).
-  const parts = path.split('/').map(scrubPathSegment);
-  let pattern = parts.join('/');
-  if (!pattern.startsWith('/')) pattern = `/${pattern}`;
-  return pattern.replace(/\/{2,}/g, '/') || '/';
+  return scrubUrlPattern(path);
 }

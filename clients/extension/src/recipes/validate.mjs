@@ -33,8 +33,24 @@ function validateNode(node, value, path) {
     return fail(path, `value not in enum`);
   }
 
-  if (typeof value === 'string' && node.minLength != null && value.length < node.minLength) {
-    return fail(path, `string shorter than ${node.minLength}`);
+  if (typeof value === 'string') {
+    if (node.minLength != null && value.length < node.minLength) {
+      return fail(path, `string shorter than ${node.minLength}`);
+    }
+    if (node.maxLength != null && value.length > node.maxLength) {
+      return fail(path, `string longer than ${node.maxLength}`);
+    }
+    if (node.pattern != null) {
+      let re;
+      try {
+        re = new RegExp(node.pattern);
+      } catch {
+        return fail(path, `invalid schema pattern`);
+      }
+      if (!re.test(value)) {
+        return fail(path, `string does not match pattern`);
+      }
+    }
   }
 
   if (Number.isInteger(value) && node.minimum != null && value < node.minimum) {

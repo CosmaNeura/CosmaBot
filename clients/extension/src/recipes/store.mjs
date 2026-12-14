@@ -4,6 +4,8 @@
  */
 
 import {createMemoryPersist} from './persist.mjs';
+import {isValidMetaId, stripPhi} from './strip.mjs';
+import {validateRecipe} from './validate.mjs';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recipes (
@@ -39,7 +41,6 @@ function newId() {
  * @param {object} options
  * @param {() => Promise<any>} options.initSqlJs factory that returns the sql.js module
  * @param {{load(): Promise<Uint8Array|null>, save(bytes: Uint8Array|null): Promise<void>}} [options.persist]
- * @param {string} [options.wasmUrl] optional locateFile override for sql.js
  */
 export async function openRecipeStore({
   initSqlJs,
@@ -67,22 +68,37 @@ export async function openRecipeStore({
 
   return {
     /**
-     * Persist a validated, PHI-stripped recipe. embedding may be null.
+     * Strip + validate, then persist. Throws and stores nothing on failure.
+     * Inserts the stripped copy only.
      * @param {object} recipe
      * @param {number[]|null} [embedding]
-     * @param {{id?: string, created_at?: number}} [meta] test hooks only
+     * @param {{id?: string, created_at?: number}} [meta] test hooks; id must match ^[a-z][a-z0-9_-]{0,63}$
      */
     async save(recipe, embedding = null, meta = {}) {
-      const id = meta.id || newId();
+      const stripped = stripPhi(recipe);
+      const check = validateRecipe(stripped);
+      if (!check.ok) {
+        throw new Error(`recipe rejected: ${check.path || ''} ${check.message || 'invalid'}`.trim());
+      }
+
+      let id;
+      if (meta.id != null) {
+        if (!isValidMetaId(meta.id)) {
+          throw new Error('invalid meta.id');
+        }
+        id = meta.id;
+      } else {
+        id = newId();
+      }
       const createdAt = Number.isFinite(meta.created_at) ? meta.created_at : Date.now();
-      const recipeJson = JSON.stringify(recipe);
+      const recipeJson = JSON.stringify(stripped);
       const blob = encodeEmbedding(embedding);
       db.run(
         'INSERT INTO recipes (id, created_at, recipe_json, embedding) VALUES (?, ?, ?, ?)',
         [id, createdAt, recipeJson, blob],
       );
       await flush();
-      return {id, created_at: createdAt};
+      return {id, created_at: createdAt, recipe: stripped};
     },
 
     async list() {
@@ -100,19 +116,16 @@ export async function openRecipeStore({
       });
     },
 
-    /** Serialized SQLite bytes after last flush — for G1 scans. */
     async exportBytes() {
       return flush();
     },
 
-    /** Every recipe_json string currently in the DB. */
     async recipeJsonTexts() {
       const result = db.exec('SELECT recipe_json FROM recipes ORDER BY created_at ASC');
       if (!result.length) return [];
       return result[0].values.map(row => String(row[0]));
     },
 
-    /** Serialized SQLite bytes plus JSON rows — for G1 scans. */
     async serializedText() {
       const rows = await this.list();
       const bytes = await this.exportBytes();
@@ -120,7 +133,6 @@ export async function openRecipeStore({
       return `${JSON.stringify(rows)}\n${dbText}`;
     },
 
-    /** True when the UTF-8 bytes of `needle` occur in the exported DB. */
     async bytesContain(needle) {
       const bytes = await this.exportBytes();
       const target = new TextEncoder().encode(String(needle));
