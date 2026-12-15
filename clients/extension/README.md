@@ -4,6 +4,24 @@ Unpacked Manifest V3, draft experiment, synthetic data only. The extension talks
 only to a local CosmaBot Box and uses that practice's CosmaBot Clerk development
 instance. Core and Scribe are outside this proof.
 
+## Watch-mode recorder (rung 0)
+
+On allowlisted loopback / test OpenEMR origins (`http://127.0.0.1:8765`,
+`http://localhost:8765`, `http://openemr`), the content script can record
+synthetic sessions: rrweb DOM events, trusted user actions with target metadata,
+and a per-step accessibility snapshot. A consent banner (closed shadow root,
+trusted clicks only) must be accepted before anything is captured. Pause stops
+DOM and action capture together; resume restarts them; the banner shows the
+current state. Sessions are keyed by tab and origin.
+
+Watch only: no form fill, no programmatic clicks, no Save/Submit/Sign, and no
+tab screenshots. Password fields are never recorded; typed values and input
+`element_text` are masked or omitted. Host permissions and content-script
+matches stay on those origins only (no `<all_urls>`, no `debugger`). rrweb comes
+from npm (MIT) and is bundled with `maskAllInputs` and contenteditable text
+masking; it is not committed as a raw file. The side-panel sign-in proof is
+unchanged for existing flows.
+
 The fixed ID is `dafmlbjpkdfjnchpcnghgkeckdbmofhf`. The manifest `key` is an RSA
 **public** identity descriptor for that ID, not a Clerk key or signing secret.
 No private key was retained. Do not change it between Chrome and Edge loads.
@@ -86,13 +104,14 @@ fails closed. Synthetic identity headers do not bypass sign-in.
 6. Sign out and retry the local call. It must refuse access. A different extension
    Origin or signed `azp` must also be refused.
 
-Host permission patterns list only the fixture and API ports. The content
-script matches only the local schedule path and repeats the exact origin/path
-check at runtime. The panel's CSP permits bundled scripts only, no frames or
-remote code. Its connection policy adds only the selected Clerk development
-issuer to the fixed API origin. The service worker never returns tokens to
-content scripts or the panel. Clerk manages its own client credential in the
-extension's local storage; session tokens are obtained fresh for each call.
+Host permission patterns list the fixture/API ports plus localhost fixture and
+test OpenEMR; content-script matches use the same watch origins. The schedule
+reader still repeats the exact fixture origin/path check at runtime. The panel's
+CSP permits bundled scripts only, no frames or remote code. Its connection
+policy adds only the selected Clerk development issuer to the fixed API origin.
+The service worker never returns tokens to content scripts or the panel. Clerk
+manages its own client credential in the extension's local storage; session
+tokens are obtained fresh for each call.
 
 Observations are append-only Postgres rows with canonical UTF-8 JSON and a
 SHA-256 verified by a database CHECK. Database triggers reject UPDATE, DELETE
@@ -100,8 +119,9 @@ and TRUNCATE. Repeated reads create new observations, not approvals or actions.
 A failed append returns a generic error; a retry can create a new observation.
 A lost successful response can therefore produce duplicate evidence on retry.
 There is no observation update/delete API, form-fill, page click, page submit,
-recording, capture, pack recorder or generator. The prep is an invented stub.
-The database owner can change DDL; this proof is not a tamper-proof storage claim.
+or pack recorder/generator. Watch-mode recording is consent-gated, pauseable,
+and limited to loopback/test hosts. The prep is an invented stub. The database
+owner can change DDL; this proof is not a tamper-proof storage claim.
 
 The provided runner disables HTTP access logs and SQL parameter echo. Validation,
 auth and storage errors are generic and never include the request body or raw
@@ -111,10 +131,13 @@ exception. Do not run this proof with alternate verbose request/body middleware.
 
 The normal backend test command discovers `tests/integration/test_extension_local.py`
 and `tests/unit/test_extension_client.py`. The client installer installs the pinned
-extension SDK and bundler; the unit test runs the worker tests and builds an
-unconfigured artifact. The normal `cd web && corepack pnpm test` command discovers
-`web/flow-checks/extension-signin.test.ts` and exercises actual DOM selectors and panel
-states. CI remains required and unchanged.
+extension SDK, rrweb and bundler; the unit test runs the worker fence tests and
+builds an unconfigured artifact. Extension package tests
+(`cd clients/extension && pnpm test`) cover nearest-interactive-ancestor,
+consent/pause, masking, accessibility snapshots and watch-host fences, and are
+also run from the synth-ci web job. The normal `cd web && corepack pnpm test`
+command discovers `web/flow-checks/extension-signin.test.ts` and exercises actual
+DOM selectors and panel states.
 
 The automated checks cover accepted/rejected request Origins and signed `azp`,
 preflight, spoofed identity, wrong issuer/audience/organization, missing or

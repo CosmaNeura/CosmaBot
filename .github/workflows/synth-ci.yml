@@ -145,6 +145,9 @@ jobs:
         run: corepack enable
       - name: Install
         run: ./scripts/install-client-deps.sh
+      - name: Extension unit tests
+        working-directory: clients/extension
+        run: pnpm test
       - name: Test
         working-directory: web
         run: pnpm test

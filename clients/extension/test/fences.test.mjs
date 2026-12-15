@@ -16,8 +16,17 @@ test('manifest identity, bundled scripts, permissions and profile agree', () => 
   assert.equal(id, profile.extensionId);
   assert.equal(manifest.manifest_version, 3);
   assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'clipboardWrite']);
-  assert.deepEqual(manifest.host_permissions, ['http://127.0.0.1:8765/*', 'http://127.0.0.1:8766/*']);
-  assert.deepEqual(manifest.content_scripts[0].matches, ['http://127.0.0.1:8765/schedule.html']);
+  assert.ok(!manifest.permissions.includes('debugger'));
+  assert.ok(!manifest.permissions.includes('tabs'));
+  assert.deepEqual(manifest.host_permissions, [
+    'http://127.0.0.1:8765/*', 'http://127.0.0.1:8766/*',
+    'http://localhost:8765/*', 'http://openemr/*',
+  ]);
+  assert.ok(!manifest.host_permissions.includes('<all_urls>'));
+  assert.deepEqual(manifest.content_scripts[0].matches, [
+    'http://127.0.0.1:8765/*', 'http://localhost:8765/*', 'http://openemr/*',
+  ]);
+  assert.equal(manifest.content_scripts[0].all_frames, true);
   assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'; object-src 'none'/);
   assert.equal(manifest.externally_connectable, undefined);
 });
