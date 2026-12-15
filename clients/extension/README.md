@@ -22,6 +22,18 @@ from npm (MIT) and is bundled with `maskAllInputs` and contenteditable text
 masking; it is not committed as a raw file. The side-panel sign-in proof is
 unchanged for existing flows.
 
+### Recipe store (rung 0 → structure)
+
+Watched sessions can be turned into local **recipes** (trigger, screens,
+actions, outcome). See `src/recipes/README.md` and `recipe.schema.json`. An
+on-device PHI strip drops typed/input/select values entirely and replaces
+patient-looking page text with fixed placeholders before schema validation.
+Only valid recipes are written to a local sql.js (MIT) SQLite database persisted
+through `chrome.storage.local` (existing `storage` permission; no
+`unlimitedStorage`, no network, no sync, no upload). An `Embedder` interface
+ships with a deterministic test stub only — no real model is selected or
+bundled.
+
 The fixed ID is `dafmlbjpkdfjnchpcnghgkeckdbmofhf`. The manifest `key` is an RSA
 **public** identity descriptor for that ID, not a Clerk key or signing secret.
 No private key was retained. Do not change it between Chrome and Edge loads.
@@ -134,8 +146,9 @@ and `tests/unit/test_extension_client.py`. The client installer installs the pin
 extension SDK, rrweb and bundler; the unit test runs the worker fence tests and
 builds an unconfigured artifact. Extension package tests
 (`cd clients/extension && pnpm test`) cover nearest-interactive-ancestor,
-consent/pause, masking, accessibility snapshots and watch-host fences, and are
-also run from the synth-ci web job. The normal `cd web && corepack pnpm test`
+consent/pause, masking, accessibility snapshots, watch-host fences, recipe
+schema/PHI-strip/G1 store checks, and are also run from the synth-ci web job.
+The normal `cd web && corepack pnpm test`
 command discovers `web/flow-checks/extension-signin.test.ts` and exercises actual
 DOM selectors and panel states.
 
