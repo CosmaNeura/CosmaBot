@@ -971,3 +971,27 @@ def test_confirm_wipes_scheduling_login_secrets_without_touching_peer(deletion, 
     assert owner_attempt.sealed == bytes([0x33 ^ 0xFF]) * 28
     assert owner_account.revoked_at is None
 
+
+@pytest.mark.parametrize("attempt_status", ["ready", "failed"])
+def test_confirm_wipes_residual_scheduling_login_secrets(deletion, session, attempt_status):
+    login = _seed_scheduling_login(
+        session, binding_id=deletion.bindings["peer"].id, digest_prefix="a", sealed_byte=0x42
+    )
+    credential = session.get(SchedulingLoginCredential, login.account.id)
+    attempt = session.get(SchedulingLoginAttempt, login.attempt_id)
+    credential.status = "disconnected"
+    attempt.status = attempt_status
+    session.commit()
+
+    response = deletion.client.post(
+        PATH, headers=deletion.headers("peer"), json={"confirm": CONFIRM_PHRASE}
+    )
+    assert response.status_code == 200, response.text
+    session.refresh(credential)
+    session.refresh(attempt)
+    assert credential.status == "disconnected"
+    assert credential.sealed is None
+    assert credential.refresh_id is None
+    assert attempt.status == attempt_status
+    assert attempt.sealed is None
+

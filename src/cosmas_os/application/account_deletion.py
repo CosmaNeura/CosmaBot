@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from cosmas_os.domain.enums import PrincipalState, PrincipalType
@@ -94,23 +94,28 @@ def _wipe_personal_connection(session: Session, account_id: str) -> None:
         )
     ):
         capture.revoked_at = _now()
+    active_attempt_statuses = ("pending", "exchanging")
     for scheduling in session.scalars(
         select(SchedulingAccount).where(
             SchedulingAccount.external_identity_id == account_id,
         )
     ):
         login_credential = session.get(SchedulingLoginCredential, scheduling.id)
-        if login_credential is not None and login_credential.status != "disconnected":
+        if login_credential is not None:
             login_credential.status = "disconnected"
             login_credential.sealed = None
             login_credential.refresh_id = None
         for attempt in session.scalars(
             select(SchedulingLoginAttempt).where(
                 SchedulingLoginAttempt.account_id == scheduling.id,
-                SchedulingLoginAttempt.status.in_(("pending", "exchanging")),
+                or_(
+                    SchedulingLoginAttempt.status.in_(active_attempt_statuses),
+                    SchedulingLoginAttempt.sealed.is_not(None),
+                ),
             )
         ):
-            attempt.status = "failed"
+            if attempt.status in active_attempt_statuses:
+                attempt.status = "failed"
             attempt.sealed = None
         if scheduling.revoked_at is None:
             scheduling.revoked_at = _now()
