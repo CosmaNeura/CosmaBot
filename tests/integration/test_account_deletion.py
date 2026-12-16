@@ -26,8 +26,13 @@ from cosmas_os.models import (
     ExternalIdentity,
     PatientLink,
     Principal,
+    SchedulingAccount,
     Ticket,
     WorkspaceNote,
+)
+from cosmas_os.scheduling_login_models import (
+    SchedulingLoginAttempt,
+    SchedulingLoginCredential,
 )
 
 ORIGIN = "http://localhost:5173"
@@ -845,4 +850,148 @@ def test_confirm_without_lookup_user_never_treats_errors_as_success(deletion, se
         )
     assert clerk.required == ["user_delete_peer"]
     assert clerk.deleted == []
+
+
+def _seed_scheduling_login(session, *, binding_id: str, digest_prefix: str, sealed_byte: int):
+    """Invented scheduling account with a ready credential and a pending attempt."""
+    now = datetime.now(UTC)
+    account = SchedulingAccount(
+        external_identity_id=binding_id,
+        practice_id=str(uuid4()),
+        actor_id=str(uuid4()),
+        practitioner_id=str(uuid4()),
+        location_id=str(uuid4()),
+        appointment_type_id=str(uuid4()),
+        label="Invented Scheduling Login",
+        reviewed_by="Invented reviewer",
+        evidence_ref="test:account-deletion-scheduling-login",
+        reviewed_at=now,
+    )
+    session.add(account)
+    session.flush()
+    refresh_id = str(uuid4())
+    session.add(
+        SchedulingLoginCredential(
+            account_id=account.id,
+            binding_digest=digest_prefix * 64,
+            status="ready",
+            sealed=bytes([sealed_byte]) * 28,
+            refresh_id=refresh_id,
+            connected_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+    )
+    attempt = SchedulingLoginAttempt(
+        id=str(uuid4()),
+        account_id=account.id,
+        state_digest=(digest_prefix + "1") * 32,
+        binding_digest=digest_prefix * 64,
+        status="pending",
+        sealed=bytes([sealed_byte ^ 0xFF]) * 28,
+        created_at=now,
+        expires_at=now + timedelta(minutes=10),
+    )
+    session.add(attempt)
+    session.flush()
+    return SimpleNamespace(account=account, refresh_id=refresh_id, attempt_id=attempt.id)
+
+
+def test_confirm_wipes_scheduling_login_secrets_without_touching_peer(deletion, session):
+    # Only one active SchedulingAccount is allowed per identity; revoke the first
+    # so a second can cover exchanging while the revoked row still holds secrets.
+    peer_pending_login = _seed_scheduling_login(
+        session, binding_id=deletion.bindings["peer"].id, digest_prefix="c", sealed_byte=0x22
+    )
+    peer_pending_login.account.revoked_at = datetime.now(UTC)
+    session.flush()
+    peer_exchanging_login = _seed_scheduling_login(
+        session, binding_id=deletion.bindings["peer"].id, digest_prefix="9", sealed_byte=0x66
+    )
+    session.delete(session.get(SchedulingLoginAttempt, peer_exchanging_login.attempt_id))
+    session.flush()
+    exchanging = SchedulingLoginAttempt(
+        id=str(uuid4()),
+        account_id=peer_exchanging_login.account.id,
+        state_digest="e" * 64,
+        binding_digest="9" * 64,
+        status="exchanging",
+        sealed=b"\x44" * 28,
+        created_at=datetime.now(UTC),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    session.add(exchanging)
+    owner_login = _seed_scheduling_login(
+        session, binding_id=deletion.bindings["owner"].id, digest_prefix="d", sealed_byte=0x33
+    )
+    session.commit()
+
+    response = deletion.client.post(
+        PATH, headers=deletion.headers("peer"), json={"confirm": CONFIRM_PHRASE}
+    )
+    assert response.status_code == 200, response.text
+
+    pending_credential = session.get(SchedulingLoginCredential, peer_pending_login.account.id)
+    exchanging_credential = session.get(
+        SchedulingLoginCredential, peer_exchanging_login.account.id
+    )
+    peer_pending = session.get(SchedulingLoginAttempt, peer_pending_login.attempt_id)
+    peer_exchanging = session.get(SchedulingLoginAttempt, exchanging.id)
+    pending_account = session.get(SchedulingAccount, peer_pending_login.account.id)
+    exchanging_account = session.get(SchedulingAccount, peer_exchanging_login.account.id)
+    session.refresh(pending_credential)
+    session.refresh(exchanging_credential)
+    session.refresh(peer_pending)
+    session.refresh(peer_exchanging)
+    session.refresh(pending_account)
+    session.refresh(exchanging_account)
+
+    assert pending_credential.status == "disconnected"
+    assert pending_credential.sealed is None
+    assert pending_credential.refresh_id is None
+    assert exchanging_credential.status == "disconnected"
+    assert exchanging_credential.sealed is None
+    assert exchanging_credential.refresh_id is None
+    assert peer_pending.status == "failed"
+    assert peer_pending.sealed is None
+    assert peer_exchanging.status == "failed"
+    assert peer_exchanging.sealed is None
+    assert pending_account.revoked_at is not None
+    assert exchanging_account.revoked_at is not None
+
+    owner_credential = session.get(SchedulingLoginCredential, owner_login.account.id)
+    owner_attempt = session.get(SchedulingLoginAttempt, owner_login.attempt_id)
+    owner_account = session.get(SchedulingAccount, owner_login.account.id)
+    session.refresh(owner_credential)
+    session.refresh(owner_attempt)
+    session.refresh(owner_account)
+    assert owner_credential.status == "ready"
+    assert owner_credential.sealed == b"\x33" * 28
+    assert owner_credential.refresh_id == owner_login.refresh_id
+    assert owner_attempt.status == "pending"
+    assert owner_attempt.sealed == bytes([0x33 ^ 0xFF]) * 28
+    assert owner_account.revoked_at is None
+
+
+@pytest.mark.parametrize("attempt_status", ["ready", "failed"])
+def test_confirm_wipes_residual_scheduling_login_secrets(deletion, session, attempt_status):
+    login = _seed_scheduling_login(
+        session, binding_id=deletion.bindings["peer"].id, digest_prefix="a", sealed_byte=0x42
+    )
+    credential = session.get(SchedulingLoginCredential, login.account.id)
+    attempt = session.get(SchedulingLoginAttempt, login.attempt_id)
+    credential.status = "disconnected"
+    attempt.status = attempt_status
+    session.commit()
+
+    response = deletion.client.post(
+        PATH, headers=deletion.headers("peer"), json={"confirm": CONFIRM_PHRASE}
+    )
+    assert response.status_code == 200, response.text
+    session.refresh(credential)
+    session.refresh(attempt)
+    assert credential.status == "disconnected"
+    assert credential.sealed is None
+    assert credential.refresh_id is None
+    assert attempt.status == attempt_status
+    assert attempt.sealed is None
 
