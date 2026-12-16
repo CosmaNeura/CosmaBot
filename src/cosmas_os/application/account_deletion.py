@@ -29,6 +29,10 @@ from cosmas_os.models import (
     Principal,
     SchedulingAccount,
 )
+from cosmas_os.scheduling_login_models import (
+    SchedulingLoginAttempt,
+    SchedulingLoginCredential,
+)
 
 CONFIRM_PHRASE = "delete_my_account"
 # Stable client-facing detail when Clerk Backend delete cannot run (missing secret).
@@ -93,10 +97,23 @@ def _wipe_personal_connection(session: Session, account_id: str) -> None:
     for scheduling in session.scalars(
         select(SchedulingAccount).where(
             SchedulingAccount.external_identity_id == account_id,
-            SchedulingAccount.revoked_at.is_(None),
         )
     ):
-        scheduling.revoked_at = _now()
+        login_credential = session.get(SchedulingLoginCredential, scheduling.id)
+        if login_credential is not None and login_credential.status != "disconnected":
+            login_credential.status = "disconnected"
+            login_credential.sealed = None
+            login_credential.refresh_id = None
+        for attempt in session.scalars(
+            select(SchedulingLoginAttempt).where(
+                SchedulingLoginAttempt.account_id == scheduling.id,
+                SchedulingLoginAttempt.status.in_(("pending", "exchanging")),
+            )
+        ):
+            attempt.status = "failed"
+            attempt.sealed = None
+        if scheduling.revoked_at is None:
+            scheduling.revoked_at = _now()
 
 
 def _ensure_delete_intents(
