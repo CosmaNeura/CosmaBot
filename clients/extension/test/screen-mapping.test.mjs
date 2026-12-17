@@ -13,7 +13,7 @@ function control(label, {
   tag = 'input', type = 'text', role = null, readOnly = false, hidden = false,
   disabled = false, visible = true, width = 20, offscreen = false, obscured = false, attrs = {}, form = null,
   connected = true, ancestor = null, opacity = false, cssHidden = false, contentSkipped = false, legend = null,
-  id, name, autocomplete, placeholder, title,
+  id, name, autocomplete, placeholder, title, visibleLabel,
 } = {}) {
   return {
     nodeType: 1,
@@ -21,9 +21,11 @@ function control(label, {
     isConnected: connected,
     type,
     readOnly,
-    id, name, autocomplete, placeholder, title,
+    id, name, autocomplete, placeholder, title, visibleLabel,
     form: form && {getAttribute: () => null, ...form},
+    labels: visibleLabel ? [{textContent: visibleLabel}] : [],
     getAttribute: name => ({'aria-label': label, type, role, ...attrs})[name] ?? null,
+    hasAttribute: name => Object.hasOwn(attrs, name),
     matches: selector => selector === ':disabled' && disabled,
     closest(selector) {
       if (selector === 'fieldset' && legend) return {querySelector: () => ({textContent: legend})};
@@ -65,6 +67,7 @@ function fixture({controls = [control('Notes')], outside = [], slots = ['slot_no
   const scope = {
     nodeType: 1, isConnected: true, ownerDocument: document,
     querySelectorAll: () => positionControls(controls),
+    contains: element => element?.insideScope === true,
   };
   const observed = {...identity, scope};
   return {
@@ -158,7 +161,10 @@ test('only visible writable labelled native controls reach the model', async () 
         name: control('Invented form control'),
         getAttribute: attribute => attribute === 'name' ? 'passwordReset' : null,
       }}),
-      control('Notes', {form: {getAttribute: attribute => attribute === 'aria-label' ? 'EPCS' : null}}), good,
+      control('Notes', {form: {getAttribute: attribute => attribute === 'aria-label' ? 'EPCS' : null}}),
+      control('Notes', {visibleLabel: 'Signing PIN'}),
+      control('Notes', {attrs: {form: 'synth-other-chart-form'}, form: {insideScope: false}}),
+      control('Notes', {attrs: {form: 'synth-unavailable-form'}}), good,
     ],
     model(task, data) {
       observedControls.push(data.controls);
@@ -172,6 +178,19 @@ test('only visible writable labelled native controls reach the model', async () 
   assert.equal(result.targets[0].element, good);
   for (const label of ['Vital signs', 'Signs and symptoms', 'Significant history']) {
     assert.equal((await fixture({controls: [control(label)]}).run()).ok, true, label);
+  }
+  const associated = control('Notes', {attrs: {form: 'synth-chart-form'}, form: {insideScope: true}});
+  assert.equal((await fixture({controls: [associated]}).run()).targets[0].element, associated);
+});
+
+test('credential words are blocked before and after splitting case and number boundaries', async () => {
+  for (const label of [
+    'WebAuthn', 'PINcode', 'OTPcode', 'MFAcode', 'field1PIN', 'TOTP', 'passphrase', 'Login ID',
+    'PINCode', 'slot2FA', 'MFAField', 'OTP1',
+  ]) {
+    const subject = fixture({controls: [control(label)]});
+    assert.equal((await subject.run()).ok, false, label);
+    assert.deepEqual(subject.calls, [], label);
   }
 });
 

@@ -1,12 +1,14 @@
 import {accessibleName, roleOf} from '../recorder/a11y.mjs';
 
-const PROHIBITED = /\b(?:(?:(?:co|counter|e)\s*)?sign(?:ature|atures|er|ers|ing|ed|off)?|e\s*pcs|password\w*|pass\s*code\w*|pass\s*word\w*|pin(?:code|number)?|mfa(?:code)?|2\s*fa(?:code)?|otp(?:code)?|one\s*time|(?:two|multi)\s*factor|authenticat\w*|webauthn|credentials?|user\s*name|security\s*(?:key|code)|verification\s*code)\b/iu;
+const PROHIBITED = /\b(?:(?:(?:co|counter|e)\s*)?sign(?:ature|atures|er|ers|ing|ed|off)?|e\s*pcs|password\w*|pass\s*code\w*|pass\s*word\w*|passphrase|pin(?:code|number)?|mfa(?:code)?|2\s*fa(?:code)?|t?otp(?:code)?|one\s*time|(?:two|multi)\s*factor|authenticat\w*|webauthn|credentials?|user\s*name|(?:user|login)\s*id|security\s*(?:key|code)|verification\s*code)\b/iu;
 
-function securityText(value) {
-  return String(value ?? '').normalize('NFKC')
-    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .replace(/([a-z])([A-Z])|([a-zA-Z])([0-9])/g, '$1$3 $2$4')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ');
+function hasProhibitedText(value) {
+  const raw = String(value ?? '').normalize('NFKC');
+  const split = raw.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([a-zA-Z])([0-9])/g, '$1 $2')
+    .replace(/([0-9])([a-zA-Z])/g, '$1 $2');
+  return [raw, split].some(text => PROHIBITED.test(text.replace(/[^\p{L}\p{N}]+/gu, ' ')));
 }
 
 function visibleInViewport(element) {
@@ -28,7 +30,7 @@ function visibleInViewport(element) {
   return hit === element;
 }
 
-function describe(element) {
+function describe(element, scope) {
   const tag = element.tagName.toLowerCase();
   if (tag === 'input' && (element.type !== 'text' ||
       ![null, 'text'].includes(element.getAttribute('type')?.toLowerCase() ?? null))) return null;
@@ -42,12 +44,13 @@ function describe(element) {
   const name = hasLabel && accessibleName(element);
   if (!name || name.length > 120) return null;
   const form = element.form;
+  if (element.hasAttribute('form') && (!form || !scope.contains(form))) return null;
   const context = [
-    name, element.id, element.name, element.autocomplete, element.placeholder, element.title,
+    name, ...Array.from(element.labels ?? [], label => label.textContent), element.id, element.name, element.autocomplete, element.placeholder, element.title,
     element.closest('fieldset')?.querySelector('legend')?.textContent,
     form?.getAttribute('id'), form?.getAttribute('name'), form?.getAttribute('aria-label'),
-  ].map(securityText);
-  if (context.some(text => PROHIBITED.test(text))) return null;
+  ];
+  if (context.some(hasProhibitedText)) return null;
   return {role, tag, name};
 }
 
@@ -56,7 +59,7 @@ export function observeControls(scope) {
   const controls = scope.querySelectorAll('input, textarea');
   if (controls.length > 128) return null;
   const observed = Array.from(controls).flatMap((element, position) => {
-    const description = describe(element);
+    const description = describe(element, scope);
     if (!description) return [];
     return [{element, parent: element.parentElement, form: element.form, position, description}];
   });
