@@ -521,6 +521,8 @@ def edit_revision(c: Container, ticket_id: str, human_id: str, new_body: str) ->
         raise DomainError("no revision")
     if old.ticket_id != ticket.id or old.box_id != ticket.box_id:
         raise DomainError("revision scope mismatch")
+    if "browser_intent" in old.payload:
+        raise DomainError("browser fill requires its revision adapter")
     old.invalidated = True
     payload = dict(old.payload)
     payload["body"] = new_body
@@ -583,6 +585,11 @@ def decide(
         raise DomainError("missing")
     _require_legacy_work_path(c, ticket)
     _require_active_human(human, box_id=ticket.box_id)
+
+    from cosmas_os.application.fill_ticket.constants import LANE as BROWSER_FILL_LANE
+
+    if kind == DecisionKind.APPROVE and ticket.lane == BROWSER_FILL_LANE:
+        raise DomainError("browser fill requires its approval adapter")
 
     if kind == DecisionKind.APPROVE and not resolve_policy(
         platform_allows=True,

@@ -12,7 +12,7 @@ requires an existing approve Decision and never writes one.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -143,6 +143,7 @@ def propose_approved_fill(
     item_handle: str,
     patient_link_id: str | None = None,
     appointment_id: str | None = None,
+    browser_intent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a pending-approval ticket whose payload binds the fill ticket hash.
 
@@ -201,6 +202,10 @@ def propose_approved_fill(
         "owner_id": actor_id,
         "item_handle": item_handle,
     }
+    if browser_intent is not None:
+        _validate_browser_intent(browser_intent, rebuilt.as_dict())
+        payload["browser_intent"] = browser_intent
+
     ticket = Ticket(
         box_id=box_id,
         lane=LANE,
@@ -245,6 +250,7 @@ def approve_fill_revision(
     actor_id: str,
     revision_id: str,
     expected_revision_id: str | None = None,
+    expected_payload_hash: str | None = None,
 ) -> Operation:
     """Record approval through the same guards as services.decide.
 
@@ -278,6 +284,10 @@ def approve_fill_revision(
     if expected_revision_id is not None and expected_revision_id != revision.id:
         raise FillLedgerError("stale revision")
 
+    if ("browser_intent" in revision.payload or expected_payload_hash is not None) and (
+        expected_revision_id != revision.id or expected_payload_hash != revision.payload_hash
+    ):
+        raise FillLedgerError("stale fill approval")
     existing = _existing_operation(session, revision.id)
     if existing is not None:
         _require_operation_binding(existing, ticket, revision, box_id)
@@ -448,6 +458,8 @@ def reconcile_unknown_operation(
     if operation is None or operation.adapter != ADAPTER:
         raise FillLedgerError("fill operation missing")
     ticket, revision = _require_fill_revision(session, operation.action_revision_id)
+    if "browser_intent" in revision.payload:
+        raise FillLedgerError("browser fill requires its claim and receipt path")
     if operation.status == OperationStatus.SUCCEEDED.value:
         return operation
 
@@ -506,6 +518,8 @@ def execute_fill_operation(
     if operation is None or operation.adapter != ADAPTER:
         raise FillLedgerError("fill operation missing")
     ticket, revision = _require_fill_revision(session, operation.action_revision_id)
+    if "browser_intent" in revision.payload:
+        raise FillLedgerError("browser fill requires its claim and receipt path")
 
     stamp = now or datetime.now(tz=operation.created_at.tzinfo)
 
@@ -540,7 +554,7 @@ def execute_fill_operation(
     request_hash = _request_hash(revision)
     try:
         receipt = effect.dispatch(operation_id=operation.id, request_hash=request_hash)
-    except Exception as exc:  # noqa: BLE001 — unclear crash path must not blind-retry
+    except Exception:  # noqa: BLE001 — unclear crash path must not blind-retry
         operation = session.scalar(
             select(Operation).where(Operation.id == operation_id).with_for_update()
         )
@@ -549,13 +563,13 @@ def execute_fill_operation(
         if prior is not None and prior.status == "succeeded":
             operation.status = OperationStatus.UNKNOWN.value
             operation.external_reference = prior.external_reference
-            operation.error_message = f"crash after possible success: {exc}"
+            operation.error_message = "crash after possible fill success"
             session.commit()
             return reconcile_unknown_operation(
                 session, operation_id=operation_id, effect=effect, now=stamp
             )
         operation.status = OperationStatus.UNKNOWN.value
-        operation.error_message = f"unconfirmed fill outcome after error: {exc}"
+        operation.error_message = "unconfirmed fill outcome after error"
         session.commit()
         return operation
 
@@ -606,3 +620,227 @@ def execute_fill_operation(
         )
     session.commit()
     return operation
+
+
+# This fixture contract is mirrored by the extension executor. Keep identifiers
+# fixed so the synthetic proof cannot be pointed at an EMR or another visit.
+BROWSER_FIXTURE_FIELDS = {
+    "slot_subject": ("Subject", "set-value"),
+    "slot_category": ("Category", "select-option"),
+}
+BROWSER_FIXTURE_ENCOUNTER = {
+    "patient_id": "92001",
+    "visit_id": "91001",
+    "encounter_id": "synth-fill-encounter",
+}
+BROWSER_GRANT_SECONDS = 10
+
+
+def _validate_browser_intent(intent: dict[str, Any], fill: dict[str, Any]) -> None:
+    if (
+        intent.keys() != {"document", "encounter", "button", "fields", "script_digest"}
+        or intent["button"] is not None
+        or intent["encounter"] != BROWSER_FIXTURE_ENCOUNTER
+        or intent["encounter"] != fill["encounter"]
+        or not isinstance(intent["document"], str)
+        or not _is_hex(intent["document"], 32)
+        or (intent["script_digest"] is not None and not _is_hex(intent["script_digest"], 64))
+        or not isinstance(intent["fields"], list)
+        or not 0 < len(intent["fields"]) <= len(BROWSER_FIXTURE_FIELDS)
+    ):
+        raise FillLedgerError("invalid synthetic browser intent")
+    fields: dict[str, str] = {}
+    for field in intent["fields"]:
+        if not isinstance(field, dict) or field.keys() != {"slot", "target", "verb", "before", "after", "source"}:
+            raise FillLedgerError("invalid synthetic browser field")
+        slot = field["slot"]
+        if (
+            not isinstance(slot, str)
+            or slot in fields
+            or BROWSER_FIXTURE_FIELDS.get(slot) != (field["target"], field["verb"])
+            or field["source"] not in ("Invented proposal", "Edited by reviewer")
+            or not isinstance(field["before"], str)
+            or len(field["before"]) > 256
+            or not isinstance(field["after"], str)
+            or not field["after"].strip()
+            or len(field["after"]) > 256
+        ):
+            raise FillLedgerError("invalid synthetic browser field")
+        fields[slot] = field["after"]
+    if fields != fill["fields"]:
+        raise FillLedgerError("synthetic browser intent value mismatch")
+
+
+def _is_hex(value: object, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def _locked_browser_revision(
+    session: Session, *, box_id: str, actor_id: str, revision_id: str, expected_hash: str
+) -> tuple[Ticket, ActionRevision, dict[str, Any]]:
+    ticket, _ = _require_fill_revision(session, revision_id)
+    if _lock_fill_ticket(session, ticket.id) is None:
+        raise FillLedgerError("fill ticket missing")
+    session.expire_all()
+    ticket, revision = _require_fill_revision(session, revision_id)
+    svc._require_active_human(session.get(Principal, actor_id), box_id=box_id)
+    if ticket.box_id != box_id or revision.payload_hash != expected_hash:
+        raise FillLedgerError("browser revision mismatch")
+    intent = revision.payload.get("browser_intent")
+    if not isinstance(intent, dict):
+        raise FillLedgerError("browser intent missing")
+    _validate_browser_intent(intent, revision.payload["fill_ticket"])
+    return ticket, revision, intent
+
+
+def edit_browser_revision(
+    session: Session, *, box_id: str, actor_id: str, revision_id: str, expected_hash: str,
+    values: list[str], verified_visit: PrivateItem
+) -> ActionRevision:
+    from .binding import EncounterIdentity, ScreenReadIdentity
+    from .producer import produce_fill_ticket
+
+    ticket, revision, intent = _locked_browser_revision(
+        session, box_id=box_id, actor_id=actor_id, revision_id=revision_id, expected_hash=expected_hash
+    )
+    operation = _existing_operation(session, revision.id)
+    if ticket.state == TicketState.APPROVED.value and operation is not None:
+        _require_operation_binding(operation, ticket, revision, box_id)
+        if operation.status != OperationStatus.PENDING.value or operation.attempt_count != 0:
+            raise FillLedgerError("browser fill already attempted")
+    elif ticket.state != TicketState.PENDING_APPROVAL.value or operation is not None:
+        raise FillLedgerError("browser fill cannot be edited")
+    if len(values) != len(intent["fields"]):
+        raise FillLedgerError("browser fill edit field count mismatch")
+    fields = [{**field, "after": value, "source": "Edited by reviewer"}
+              for field, value in zip(intent["fields"], values, strict=True)]
+    fill = revision.payload["fill_ticket"]
+    rebuilt = produce_fill_ticket(
+        transcript_version=fill["transcript_version"],
+        encounter=EncounterIdentity(**fill["encounter"]),
+        screen_read=ScreenReadIdentity(**fill["screen_read"]),
+        verified_visit=verified_visit,
+        item_handle=revision.payload["item_handle"],
+        patient_link_id=ticket.patient_link_id,
+        fields={field["slot"]: field["after"] for field in fields},
+    )
+    edited = {**intent, "fields": fields, "script_digest": None}
+    _validate_browser_intent(edited, rebuilt.as_dict())
+    if operation is not None:
+        operation.status = OperationStatus.FAILED.value
+        operation.error_message = "browser intent superseded"
+        ticket.state = transition_ticket(TicketState.APPROVED, TicketState.FAILED).value
+    ticket.state = transition_ticket(TicketState(ticket.state), TicketState.PENDING_APPROVAL).value
+    revision.invalidated = True
+    target = f"fill_ticket:{rebuilt.fill_ticket_hash}"
+    payload = {**revision.payload, "target_ref": target, "fill_ticket": rebuilt.as_dict(), "browser_intent": edited}
+    replacement = ActionRevision(
+        ticket_id=ticket.id, box_id=box_id, revision_number=revision.revision_number + 1,
+        action_type=revision.action_type, target_ref=target, content=revision.content,
+        payload=payload, payload_hash=payload_hash(payload), automation_class=revision.automation_class,
+        policy_version=revision.policy_version, charter_version=revision.charter_version,
+        config_version=revision.config_version, created_by_principal_id=actor_id,
+    )
+    session.add(replacement)
+    session.flush()
+    ticket.current_revision_id = replacement.id
+    ticket.version += 1
+    session.add(Decision(box_id=box_id, ticket_id=ticket.id, action_revision_id=replacement.id,
+                         actor_principal_id=actor_id, kind=DecisionKind.EDIT.value))
+    session.add(AuditEvent(
+        box_id=box_id, aggregate_type="ticket", aggregate_id=ticket.id, event_type="revision.edited",
+        actor_principal_id=actor_id, action_revision_id=replacement.id, payload_hash=replacement.payload_hash,
+        outcome="pending_approval", detail={"adapter": ADAPTER},
+    ))
+    session.commit()
+    return replacement
+
+
+def _browser_request_hash(revision: ActionRevision, attempt: int) -> str:
+    return payload_hash({"request_hash": _request_hash(revision), "attempt": attempt})
+
+
+def claim_browser_fill(
+    session: Session, *, box_id: str, actor_id: str, revision_id: str, expected_hash: str,
+    observation: dict[str, Any], retry: bool = False, now: datetime | None = None
+) -> dict[str, Any]:
+    ticket, revision, intent = _locked_browser_revision(
+        session, box_id=box_id, actor_id=actor_id, revision_id=revision_id, expected_hash=expected_hash
+    )
+    expected = {
+        "document": intent["document"], "encounter": intent["encounter"],
+        "before": {field["slot"]: field["before"] for field in intent["fields"]},
+        "script_digest": intent["script_digest"],
+    }
+    if expected != observation:
+        raise FillLedgerError("browser observation mismatch")
+    operation = _existing_operation(session, revision.id)
+    decision = _approve_decision(session, revision.id)
+    if operation is None or decision is None or decision.actor_principal_id != actor_id:
+        raise FillLedgerError("scoped browser approval missing")
+    _require_operation_binding(operation, ticket, revision, box_id)
+    stamp = now or datetime.now(UTC)
+    if (
+        operation.status == OperationStatus.RUNNING.value and operation.started_at is not None
+        and stamp >= operation.started_at + timedelta(seconds=BROWSER_GRANT_SECONDS)
+    ):
+        operation.status = OperationStatus.UNKNOWN.value
+        operation.error_message = "browser attempt expired"
+        session.commit()
+        raise FillLedgerError("browser operation outcome unknown")
+    expected_state = ((OperationStatus.FAILED, TicketState.FAILED) if retry
+                      else (OperationStatus.PENDING, TicketState.APPROVED))
+    if (operation.status, ticket.state) != expected_state:
+        raise FillLedgerError("browser operation cannot dispatch")
+    operation.attempt_count += 1
+    operation.status = OperationStatus.RUNNING.value
+    operation.started_at = stamp
+    operation.completed_at = None
+    operation.error_message = None
+    grant = {
+        "operation_id": operation.id,
+        "attempt": operation.attempt_count,
+        "request_hash": _browser_request_hash(revision, operation.attempt_count),
+        "deadline_ms": int((stamp + timedelta(seconds=BROWSER_GRANT_SECONDS)).timestamp() * 1000),
+        "intent": intent,
+    }
+    session.commit()
+    return grant
+
+
+def receive_browser_fill(
+    session: Session, *, box_id: str, actor_id: str, revision_id: str, expected_hash: str,
+    operation_id: str, attempt: int, request_hash: str, status: str, now: datetime | None = None
+) -> str:
+    ticket, revision, _ = _locked_browser_revision(
+        session, box_id=box_id, actor_id=actor_id, revision_id=revision_id, expected_hash=expected_hash
+    )
+    operation = _existing_operation(session, revision.id)
+    decision = _approve_decision(session, revision.id)
+    if operation is None or decision is None or decision.actor_principal_id != actor_id:
+        raise FillLedgerError("scoped browser approval missing")
+    _require_operation_binding(operation, ticket, revision, box_id)
+    if (
+        operation.id != operation_id or operation.attempt_count != attempt
+        or operation.status != OperationStatus.RUNNING.value
+        or _browser_request_hash(revision, attempt) != request_hash
+        or status not in {"succeeded", "failed", "unknown"}
+        or operation.started_at is None
+    ):
+        raise FillLedgerError("browser receipt binding mismatch")
+    stamp = now or datetime.now(UTC)
+    receipt_status = status if stamp < operation.started_at + timedelta(seconds=BROWSER_GRANT_SECONDS) else "unknown"
+    if receipt_status == "succeeded":
+        _apply_receipt(operation, ticket, FillEffectReceipt(operation_id, request_hash, "succeeded"), stamp)
+    elif receipt_status == "failed":
+        _apply_receipt(operation, ticket, FillEffectReceipt(operation_id, request_hash, "failed"), stamp)
+        operation.error_message = "browser refused before any effect"
+    else:
+        _apply_receipt(operation, ticket, FillEffectReceipt(operation_id, request_hash, "unknown"), stamp)
+    session.add(AuditEvent(
+        box_id=box_id, aggregate_type="operation", aggregate_id=operation.id,
+        event_type=f"operation.{receipt_status}", action_revision_id=revision.id,
+        payload_hash=revision.payload_hash, outcome=receipt_status, detail={"adapter": ADAPTER, "attempt": attempt},
+    ))
+    session.commit()
+    return receipt_status
