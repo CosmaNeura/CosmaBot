@@ -21,7 +21,6 @@ export class RelayError extends Error {
  *   maxInFlight?: number,
  *   maxMessageBytes?: number,
  *   requestTimeoutMs?: number,
- *   now?: () => number,
  * }} [options]
  */
 export function createBoundedRelay(options = {}) {
@@ -41,23 +40,11 @@ export function createBoundedRelay(options = {}) {
 
   let inFlight = 0;
 
-  function assertMessageSize(raw) {
-    const bytes =
-      typeof raw === 'string'
-        ? Buffer.byteLength(raw, 'utf8')
-        : raw instanceof Uint8Array || Buffer.isBuffer(raw)
-          ? raw.byteLength
-          : -1;
-    if (bytes < 0) {
-      throw new RelayError('bad_type', 'message body must be a string or byte buffer');
-    }
-    if (bytes > maxMessageBytes) {
-      throw new RelayError('oversize', `message exceeds ${maxMessageBytes} bytes`);
-    }
-  }
-
   /**
    * Run work under the in-flight and timeout fences.
+   * On timeout the caller gets its refusal at once and the work's signal aborts,
+   * but the slot stays taken until the work really settles: a job that ignores
+   * the abort still uses memory, so it must still count against the cap.
    * @template T
    * @param {(signal: AbortSignal) => Promise<T>} work
    * @returns {Promise<T>}
@@ -71,11 +58,13 @@ export function createBoundedRelay(options = {}) {
     }
     inFlight += 1;
     const controller = new AbortController();
-    let timer;
-    const pending = Promise.resolve().then(() => work(controller.signal)).finally(() => {
+    const job = Promise.resolve().then(() => work(controller.signal));
+    const release = () => {
       inFlight -= 1;
-      clearTimeout(timer);
-    });
+    };
+    job.then(release, release);
+
+    let timer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         const error = new RelayError('timeout', `request exceeded ${requestTimeoutMs} ms`);
@@ -83,7 +72,11 @@ export function createBoundedRelay(options = {}) {
         controller.abort(error);
       }, requestTimeoutMs);
     });
-    return Promise.race([pending, timeout]);
+    try {
+      return await Promise.race([job, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   return {
@@ -93,7 +86,6 @@ export function createBoundedRelay(options = {}) {
     getInFlight() {
       return inFlight;
     },
-    assertMessageSize,
     run,
   };
 }

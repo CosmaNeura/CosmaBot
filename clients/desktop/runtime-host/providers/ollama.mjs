@@ -3,7 +3,12 @@
  * Network is limited to localhost; tests inject a mocked transport.
  * Does not pull, download or pin any model weights.
  */
-import {ProviderError, assertLocalhostUrl, postLoopbackJson} from './provider.mjs';
+import {
+  ProviderError,
+  assertAllowedModelTag,
+  assertLocalhostUrl,
+  postLoopbackJson,
+} from './provider.mjs';
 
 /**
  * @param {{
@@ -19,12 +24,7 @@ export function createOllamaProvider(options = {}) {
   const transport = options.transport ?? postLoopbackJson;
 
   const parsed = assertLocalhostUrl(baseUrl);
-  if (typeof modelTag !== 'string' || modelTag.length === 0 || modelTag.length > 128) {
-    throw new ProviderError('bad_config', 'ollama modelTag must be a short non-empty string');
-  }
-  if (/qwen/i.test(modelTag)) {
-    throw new ProviderError('bad_config', 'qwen-based model tags are refused');
-  }
+  assertAllowedModelTag(modelTag, 'ollama');
   if (typeof transport !== 'function') {
     throw new ProviderError('bad_config', 'ollama transport must be a function');
   }
@@ -52,8 +52,11 @@ export function createOllamaProvider(options = {}) {
       try {
         response = await transport({url: generateUrl, body, signal});
       } catch (error) {
-        if (error?.name === 'AbortError') throw error;
-        throw new ProviderError('transport', `ollama transport failed: ${error?.message ?? error}`);
+        if (signal?.aborted || error instanceof ProviderError) throw error;
+        // The cause can quote the prompt or a path, so it stays out of the message.
+        const failure = new ProviderError('transport', 'ollama transport failed');
+        failure.cause = error;
+        throw failure;
       }
       if (
         response === null ||

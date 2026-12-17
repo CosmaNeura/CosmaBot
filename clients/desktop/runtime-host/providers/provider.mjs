@@ -1,11 +1,11 @@
-import http from 'node:http';
-import https from 'node:https';
-
 /**
  * Local model runtime provider interface.
  * Implementations talk only to localhost transports (or are pure stubs).
  * No model weights are downloaded, pulled or referenced here.
  */
+
+import {Agent, request} from 'node:http';
+import {ALLOWED_MODEL_TAGS, MAX_PROVIDER_RESPONSE_BYTES} from '../constants.mjs';
 
 export class ProviderError extends Error {
   constructor(code, detail) {
@@ -36,6 +36,78 @@ export function assertModelProvider(value) {
 }
 
 /**
+ * Accept only model tags on the exact allow-list. A deny-list would miss model
+ * families it does not name, and Ollama `cloud` tags that run off the device.
+ * @param {unknown} modelTag
+ * @param {string} label
+ */
+export function assertAllowedModelTag(modelTag, label) {
+  if (!ALLOWED_MODEL_TAGS.includes(modelTag)) {
+    throw new ProviderError('bad_config', `${label} modelTag is not on the allow-list`);
+  }
+}
+
+/**
+ * POST JSON to a loopback URL. Uses node:http with its own agent because fetch
+ * follows redirects and can be sent through a proxy by the environment; either
+ * would carry the prompt off the device.
+ * @param {{url: string, body: object, signal?: AbortSignal}} input
+ */
+export async function postLoopbackJson({url, body, signal}) {
+  const target = assertLocalhostUrl(url);
+  // Never let name resolution decide where the prompt goes.
+  if (target.hostname === 'localhost') target.hostname = '127.0.0.1';
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const outgoing = request(
+      target,
+      {
+        method: 'POST',
+        agent: new Agent(),
+        signal,
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+        },
+      },
+      (incoming) => {
+        readJson(incoming)
+          .then(resolve, reject)
+          .finally(() => outgoing.destroy());
+      },
+    );
+    outgoing.on('error', reject);
+    // A 101 reply raises neither a response nor an error, which would hold the slot forever.
+    outgoing.on('upgrade', (_incoming, socket) => {
+      socket.destroy();
+      reject(new ProviderError('http', 'local model HTTP 101'));
+    });
+    outgoing.end(payload);
+  });
+}
+
+async function readJson(incoming) {
+  if (incoming.statusCode !== 200) {
+    throw new ProviderError('http', `local model HTTP ${incoming.statusCode}`);
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of incoming) {
+    size += chunk.byteLength;
+    if (size > MAX_PROVIDER_RESPONSE_BYTES) {
+      throw new ProviderError('bad_response', 'local model response is too large');
+    }
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    // The parser's own message quotes the reply.
+    throw new ProviderError('bad_response', 'invalid local model JSON');
+  }
+}
+
+/**
  * Refuse any non-loopback base URL. Adapters may only reach localhost.
  * @param {string} url
  */
@@ -49,51 +121,15 @@ export function assertLocalhostUrl(url) {
   } catch {
     throw new ProviderError('bad_url', 'provider base URL is not a valid URL');
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new ProviderError('bad_url', 'provider base URL must be http(s)');
+  if (parsed.protocol !== 'http:') {
+    throw new ProviderError('bad_url', 'provider base URL must be http');
   }
   const host = parsed.hostname.toLowerCase();
-  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
     throw new ProviderError('bad_url', 'provider base URL must target localhost');
   }
   if (parsed.username || parsed.password) {
     throw new ProviderError('bad_url', 'provider base URL must not carry credentials');
   }
   return parsed;
-}
-
-/** Direct socket to a numeric loopback address. No redirect or proxy agent. */
-export function postLoopbackJson({url, body, signal}) {
-  const target = assertLocalhostUrl(url);
-  if (target.hostname === 'localhost') target.hostname = '127.0.0.1';
-  const transport = target.protocol === 'https:' ? https : http;
-  return new Promise((resolve, reject) => {
-    const request = transport.request(target, {
-      method: 'POST', agent: false, signal,
-      headers: {'content-type': 'application/json'},
-    }, response => {
-      response.on('error', reject);
-      if (response.statusCode !== 200) {
-        reject(new ProviderError('http', 'local provider refused request'));
-        response.destroy();
-        return;
-      }
-      let size = 0;
-      const chunks = [];
-      response.on('data', chunk => {
-        size += chunk.length;
-        if (size > 1024 * 1024) {
-          response.destroy(new ProviderError('bad_response', 'local provider reply exceeds limit'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on('end', () => {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-        catch { reject(new ProviderError('bad_response', 'invalid local provider JSON')); }
-      });
-    });
-    request.on('error', reject);
-    request.end(JSON.stringify(body));
-  });
 }

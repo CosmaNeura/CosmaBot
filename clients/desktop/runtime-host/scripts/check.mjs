@@ -45,16 +45,9 @@ async function lintAndTypecheck() {
   for (const path of mjs) {
     const text = await readFile(path, 'utf8');
     const rel = relative(root, path);
-    // Hard refuse Qwen weight pulls/names. Refusal strings and proving tests may mention the token.
-    if (!/qwen/i.test(text)) continue;
-    const allowedMention =
-      /qwen-based model tags are refused/.test(text) ||
-      rel.endsWith('providers.test.mjs') ||
-      rel.endsWith('scripts/check.mjs') ||
-      rel === 'scripts/check.mjs';
-    if (!allowedMention) {
-      throw new Error(`unexpected qwen reference in ${rel}`);
-    }
+    // No Qwen name anywhere but this check and the test that proves the refusal.
+    if (['scripts/check.mjs', 'providers/providers.test.mjs'].includes(rel)) continue;
+    if (/qwen/i.test(text)) throw new Error(`unexpected qwen reference in ${rel}`);
   }
 
   // Structural “typecheck”: required exports exist and pairing defaults off.

@@ -1,0 +1,20 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as constants from './constants.mjs';
+
+test('shipped bounds and allow-lists are pinned', () => {
+  assert.deepEqual({...constants}, {
+    PROTOCOL_VERSION: 1,
+    DEFAULT_MAX_MESSAGE_BYTES: 65_536,
+    DEFAULT_MAX_IN_FLIGHT: 2,
+    DEFAULT_REQUEST_TIMEOUT_MS: 30_000,
+    DEFAULT_MAX_RSS_BYTES: 2_147_483_648,
+    DEFAULT_MAX_SWAP_GROWTH_BYTES: 268_435_456,
+    DEFAULT_POLL_INTERVAL_MS: 500,
+    HOST_NAME: 'com.cosmasos.desktop.runtime_host.loopback',
+    ALLOWED_KINDS: ['health', 'handshake', 'model.infer'],
+    PAIRING_REQUIRED_KINDS: ['model.infer'],
+    ALLOWED_MODEL_TAGS: ['local-runtime'],
+    MAX_PROVIDER_RESPONSE_BYTES: 1_048_576,
+  });
+});

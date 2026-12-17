@@ -5,11 +5,11 @@
  * (docs/flight-plans/extension-and-desktop.md §4).
  */
 import {validateRecipe} from '../../extension/src/recipes/validate.mjs';
-import {PROTOCOL_VERSION, HOST_NAME} from './constants.mjs';
+import {PROTOCOL_VERSION, HOST_NAME, PAIRING_REQUIRED_KINDS} from './constants.mjs';
 import {createPairingState, PairingError} from './pairing.mjs';
 import {parseRequest, SchemaError} from './schema.mjs';
 import {createBoundedRelay, RelayError} from './relay.mjs';
-import {createMemoryWatchdog, readMacModelMemory, WatchdogError} from './watchdog.mjs';
+import {createMemoryWatchdog, WatchdogError} from './watchdog.mjs';
 import {assertModelProvider, ProviderError} from './providers/provider.mjs';
 import {createStubModelProvider} from './providers/stub.mjs';
 
@@ -40,9 +40,11 @@ export function createRuntimeHost(options = {}) {
   const watchdog = createMemoryWatchdog({
     maxRssBytes: options.maxRssBytes,
     maxSwapGrowthBytes: options.maxSwapGrowthBytes,
-    readMemory: options.readMemory ?? (provider.id === 'stub' ? undefined : readMacModelMemory),
-    pollIntervalMs: options.pollIntervalMs ?? (provider.id === 'stub' ? undefined : 500),
+    readMemory: options.readMemory,
+    pollIntervalMs: options.pollIntervalMs,
   });
+
+  const closed = new AbortController();
 
   /**
    * Handle one native-messaging JSON body (string or bytes).
@@ -51,26 +53,32 @@ export function createRuntimeHost(options = {}) {
   async function handleRaw(raw) {
     let request;
     try {
-      relay.assertMessageSize(raw);
       request = parseRequest(raw, {maxMessageBytes: relay.maxMessageBytes});
     } catch (error) {
       return failureResponse(null, error);
     }
 
+    let binding;
     try {
       pairing.assertAllows(request.kind);
+      // Captured with the check, so an unpair in the same tick still revokes this request.
+      binding = pairing.bindingSignal();
     } catch (error) {
       return failureResponse(request.id, error);
     }
 
     try {
-      return await relay.run(signal => dispatch(request, signal));
+      // Health and handshake do no model work, so a busy host still answers them.
+      if (!PAIRING_REQUIRED_KINDS.includes(request.kind)) return await dispatch(request);
+      return await relay.run((signal) =>
+        dispatch(request, AbortSignal.any([signal, binding, closed.signal])),
+      );
     } catch (error) {
       return failureResponse(request.id, error);
     }
   }
 
-  async function dispatch(request, deadline) {
+  async function dispatch(request, signal) {
     if (request.kind === 'health') {
       return {
         version: PROTOCOL_VERSION,
@@ -99,19 +107,14 @@ export function createRuntimeHost(options = {}) {
       };
     }
     if (request.kind === 'model.infer') {
-      let prompt = request.payload.prompt;
-      if (provider.id !== 'stub') {
-        let recipe;
-        try { recipe = JSON.parse(prompt); } catch { /* refused below */ }
-        if (!validateRecipe(recipe).ok) {
-          throw new SchemaError('bad_request', 'expected a structured recipe');
-        }
-        // Only closed-enum action kinds cross into the optional model service.
-        prompt = JSON.stringify({actions: recipe.actions.map(action => action.kind)});
-      }
-      const inference = await watchdog.run(async (signal) =>
-        provider.complete({prompt, signal: AbortSignal.any([signal, deadline])}),
+      const prompt = providerPrompt(request.payload.prompt);
+      const inference = await watchdog.run(
+        async (jobSignal) => provider.complete({prompt, signal: jobSignal}),
+        {signal},
       );
+      if (typeof inference?.text !== 'string') {
+        throw new ProviderError('bad_response', 'model provider returned no text');
+      }
       return {
         version: PROTOCOL_VERSION,
         id: request.id,
@@ -119,11 +122,22 @@ export function createRuntimeHost(options = {}) {
         kind: 'model.infer',
         result: {
           text: inference.text,
-          provider: inference.provider,
+          provider: provider.id,
         },
       };
     }
     throw new SchemaError('bad_type', `unsupported kind ${request.kind}`);
+  }
+
+  /** Only closed-enum action kinds from a valid recipe cross into a real model service. */
+  function providerPrompt(prompt) {
+    if (provider.id === 'stub') return prompt;
+    let recipe;
+    try { recipe = JSON.parse(prompt); } catch { /* refused below */ }
+    if (!validateRecipe(recipe).ok) {
+      throw new SchemaError('bad_request', 'expected a structured recipe');
+    }
+    return JSON.stringify({actions: recipe.actions.map(action => action.kind)});
   }
 
   return {
@@ -132,6 +146,10 @@ export function createRuntimeHost(options = {}) {
     relay,
     watchdog,
     handleRaw,
+    /** Peer is gone: stop running model jobs and refuse new ones. */
+    close() {
+      closed.abort(new RelayError('closed', 'connection closed'));
+    },
     /** Convenience for tests: pass a plain request object. */
     async handle(requestObject) {
       return handleRaw(JSON.stringify(requestObject));
@@ -140,21 +158,20 @@ export function createRuntimeHost(options = {}) {
 }
 
 function failureResponse(id, error) {
-  const code =
+  const known =
     error instanceof SchemaError ||
     error instanceof PairingError ||
     error instanceof RelayError ||
     error instanceof WatchdogError ||
-    error instanceof ProviderError
-      ? error.code
-      : 'internal';
+    error instanceof ProviderError;
   return {
     version: PROTOCOL_VERSION,
     id: id ?? null,
     ok: false,
     error: {
-      code,
-      message: typeof error?.message === 'string' ? error.message : 'request failed',
+      code: known ? error.code : 'internal',
+      // Unexpected errors can quote prompts or local paths; never relay their text.
+      message: known ? error.message : 'request failed',
     },
   };
 }

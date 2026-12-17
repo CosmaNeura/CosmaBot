@@ -125,3 +125,31 @@ test('schema rejects unsupported protocol versions', () => {
   // Mutation kill: accepting any integer version would make this pass.
   assert.throws(() => parseRequest(base({version: 999})));
 });
+
+test('schema bounds strings and shapes on both sides of each limit', () => {
+  const infer = (prompt) => base({kind: 'model.infer', payload: {prompt}});
+  const client = (name, version) => base({kind: 'handshake', payload: {client: {name, version}}});
+  const accepted = [
+    base({id: 'i'.repeat(128)}),
+    infer('p'.repeat(16_384)),
+    client('n'.repeat(64), 'v'.repeat(32)),
+  ];
+  for (const raw of accepted) assert.ok(parseRequest(raw));
+  const refused = [
+    base({id: ''}),
+    base({id: 'i'.repeat(129)}),
+    base({id: 'has space'}),
+    base({kind: 'shell.exec'}),
+    base({payload: null}),
+    infer(''),
+    infer('p'.repeat(16_385)),
+    client('n'.repeat(65), '1'),
+    client('ext', 'v'.repeat(33)),
+    client('<b>', '1'),
+    client('ext', '1 2'),
+    '{"version":1}',
+    '[]',
+    'null',
+  ];
+  for (const raw of refused) assert.throws(() => parseRequest(raw), {code: 'bad_type'}, raw.slice(0, 80));
+});
