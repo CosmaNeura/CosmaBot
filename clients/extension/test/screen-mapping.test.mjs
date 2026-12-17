@@ -134,7 +134,7 @@ test('only visible writable labelled native controls reach the model', async () 
   const good = control('Notes', {tag: 'textarea'});
   const observedControls = [];
   const subject = fixture({
-    outside: [control('Help')],
+    outside: [control('Subject')],
     controls: [
       control(null), control('Notes', {disabled: true}), control('Notes', {hidden: true}),
       control('Notes', {readOnly: true}), control('Notes', {role: 'button'}),
@@ -150,7 +150,7 @@ test('only visible writable labelled native controls reach the model', async () 
         .map(ancestor => control('Notes', {ancestor})),
       control('One-time code'), control('verification_code'), control('Username'),
       control('Code', {id: 'otp1'}), control('Entry code', {id: 'PINCode'}), control('Secondary code', {id: 'MFACode'}),
-      control('Code', {id: 'pincode'}), control('Challenge response', {id: 'MFAPrompt'}), control('Cosignature'), control('Notes', {id: 'esignature'}),
+      control('Code', {id: 'pincode'}), control('Challenge response', {id: 'MFAPrompt'}), control('Notes', {id: 'cosignature'}), control('Notes', {id: 'esignature'}),
       control('Notes', {legend: 'Password reset'}), control('Notes', {autocomplete: 'one-time-code'}),
       control('Notes', {placeholder: 'MFA'}), control('Notes', {title: 'MFA'}),
       control('Notes', {form: {
@@ -187,8 +187,11 @@ test('credential words are blocked before and after splitting case and number bo
   for (const label of [
     'WebAuthn', 'PINcode', 'OTPcode', 'MFAcode', 'field1PIN', 'TOTP', 'passphrase', 'Login ID',
     'PINCode', 'slot2FA', 'MFAField', 'OTP1',
+    'Pass phrase', 'pass-phrase', 'pass_phrase', 'PassPhraseInput', 'passPhrase1',
+    'WebAuthnResponse', 'WeBauthn', 'PINcode1', 'OTPcode1', 'MFAcodeInput',
+    'passwd', 'pwd', 'signin', 'Login name', 'Access code', 'txtpassword', 'otpinput',
   ]) {
-    const subject = fixture({controls: [control(label)]});
+    const subject = fixture({controls: [control('Notes', {id: label})]});
     assert.equal((await subject.run()).ok, false, label);
     assert.deepEqual(subject.calls, [], label);
   }
@@ -261,7 +264,10 @@ test('invalid slot sets, unavailable stores or models, and cancellation refuse',
     assert.equal((await subject.run()).ok, false);
     assert.deepEqual(subject.calls, []);
   }
-  const oversized = fixture({controls: Array.from({length: 129}, (_, index) => control('Note ' + index))});
+  const unknown = fixture({controls: [control('Invented control')]});
+  assert.equal((await unknown.run()).ok, false);
+  assert.deepEqual(unknown.calls, []);
+  const oversized = fixture({controls: Array.from({length: 129}, (_, index) => control(index === 0 ? 'Notes' : 'Note ' + index))});
   assert.equal((await oversized.run()).ok, false);
   assert.deepEqual(oversized.calls, []);
   const ambiguous = fixture({controls: [control('Notes'), control(' notes ')]});
@@ -319,7 +325,7 @@ test('every mapping ranks fresh same-profile recipes and sends only structural i
     },
   });
   const subject = fixture({
-    controls: [control('Notes'), control('Invented Lane synth-patient-42')],
+    controls: [control('Notes'), control('Subject'), control('Invented Lane synth-patient-42')],
     store, embedder,
     model(task, data) {
       if (task === 'map') recipeOrder.push(data.recipes.map(hint => hint.controls[0].label));

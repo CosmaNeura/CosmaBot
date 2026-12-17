@@ -1,14 +1,34 @@
 import {accessibleName, roleOf} from '../recorder/a11y.mjs';
 
-const PROHIBITED = /\b(?:(?:(?:co|counter|e)\s*)?sign(?:ature|atures|er|ers|ing|ed|off)?|e\s*pcs|password\w*|pass\s*code\w*|pass\s*word\w*|passphrase|pin(?:code|number)?|mfa(?:code)?|2\s*fa(?:code)?|t?otp(?:code)?|one\s*time|(?:two|multi)\s*factor|authenticat\w*|webauthn|credentials?|user\s*name|(?:user|login)\s*id|security\s*(?:key|code)|verification\s*code)\b/iu;
+// Generic text-field labels verified for the synthetic workflows.
+const CHART_LABELS = new Set([
+  'notes', 'free text', 'visit note', 'progress note', 'assessment', 'plan', 'assessment and plan',
+  'diagnosis', 'diagnosis code', 'clinical indication', 'reason for test', 'lab test', 'test name',
+  'medication', 'medication name', 'dose', 'frequency', 'directions', 'quantity', 'refills',
+  'message', 'subject', 'message body', 'patient instructions',
+  'vital signs', 'signs and symptoms', 'significant history',
+]);
+
+const SIGNING = /\b(?:(?:(?:co|counter|e)\s*)?sign(?:ature|atures|er|ers|ing|ed|off)?|e\s*pcs)\b/iu;
+const CREDENTIAL = /\b(?:pass\s*(?:word|code|phrase)\w*|(?:txt|input|field)?(?:password|passwd|pwd)\w*|pin(?:code|number)?|mfa(?:code)?|2\s*fa(?:code)?|t?otp(?:code|input|field|token)?|one\s*time|(?:two|multi)\s*factor|authenticat\w*|web\s*authn|credentials?|(?:user|login)\s*(?:name|id)|sign\s*in|security\s*(?:key|code)|(?:verification|access)\s*code)\b/iu;
+
+function splitWords(text) {
+  return text.replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([a-zA-Z])([0-9])/g, '$1 $2')
+    .replace(/([0-9])([a-zA-Z])/g, '$1 $2')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ');
+}
 
 function hasProhibitedText(value) {
   const raw = String(value ?? '').normalize('NFKC');
-  const split = raw.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .replace(/([a-zA-Z])([0-9])/g, '$1 $2')
-    .replace(/([0-9])([a-zA-Z])/g, '$1 $2');
-  return [raw, split].some(text => PROHIBITED.test(text.replace(/[^\p{L}\p{N}]+/gu, ' ')));
+  const acronyms = raw.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
+  const rawWords = raw.replace(/[^\p{L}\p{N}]+/gu, ' ');
+  return [rawWords, splitWords(raw), splitWords(acronyms)]
+    .some(text => SIGNING.test(text) || CREDENTIAL.test(text));
+}
+
+function normalizedLabel(name) {
+  return name.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 function visibleInViewport(element) {
@@ -42,7 +62,7 @@ function describe(element, scope) {
   const hasLabel = element.labels?.length || element.getAttribute('aria-label') ||
     element.getAttribute('aria-labelledby');
   const name = hasLabel && accessibleName(element);
-  if (!name || name.length > 120) return null;
+  if (!name || !CHART_LABELS.has(normalizedLabel(name))) return null;
   const form = element.form;
   if (element.hasAttribute('form') && (!form || !scope.contains(form))) return null;
   const context = [
@@ -65,7 +85,7 @@ export function observeControls(scope) {
   });
   const labels = new Map();
   for (const control of observed) {
-    const name = control.description.name.normalize('NFKC').toLowerCase();
+    const name = normalizedLabel(control.description.name);
     // A shared accessible label gives the model no deterministic way to distinguish targets.
     labels.set(name, labels.has(name) ? null : control);
   }
