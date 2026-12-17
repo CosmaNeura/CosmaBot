@@ -12,6 +12,8 @@ import {
   buildChartFieldAuditRecord,
   sectionLooksEmpty,
   sectionRootFrom,
+  readPatientBanner,
+  computePatientGuardToken,
 } from '../src/chart/index.mjs';
 
 const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'charts');
@@ -99,6 +101,59 @@ test('reader refuses locked OpenEMR/GNU Health test pids', () => {
     assert.equal(result.snapshot, null);
     assert.equal(result.patientGuardToken, null);
   }
+});
+
+test('patient guard: prefer chart banner markers; refuse zero-padded pid; fail closed incomplete', () => {
+  // Explicit .patient-banner wins over a generic role=banner chrome header.
+  const chrome = createElement('header', {role: 'banner', id: 'site-chrome'}, [
+    createElement('span', {}, ['Clinic Home']),
+  ]);
+  const chartBanner = createElement('div', {
+    class: 'patient-banner',
+    'data-pid': 'ZZTEST-55102',
+  }, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Casey Chartbanner']),
+    createElement('span', {}, ['DOB 05/05/1995']),
+    createElement('span', {'data-patient-pid': '1', class: 'patient-pid'}, ['PID ZZTEST-55102']),
+  ]);
+  const preferDoc = mountDocument(createElement('body', {}, [chrome, chartBanner]));
+  const prefer = readPatientBanner(preferDoc);
+  assert.equal(prefer.pid, 'ZZTEST-55102');
+  assert.equal(prefer.name, 'Casey Chartbanner');
+  assert.equal(prefer.refused, false);
+
+  // "PID 02" canonicalises to "2" and is refused.
+  const padded = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Zero Pad']),
+    createElement('span', {}, ['DOB 01/01/2000']),
+    createElement('span', {'data-patient-pid': '1', class: 'patient-pid'}, ['PID 02']),
+  ]);
+  const paddedDoc = mountDocument(createElement('body', {}, [padded]));
+  const refused = readPatientBanner(paddedDoc);
+  assert.equal(refused.refused, true);
+  assert.equal(refused.reason, 'refused-pid');
+  assert.equal(refused.pid, '2');
+  assert.equal(computePatientGuardToken(paddedDoc).ok, false);
+
+  // Bare "ID" must not be treated as a pid label.
+  const bareId = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['No Label']),
+    createElement('span', {}, ['DOB 01/01/2000 ID ZZTEST-99999']),
+  ]);
+  const bareDoc = mountDocument(createElement('body', {}, [bareId]));
+  assert.equal(readPatientBanner(bareDoc).pid, null);
+
+  // Fail closed: pid alone, or name/DOB without pid → banner-incomplete.
+  const pidOnly = createElement('div', {class: 'patient-banner', 'data-pid': 'ZZTEST-80001'}, []);
+  const pidOnlyDoc = mountDocument(createElement('body', {}, [pidOnly]));
+  assert.deepEqual(computePatientGuardToken(pidOnlyDoc), {ok: false, reason: 'banner-incomplete'});
+
+  const nameOnly = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Name Only']),
+    createElement('span', {}, ['DOB 02/02/1990']),
+  ]);
+  const nameOnlyDoc = mountDocument(createElement('body', {}, [nameOnly]));
+  assert.deepEqual(computePatientGuardToken(nameOnlyDoc), {ok: false, reason: 'banner-incomplete'});
 });
 
 test('patient banner fields never appear on the snapshot', () => {
@@ -253,7 +308,7 @@ test('sectionRootFrom returns nested section rather than outer wrapper', () => {
 test('blank matched header cell does not fall back to a positional column', () => {
   // Columns reordered: Dose is column 0 (blank), Medication is column 1.
   const html = `<!doctype html><html><body>
-    <header role="banner" data-pid="ZZTEST-55101">
+    <header role="banner" data-pid="ZZTEST-55101" class="patient-banner">
       <span data-patient-name="1" class="patient-name">Casey Columnpatient</span>
       <span>DOB 05/05/1995</span>
       <span data-patient-pid="1">PID ZZTEST-55101</span>
@@ -284,4 +339,40 @@ test('blank matched header cell does not fall back to a positional column', () =
   // Blank Dose header cell must stay blank — not pull "Lisinopril" from col 1.
   assert.equal(result.snapshot.meds.items[0].dose, '');
   assert.equal(result.snapshot.meds.items[0].route, 'PO');
+});
+
+test('header row without Dose column does not fabricate dose from Frequency', () => {
+  const html = `<!doctype html><html><body>
+    <div class="patient-banner" data-pid="ZZTEST-55103">
+      <span data-patient-name="1" class="patient-name">Drew Nodose</span>
+      <span>DOB 06/06/1996</span>
+      <span data-patient-pid="1">PID ZZTEST-55103</span>
+    </div>
+    <main>
+      <section class="card" aria-label="Medications">
+        <h2 class="card-title">Medications</h2>
+        <table>
+          <thead><tr><th>Medication</th><th>Frequency</th><th>Status</th></tr></thead>
+          <tbody><tr><td>Lisinopril</td><td>daily</td><td>Active</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Allergies"><h2>Allergies</h2><p>No known allergies</p></section>
+      <section class="card" aria-label="Medical Problems"><h2>Medical Problems</h2><p>No known problems</p></section>
+      <section class="card" aria-label="Clinical Notes">
+        <h2>Clinical Notes</h2>
+        <div data-note-body="1">Synthetic note.</div>
+      </section>
+      <section class="card" aria-label="Vitals"><h2>Vitals</h2><p>No vitals</p></section>
+    </main>
+  </body></html>`;
+  const doc = parseHtml(html);
+  const result = readChart(doc);
+  assert.equal(result.ok, true);
+  assert.equal(result.snapshot.meds.state, 'found');
+  assert.equal(result.snapshot.meds.items.length, 1);
+  assert.equal(result.snapshot.meds.items[0].name, 'Lisinopril');
+  assert.equal(result.snapshot.meds.items[0].dose, null);
+  assert.equal(result.snapshot.meds.items[0].route, null);
+  assert.equal(result.snapshot.meds.items[0].frequency, 'daily');
+  assert.equal(result.snapshot.meds.items[0].status, 'Active');
 });

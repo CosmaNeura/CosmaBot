@@ -4,6 +4,8 @@ import {REFUSED_PIDS} from './types.mjs';
 import {normalizeLabel} from './vocabulary.mjs';
 import {sha256Short} from './sha256.mjs';
 
+const PID_LABEL_RE = /\b(?:PID|MRN|Patient ID)\b\s*[:#]?\s*([A-Z0-9][A-Z0-9-]*)/i;
+
 /**
  * Read banner fields for the guard only. Returns raw fields for hashing;
  * callers must not log, store, or send them.
@@ -17,7 +19,11 @@ export function readPatientBanner(doc) {
   const text = bannerText(banner);
   const name = extractName(banner, text);
   const dob = extractDob(text);
-  const pid = extractPid(banner, text);
+  let pid = extractPid(banner, text);
+  // Canonicalise all-digit pids so "02" / "PID 02" refuse as locked pid "2".
+  if (pid != null && /^\d+$/.test(String(pid).trim())) {
+    pid = String(Number(pid));
+  }
   if (pid != null && REFUSED_PIDS.has(String(pid))) {
     return {name, dob, pid, refused: true, reason: 'refused-pid'};
   }
@@ -26,6 +32,7 @@ export function readPatientBanner(doc) {
 
 /**
  * Opaque patient-guard token. Never includes plaintext name/DOB/pid.
+ * Fail closed unless pid is present AND at least one of name or DOB is present.
  * @returns {{ok: true, token: string} | {ok: false, reason: string}}
  */
 export function computePatientGuardToken(doc) {
@@ -33,8 +40,8 @@ export function computePatientGuardToken(doc) {
   if (banner.refused) {
     return {ok: false, reason: banner.reason || 'refused-pid'};
   }
-  if (!banner.name && !banner.dob && !banner.pid) {
-    return {ok: false, reason: banner.reason || 'banner-incomplete'};
+  if (!banner.pid || (!banner.name && !banner.dob)) {
+    return {ok: false, reason: 'banner-incomplete'};
   }
   const material = [
     normalizeLabel(banner.name || ''),
@@ -46,12 +53,13 @@ export function computePatientGuardToken(doc) {
 }
 
 function findBanner(doc) {
+  // Prefer explicit chart/patient banner markers over generic page chrome.
+  const specific = doc.querySelector?.('[data-chart-banner], .patient-banner, #patient_banner');
+  if (specific) return specific;
   const byRole = doc.querySelector?.('[role="banner"]');
   if (byRole) return byRole;
   const header = doc.querySelector?.('header');
-  if (header) return header;
-  const patient = doc.querySelector?.('[data-chart-banner], .patient-banner, #patient_banner');
-  return patient || null;
+  return header || null;
 }
 
 function bannerText(el) {
@@ -81,10 +89,12 @@ function extractPid(banner, text) {
   const pidEl = banner.querySelector?.('[data-patient-pid], .patient-pid, #patient_pid');
   if (pidEl) {
     const value = String(pidEl.innerText || pidEl.textContent || '').replace(/\s+/g, ' ').trim();
-    const digits = value.match(/\b(?:PID|MRN|ID)\s*[:#]?\s*([A-Z0-9-]+)/i) || value.match(/\b([A-Z]{2,}[0-9-]+|[0-9]{1,6})\b/);
+    const labelled = value.match(PID_LABEL_RE);
+    if (labelled) return labelled[1];
+    const digits = value.match(/\b([A-Z]{2,}[0-9-]+|[0-9]{1,6})\b/);
     if (digits) return digits[1];
     if (value) return value;
   }
-  const m = text.match(/\b(?:PID|MRN|ID)\s*[:#]?\s*([A-Z0-9-]+)/i);
+  const m = text.match(PID_LABEL_RE);
   return m ? m[1] : null;
 }

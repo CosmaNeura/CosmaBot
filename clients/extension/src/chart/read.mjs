@@ -155,15 +155,14 @@ function parseMedTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const name = cellByHeaders(cells, headerMap, MED_HEADERS)
-      ?? String(cells[0].innerText || cells[0].textContent || '').replace(/\s+/g, ' ').trim();
+    const name = cellFromHeadersOrPositional(cells, headerMap, MED_HEADERS, 0);
     if (!name) continue;
     items.push({
       name,
-      dose: cellByHeaders(cells, headerMap, DOSE_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null),
-      route: cellByHeaders(cells, headerMap, ROUTE_HEADERS) ?? (cells[2] ? cellText(cells[2]) : null),
-      frequency: cellByHeaders(cells, headerMap, FREQ_HEADERS) ?? (cells[3] ? cellText(cells[3]) : null),
-      status: cellByHeaders(cells, headerMap, STATUS_HEADERS) ?? (cells[4] ? cellText(cells[4]) : null),
+      dose: cellFromHeadersOrPositional(cells, headerMap, DOSE_HEADERS, 1),
+      route: cellFromHeadersOrPositional(cells, headerMap, ROUTE_HEADERS, 2),
+      frequency: cellFromHeadersOrPositional(cells, headerMap, FREQ_HEADERS, 3),
+      status: cellFromHeadersOrPositional(cells, headerMap, STATUS_HEADERS, 4),
     });
   }
   return items;
@@ -194,11 +193,11 @@ function parseAllergyTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const substance = cellByHeaders(cells, headerMap, SUBSTANCE_HEADERS) ?? cellText(cells[0]);
+    const substance = cellFromHeadersOrPositional(cells, headerMap, SUBSTANCE_HEADERS, 0);
     if (!substance) continue;
     items.push({
       substance,
-      reaction: cellByHeaders(cells, headerMap, REACTION_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null),
+      reaction: cellFromHeadersOrPositional(cells, headerMap, REACTION_HEADERS, 1),
     });
   }
   return items;
@@ -219,11 +218,11 @@ function parseProblemTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const name = cellByHeaders(cells, headerMap, PROBLEM_HEADERS) ?? cellText(cells[0]);
+    const name = cellFromHeadersOrPositional(cells, headerMap, PROBLEM_HEADERS, 0);
     if (!name) continue;
     items.push({
       name,
-      status: cellByHeaders(cells, headerMap, STATUS_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null),
+      status: cellFromHeadersOrPositional(cells, headerMap, STATUS_HEADERS, 1),
     });
   }
   return items;
@@ -283,17 +282,28 @@ function parseVitalsTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const kind = cellByHeaders(cells, headerMap, VITAL_KIND_HEADERS) ?? cellText(cells[0]);
-    const value = cellByHeaders(cells, headerMap, VITAL_VALUE_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null);
+    const kind = cellFromHeadersOrPositional(cells, headerMap, VITAL_KIND_HEADERS, 0);
+    const value = cellFromHeadersOrPositional(cells, headerMap, VITAL_VALUE_HEADERS, 1);
     if (!kind || !value) continue;
     items.push({
       kind,
       value,
-      unit: cellByHeaders(cells, headerMap, VITAL_UNIT_HEADERS) ?? (cells[2] ? cellText(cells[2]) : null),
-      date: cellByHeaders(cells, headerMap, VITAL_DATE_HEADERS) ?? (cells[3] ? cellText(cells[3]) : null),
+      unit: cellFromHeadersOrPositional(cells, headerMap, VITAL_UNIT_HEADERS, 2),
+      date: cellFromHeadersOrPositional(cells, headerMap, VITAL_DATE_HEADERS, 3),
     });
   }
   return items;
+}
+
+/**
+ * Prefer header-matched cells. Positional `cells[n]` is used ONLY when there
+ * is no header map — a missing column must stay null, not invent from another cell.
+ */
+function cellFromHeadersOrPositional(cells, headerMap, candidates, index) {
+  if (headerMap.size > 0) {
+    return cellByHeaders(cells, headerMap, candidates);
+  }
+  return cells[index] ? cellText(cells[index]) : null;
 }
 
 function cellText(el) {
