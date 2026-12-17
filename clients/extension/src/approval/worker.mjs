@@ -1,8 +1,9 @@
 import {FIXTURE_PATH} from '../executor/fill.mjs';
 
 const path = '/workspace/synthetic-fill';
+const pendingKey = 'syntheticFillPending';
 
-export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api}) {
+export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api, rpcTimeout = 3500}) {
   const fixtureURL = extensionOrigin + FIXTURE_PATH;
   let fixture = null;
   let tabId;
@@ -38,10 +39,24 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         pending.delete(id);
         resolve(result);
       };
-      const timer = setTimeout(() => finish(null), 3500);
+      const timer = setTimeout(() => finish(null), rpcTimeout);
       pending.set(id, finish);
       try { port.postMessage({id, ...command}); } catch { finish(null); }
     });
+  }
+
+  async function recover(binding) {
+    const result = await api(path, {action: 'reconcile', ...binding});
+    if (['succeeded', 'failed', 'unknown', 'pending'].includes(result?.state)) {
+      await storage.remove(pendingKey);
+      return result.state;
+    }
+    return null;
+  }
+
+  async function expire(grant, binding) {
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, grant.deadline_ms - Date.now() + 1)));
+    return recover(binding);
   }
 
   async function request(message, sender) {
@@ -59,7 +74,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       }
       return {state};
     }
-    const saved = await storage.get('syntheticFillKilled');
+    const saved = await storage.get(['syntheticFillKilled', pendingKey]);
     if (stopped || saved.syntheticFillKilled) return {state: 'killed'};
     if (action === 'pause' || action === 'takeover') {
       generation++;
@@ -70,6 +85,10 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     }
     if (action === 'probe') {
       if (!await api(path)) return {state: 'disabled'};
+      if (!busy && saved[pendingKey]) {
+        const recovered = await recover(saved[pendingKey]);
+        if (recovered && recovered !== 'pending') state = recovered;
+      }
       return {state, draft};
     }
     if (busy) return {state: 'refused'};
@@ -109,20 +128,44 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         return {state, draft};
       }
       const port = fixture;
-      if (!port) return {state: 'refused'};
+      if (!port || (saved[pendingKey] && !await recover(saved[pendingKey]))) return {state: 'refused'};
       const observation = await rpc(port, {command: 'observe', draft: selectedDraft});
       if (!observation || generation !== epoch) return {state: 'refused'};
+      await storage.set({[pendingKey]: binding});
+      if (generation !== epoch) {
+        await storage.remove(pendingKey);
+        return {state};
+      }
       const result = await api(path, {action, ...binding, observation});
       const grant = result?.grant;
-      if (!grant) return {state: 'refused'};
+      if (!grant) {
+        // A refused or lost response cannot authorize browser work. Keep the
+        // binding when the server cannot confirm the operation is settled.
+        await recover(binding);
+        return {state: 'refused'};
+      }
       const performed = generation === epoch ?
         await rpc(port, {command: 'run', grant, revisionId: selectedDraft.revisionId, payloadHash: selectedDraft.payloadHash}) :
         'failed';
-      const status = ['failed', 'succeeded'].includes(performed) ? performed : 'unknown';
-      const receipt = await api(path, {action: 'receipt', ...binding, operation_id: grant.operation_id,
-        attempt: grant.attempt, request_hash: grant.request_hash, status});
+      let outcome;
+      if (performed === null) {
+        // The fixture may still be executing or may receive the grant late.
+        // Stop it and let the grant expire before settling the ledger.
+        try { port.postMessage({command: 'pause'}); } catch { /* Disconnected fixture. */ }
+        outcome = await expire(grant, binding);
+      } else {
+        const status = ['failed', 'succeeded'].includes(performed) ? performed : 'unknown';
+        const receipt = await api(path, {action: 'receipt', ...binding, operation_id: grant.operation_id,
+          attempt: grant.attempt, request_hash: grant.request_hash, status});
+        if (receipt?.state) {
+          await storage.remove(pendingKey);
+          outcome = receipt.state;
+        } else {
+          outcome = await expire(grant, binding);
+        }
+      }
       if (generation !== epoch) return {state};
-      state = receipt?.state ?? 'unknown';
+      state = outcome ?? 'unknown';
       if (state !== 'failed') draft = null;
       return {state, draft};
     } finally {

@@ -341,3 +341,82 @@ def test_only_fill_adapter_can_approve_and_undispatched_edit_retires_old_operati
     assert operation.status == "failed"
     assert operation.attempt_count == 0
     assert fill_post(case, "approve", **binding, observation=observation).status_code == 409
+
+
+@pytest.mark.parametrize("extension_case", [True], indirect=True)
+def test_reconciliation_expires_lost_reply_without_new_attempt(extension_case):
+    case = extension_case
+    observation = fill_observation()
+    binding = fill_propose(case, observation)
+    grant = fill_post(case, "approve", **binding, observation=observation).json()["grant"]
+    assert fill_post(case, "reconcile", **binding).json() == {"state": "running"}
+    op = case.session.get(Operation, grant["operation_id"])
+    op.started_at -= timedelta(seconds=11)
+    case.session.commit()
+    assert fill_post(case, "reconcile", **binding).json() == {"state": "unknown"}
+    assert fill_post(case, "reconcile", **binding).json() == {"state": "unknown"}
+    assert fill_post(case, "receipt", **binding, **seal_receipt(grant, "failed")).status_code == 409
+    assert fill_post(case, "retry", **binding, observation=observation).status_code == 409
+    assert op.attempt_count == 1
+
+
+@pytest.mark.parametrize("extension_case", [True], indirect=True)
+@pytest.mark.parametrize("first", ["claim", "edit"])
+def test_edit_and_claim_serialize_on_the_same_ticket(extension_case, first):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from cosmas_os.api.extension_local_fill import _fixture_visit
+    from cosmas_os.application.fill_ticket import FillLedgerError, approve_fill_revision
+    from cosmas_os.application.fill_ticket.ledger_adapter import (
+        claim_browser_fill,
+        edit_browser_revision,
+    )
+    from cosmas_os.models import Ticket
+
+    case = extension_case
+    observation = fill_observation()
+    draft = fill_propose(case, observation)
+    binding = dict(box_id=case.profile.box_id, actor_id=case.actor, revision_id=draft["revision_id"])
+    revision = case.session.get(ActionRevision, draft["revision_id"])
+    ticket_id = revision.ticket_id
+    op = approve_fill_revision(case.session, **binding, expected_revision_id=draft["revision_id"],
+                               expected_payload_hash=draft["payload_hash"])
+    operation_id = op.id
+    engine = case.session.get_bind()
+    holding = Event()
+    contending = Event()
+
+    def attempt(action, lock_first):
+        with Session(bind=engine) as concurrent:
+            if lock_first:
+                concurrent.scalar(select(Ticket).where(Ticket.id == ticket_id).with_for_update())
+                holding.set()
+                assert contending.wait(10)
+            else:
+                assert holding.wait(10)
+                contending.set()
+            try:
+                if action == "claim":
+                    claim_browser_fill(concurrent, **binding, expected_hash=draft["payload_hash"], observation=observation)
+                else:
+                    edit_browser_revision(
+                        concurrent, **binding, expected_hash=draft["payload_hash"], values=["Invented revision", "review"],
+                        verified_visit=_fixture_visit(observation["document"]),
+                    )
+            except FillLedgerError:
+                return "refused"
+            return "accepted"
+
+    second = "edit" if first == "claim" else "claim"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        earlier = workers.submit(attempt, first, True)
+        later = workers.submit(attempt, second, False)
+        assert earlier.result(timeout=15) == "accepted"
+        assert later.result(timeout=15) == "refused"
+    case.session.expire_all()
+    actual = case.session.get(Operation, operation_id)
+    assert (actual.status, actual.attempt_count) == (("running", 1) if first == "claim" else ("failed", 0))

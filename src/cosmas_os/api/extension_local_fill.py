@@ -26,6 +26,7 @@ from cosmas_os.application.fill_ticket.ledger_adapter import (
     claim_browser_fill,
     edit_browser_revision,
     receive_browser_fill,
+    reconcile_browser_fill,
 )
 from cosmas_os.domain.enums import DecisionKind
 from cosmas_os.domain.hashing import payload_hash
@@ -55,7 +56,7 @@ class RevisionBinding(TypedDict):
 
 
 class Command(WireModel):
-    action: Literal["propose", "edit", "reject", "approve", "retry", "receipt"]
+    action: Literal["propose", "edit", "reject", "approve", "retry", "receipt", "reconcile"]
     revision_id: Annotated[str, Field(pattern=r"^[a-f0-9-]{36}$")] | None = None
     payload_hash: Digest | None = None
     observation: Observation | None = None
@@ -151,6 +152,8 @@ def install_synthetic_fill(
                                           expected_payload_hash=body.payload_hash)
                 return {"grant": claim_browser_fill(session, **binding, observation=body.observation.model_dump(),
                                                      retry=body.action == "retry")}
+            if body.action == "reconcile":
+                return {"state": reconcile_browser_fill(session, **binding)}
             if (body.action == "receipt" and body.operation_id is not None and body.attempt is not None
                     and body.request_hash is not None and body.status is not None):
                 state = receive_browser_fill(session, **binding, operation_id=body.operation_id, attempt=body.attempt,

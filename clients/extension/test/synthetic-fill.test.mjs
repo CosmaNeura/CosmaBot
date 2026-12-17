@@ -1,7 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createExecutor, matchesFixture, preflight, stepsFor, validateSteps} from '../src/executor/fill.mjs';
-import {compileRecipe, recipeFromActions} from '../src/scripts/teaching.mjs';
+import {createFixtureProtocol} from '../src/executor/protocol.mjs';
+import {attachApprovalPanel} from '../src/approval/panel.mjs';
+import {attachTeaching, compileRecipe, recipeFromActions} from '../src/scripts/teaching.mjs';
 import {createFillWorker} from '../src/approval/worker.mjs';
 
 function harness({yieldTurn, guard = () => true, now = () => 1} = {}) {
@@ -141,4 +143,218 @@ test('worker refuses an untrusted sender and remembers the kill on a new worker'
   assert.equal((await worker.request({action: 'kill'}, {panel: true})).state, 'killed');
   assert.equal((await createFillWorker(deps).request({action: 'open'}, {panel: true})).state, 'killed');
   assert.equal(callCount, 1);
+});
+
+function workerHarness({onApi, onRun, deadline = Date.now() + 1000, timeout = 30} = {}) {
+  const sender = {panel: true};
+  const draft = {revisionId: 'revision-1', payloadHash: 'hash-1', fields: []};
+  const binding = {revisionId: draft.revisionId, payloadHash: draft.payloadHash};
+  const observation = {document: 'fixture-1', before: {}, script_digest: null};
+  const grant = {operation_id: 'operation-1', attempt: 1, request_hash: 'request-1', intent: {}, deadline_ms: deadline};
+  const calls = [];
+  const commands = [];
+  const values = {};
+  let reply;
+  let disconnect;
+  const worker = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented', rpcTimeout: timeout,
+    allowedPanel: candidate => candidate?.panel === true,
+    tabs: {create: async () => ({id: 17}), update: async () => {}},
+    storage: {
+      get: async () => values, set: async data => Object.assign(values, data),
+      remove: async key => { delete values[key]; }
+    },
+    api: async (_path, body) => {
+      if (!body) return {state: 'available'};
+      calls.push(body);
+      const intercepted = await onApi?.(body, grant);
+      if (intercepted !== undefined) return intercepted;
+      if (body.action === 'propose') return {state: 'ready', draft};
+      if (body.action === 'approve') return {grant};
+      if (body.action === 'receipt') return {state: body.status};
+      if (body.action === 'reconcile') return {state: 'unknown'};
+      assert.fail(body.action);
+    }
+  });
+  const port = {
+    name: 'synthetic-fill-fixture',
+    sender: {id: 'invented', url: 'chrome-extension://invented/fill-fixture.html', frameId: 0, tab: {id: 17}},
+    onMessage: {addListener: listener => { reply = listener; }},
+    onDisconnect: {addListener: listener => { disconnect = listener; }},
+    postMessage(message) {
+      commands.push(message.command);
+      if (message.command === 'observe') reply({id: message.id, result: observation});
+      if (message.command === 'run') {
+        assert.equal(message.grant, grant);
+        assert.equal(message.revisionId, draft.revisionId);
+        assert.equal(message.payloadHash, draft.payloadHash);
+        if (onRun) onRun(disconnect);
+        else reply({id: message.id, result: 'succeeded'});
+      }
+    }
+  };
+  async function prepare() {
+    assert.equal((await worker.request({action: 'open'}, sender)).state, 'fixture_open');
+    for (const change of [{frameId: 1}, {id: 'other'}, {tab: {id: 18}}, {url: 'http://openemr/'}]) {
+      worker.connect({...port, sender: {...port.sender, ...change}});
+      assert.equal(reply, undefined);
+    }
+    worker.connect(port);
+    assert.equal((await worker.request({action: 'open'}, sender)).state, 'ready');
+  }
+  return {prepare, request: message => worker.request(message, sender), binding, calls, commands};
+}
+
+test('the panel worker requires the displayed revision, owns the fixture port, and reports the exact F-8 receipt', async () => {
+  const h = workerHarness();
+  await h.prepare();
+  assert.equal((await h.request({action: 'approve', revisionId: 'stale', payloadHash: 'hash-1'})).state, 'refused');
+  assert.equal((await h.request({action: 'approve', revisionId: 'revision-1', payloadHash: 'stale'})).state, 'refused');
+  assert.deepEqual(h.commands, ['observe']);
+  assert.equal((await h.request({action: 'approve', ...h.binding})).state, 'succeeded');
+  assert.deepEqual(h.commands, ['observe', 'observe', 'run']);
+  assert.deepEqual(h.calls.at(-1), {action: 'receipt', revision_id: 'revision-1', payload_hash: 'hash-1',
+    operation_id: 'operation-1', request_hash: 'request-1', attempt: 1, status: 'succeeded'});
+});
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('pause while claiming stops a late grant and a denied retry cannot execute', async () => {
+  let releaseClaim;
+  const h = workerHarness({onApi: (body, grant) => {
+    if (body.action === 'approve') return new Promise(resolve => { releaseClaim = () => resolve({grant}); });
+    if (body.action === 'retry') return null;
+  }});
+  await h.prepare();
+  assert.equal((await h.request({action: 'retry', ...h.binding})).state, 'refused');
+  assert(!h.commands.includes('run'));
+  const approval = h.request({action: 'approve', ...h.binding});
+  await flush();
+  assert.equal((await h.request({action: 'pause'})).state, 'paused');
+  releaseClaim();
+  assert.equal((await approval).state, 'paused');
+  assert(!h.commands.includes('run'));
+  assert.equal(h.calls.at(-1).status, 'failed');
+});
+
+test('run timeout and disconnect pause before settling through expiry without a second grant', async () => {
+  for (const disconnect of [false, true]) {
+    const deadline = Date.now() + 35;
+    const h = workerHarness({deadline, timeout: 5, onRun: close => { if (disconnect) close(); },
+      onApi: body => { if (body.action === 'reconcile') assert(Date.now() >= deadline); }});
+    await h.prepare();
+    assert.equal((await h.request({action: 'approve', ...h.binding})).state, 'unknown');
+    assert.deepEqual(h.commands, ['observe', 'observe', 'run', 'pause']);
+    assert.equal(h.calls.at(-1).action, 'reconcile');
+    assert.equal(h.calls.filter(call => call.action === 'approve').length, 1);
+    assert(!h.calls.some(call => call.action === 'receipt'));
+  }
+});
+
+test('script dry run is single-use and bound to revision, payload, digest and user input', async () => {
+  const draft = {revisionId: 'rev', payloadHash: 'hash', scriptDigest: 'script', fields: []};
+  const run = {command: 'run', revisionId: 'rev', payloadHash: 'hash', grant: {intent: {script_digest: 'script'}}};
+  let calls = 0;
+  let proofOK = true;
+  const protocol = createFixtureProtocol({
+    observe: () => ({document: 'fixture', encounter: {}, before: {}}),
+    script: async () => ({digest: 'script', steps: ['invented-sentinel']}),
+    check: () => proofOK,
+    executor: {run: async (grant, steps) => {
+      assert.equal(grant, run.grant);
+      assert.deepEqual(steps, ['invented-sentinel']);
+      calls++;
+      return 'succeeded';
+    }, pause() {}},
+    capturing: () => false
+  });
+  assert.equal(await protocol.handle(run), 'failed');
+  for (const invalid of [
+    {...run, revisionId: 'other'}, {...run, payloadHash: 'other'},
+    {...run, grant: {intent: {script_digest: 'other'}}}
+  ]) {
+    await protocol.handle({command: 'observe', draft});
+    assert.equal(await protocol.handle(invalid), 'failed');
+  }
+  await protocol.handle({command: 'observe', draft});
+  protocol.invalidate();
+  assert.equal(await protocol.handle(run), 'failed');
+  await protocol.handle({command: 'observe', draft});
+  await protocol.handle({command: 'pause'});
+  assert.equal(await protocol.handle(run), 'failed');
+  proofOK = false;
+  assert.equal(await protocol.handle({command: 'observe', draft}), null);
+  assert.equal(await protocol.handle(run), 'failed');
+  proofOK = true;
+  assert(await protocol.handle({command: 'observe', draft}));
+  assert.equal(await protocol.handle(run), 'succeeded');
+  assert.equal(await protocol.handle(run), 'failed');
+  assert.equal(calls, 1);
+});
+
+function mockElement() {
+  const handlers = {};
+  return {
+    handlers, children: [], hidden: false, disabled: false, textContent: '',
+    addEventListener(name, listener) { handlers[name] = listener; },
+    append(...children) { this.children.push(...children); },
+    replaceChildren() { this.children.length = 0; },
+    setAttribute() {}
+  };
+}
+
+test('panel ignores untrusted clicks and late responses after Take over', async () => {
+  const controls = Object.fromEntries(['open', 'approve', 'edit', 'save', 'reject', 'retry', 'pause', 'takeover', 'kill']
+    .map(fill => [fill, {...mockElement(), dataset: {fill}}]));
+  const fields = mockElement();
+  const status = mockElement();
+  const draft = {revisionId: 'rev', payloadHash: 'hash', fields: [{target: 'Subject', before: '', after: '<example>', source: 'Invented'}]};
+  const section = {querySelector: selector => selector === '#fill-fields' ? fields : status,
+    querySelectorAll: () => Object.values(controls)};
+  const sent = [];
+  let resolveApproval;
+  const refresh = attachApprovalPanel({querySelector: () => section, createElement: mockElement}, async message => {
+    sent.push(message);
+    if (message.action === 'probe') return {state: 'ready', draft};
+    if (message.action === 'takeover') return {state: 'manual'};
+    return new Promise(resolve => { resolveApproval = resolve; });
+  });
+  await refresh();
+  assert.equal(fields.children[0].children[1].textContent, '(empty) → <example>');
+  controls.approve.handlers.click({isTrusted: false});
+  assert.equal(sent.length, 1);
+  controls.approve.handlers.click({isTrusted: true});
+  assert.deepEqual(sent.at(-1), {type: 'synthetic-fill', action: 'approve', revisionId: 'rev', payloadHash: 'hash'});
+  controls.takeover.handlers.click({isTrusted: true});
+  await flush();
+  resolveApproval({state: 'succeeded'});
+  await flush();
+  assert.equal(status.textContent, 'You have control of the fixture.');
+});
+
+test('teaching uses consent and persists only the stripped structure; unsupported controls discard the lesson', async () => {
+  const nodes = Object.fromEntries(['teach', 'finish', 'discard', 'teaching-status'].map(id => [id, mockElement()]));
+  const global = {};
+  const values = {};
+  const document = {querySelector: selector => nodes[selector.slice(1)],
+    addEventListener: (name, handler) => { global[name] = handler; }};
+  const lesson = attachTeaching(document, () => true, {get: async () => values, set: async data => Object.assign(values, data)});
+  const event = (slot, type) => ({isTrusted: true, type,
+    target: {dataset: {slot}, value: 'Private-looking invented text', closest: () => null}});
+  global.change(event('slot_subject', 'change'));
+  nodes.teach.handlers.click({isTrusted: false});
+  assert(!lesson.capturing());
+  nodes.teach.handlers.click({isTrusted: true});
+  global.click(event('slot_unknown', 'click'));
+  assert(!lesson.capturing());
+  assert.deepEqual(values, {});
+  nodes.teach.handlers.click({isTrusted: true});
+  for (const slot of ['slot_subject', 'slot_category']) {
+    global.focusin(event(slot, 'focusin'));
+    global.change(event(slot, 'change'));
+  }
+  await nodes.finish.handlers.click({isTrusted: true});
+  assert.match(nodes['teaching-status'].textContent, /^Saved recipe/);
+  assert(!JSON.stringify(values).includes('Private-looking'));
+  assert.equal((await lesson.script()).steps.length, 8);
 });

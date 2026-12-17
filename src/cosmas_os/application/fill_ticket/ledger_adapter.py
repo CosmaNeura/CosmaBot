@@ -776,7 +776,8 @@ def claim_browser_fill(
         raise FillLedgerError("browser observation mismatch")
     operation = _existing_operation(session, revision.id)
     decision = _approve_decision(session, revision.id)
-    if operation is None or decision is None or decision.actor_principal_id != actor_id:
+    if (operation is None or decision is None or decision.actor_principal_id != actor_id
+            or decision.box_id != box_id or decision.ticket_id != ticket.id):
         raise FillLedgerError("scoped browser approval missing")
     _require_operation_binding(operation, ticket, revision, box_id)
     stamp = now or datetime.now(UTC)
@@ -784,9 +785,7 @@ def claim_browser_fill(
         operation.status == OperationStatus.RUNNING.value and operation.started_at is not None
         and stamp >= operation.started_at + timedelta(seconds=BROWSER_GRANT_SECONDS)
     ):
-        operation.status = OperationStatus.UNKNOWN.value
-        operation.error_message = "browser attempt expired"
-        session.commit()
+        _expire_browser_attempt(session, ticket, revision, operation, stamp)
         raise FillLedgerError("browser operation outcome unknown")
     expected_state = ((OperationStatus.FAILED, TicketState.FAILED) if retry
                       else (OperationStatus.PENDING, TicketState.APPROVED))
@@ -817,7 +816,8 @@ def receive_browser_fill(
     )
     operation = _existing_operation(session, revision.id)
     decision = _approve_decision(session, revision.id)
-    if operation is None or decision is None or decision.actor_principal_id != actor_id:
+    if (operation is None or decision is None or decision.actor_principal_id != actor_id
+            or decision.box_id != box_id or decision.ticket_id != ticket.id):
         raise FillLedgerError("scoped browser approval missing")
     _require_operation_binding(operation, ticket, revision, box_id)
     if (
@@ -844,3 +844,41 @@ def receive_browser_fill(
     ))
     session.commit()
     return receipt_status
+
+def _expire_browser_attempt(
+    session: Session, ticket: Ticket, revision: ActionRevision, operation: Operation, stamp: datetime
+) -> None:
+    request_hash = _browser_request_hash(revision, operation.attempt_count)
+    _apply_receipt(operation, ticket, FillEffectReceipt(operation.id, request_hash, "unknown"), stamp)
+    operation.error_message = "browser attempt expired"
+    session.add(AuditEvent(
+        box_id=operation.box_id, aggregate_type="operation", aggregate_id=operation.id,
+        event_type="operation.unknown", action_revision_id=revision.id, payload_hash=revision.payload_hash,
+        outcome="unknown", detail={"adapter": ADAPTER, "attempt": operation.attempt_count},
+    ))
+    session.commit()
+
+
+def reconcile_browser_fill(
+    session: Session, *, box_id: str, actor_id: str, revision_id: str, expected_hash: str,
+    now: datetime | None = None
+) -> str:
+    """Record a lost browser response without reissuing a grant or reading the DOM."""
+    ticket, revision, _ = _locked_browser_revision(
+        session, box_id=box_id, actor_id=actor_id, revision_id=revision_id, expected_hash=expected_hash
+    )
+    operation = _existing_operation(session, revision.id)
+    decision = _approve_decision(session, revision.id)
+    if operation is None and ticket.state in {TicketState.PENDING_APPROVAL.value, TicketState.REJECTED.value}:
+        return OperationStatus.PENDING.value
+    if (operation is None or decision is None or decision.actor_principal_id != actor_id
+            or decision.box_id != box_id or decision.ticket_id != ticket.id):
+        raise FillLedgerError("scoped browser approval missing")
+    _require_operation_binding(operation, ticket, revision, box_id)
+    stamp = now or datetime.now(UTC)
+    if (
+        operation.status == OperationStatus.RUNNING.value and operation.started_at is not None
+        and stamp >= operation.started_at + timedelta(seconds=BROWSER_GRANT_SECONDS)
+    ):
+        _expire_browser_attempt(session, ticket, revision, operation, stamp)
+    return operation.status

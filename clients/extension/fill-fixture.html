@@ -11,7 +11,8 @@
 <h1>Invented form</h1>
 <p>Review proposed changes in the CosmaBot side panel.</p>
 <label>Subject <input data-slot="slot_subject" type="text" maxlength="256" autocomplete="off"></label>
-<label>Category <select data-slot="slot_category"><option value="">Choose a category</option><option value="review">Review</option><option value="practice">Practice</option></select></label>
+<label for="category">Category</label>
+<select id="category" data-slot="slot_category"><option value="">Choose a category</option><option value="review">Review</option><option value="practice">Practice</option></select>
 <section aria-label="Teach a recipe">
 <button id="teach">Watch me</button>
 <button id="finish" disabled>Save demonstration</button>
