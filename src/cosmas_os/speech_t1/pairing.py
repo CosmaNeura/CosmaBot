@@ -80,8 +80,8 @@ def run_pairing(
         raise ValueError("Locked medical terms must be nonempty and unique")
     alternatives = "|".join(re.escape(text) for text in sorted(lexicon, key=len, reverse=True))
     pattern = re.compile(
-        rf"(?<!\w)(?<!\d[.,])(?:{alternatives})(?!\w)(?![.,]\d)"
-        r"|\d+(?:[.,]\d+)+|\w+(?:['’]\w+)*",
+        rf"(?<![\w./+−–-])(?<!\d,)(?:{alternatives})(?![\w/+−–-])(?![.,]\d)"
+        r"|(?:\d+[.,]|\.)\d+(?:[.,]\d+)*|\w+(?:['’]\w+)*",
         re.IGNORECASE,
     )
     lines = range(1, len(turns) + 1)
