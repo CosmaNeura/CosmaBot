@@ -3,6 +3,8 @@
  * Snapshot reader and limits are injectable so tests can simulate swap growth
  * without touching real process memory.
  */
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {
   DEFAULT_MAX_RSS_BYTES,
   DEFAULT_MAX_SWAP_GROWTH_BYTES,
@@ -140,7 +142,10 @@ function sleep(ms, signal) {
       resolve();
       return;
     }
-    const timer = setTimeout(resolve, ms);
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
     const onAbort = () => {
       clearTimeout(timer);
       resolve();
@@ -162,4 +167,16 @@ export function defaultReadMemory() {
   } catch {
     throw new WatchdogError('bad_snapshot', 'unable to read process memory');
   }
+}
+
+const runFile = promisify(execFile);
+
+/** Real provider jobs require a platform swap reading. macOS exposes system-wide
+ * usage, so other processes can also trip this conservative bound. */
+export async function readMacModelMemory() {
+  if (process.platform !== 'darwin') throw new WatchdogError('bad_snapshot', 'platform reader required');
+  const {stdout} = await runFile('/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {timeout: 1000});
+  const match = stdout.match(/\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)M\b/);
+  if (!match) throw new WatchdogError('bad_snapshot', 'unable to read Mac swap');
+  return {rssBytes: process.memoryUsage().rss, swapUsedBytes: Math.round(Number(match[1]) * 1024 * 1024)};
 }

@@ -87,3 +87,36 @@ test('mocked ollama transport never needs a real network socket', async () => {
   assert.equal(hit, true);
   assert.equal(result.text, 'offline-ok');
 });
+
+test('both default adapters accept a bounded local reply and refuse redirects and oversize replies', async t => {
+  const {createServer} = await import('node:http');
+  let mode = 'ok';
+  const paths = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    req.resume();
+    if (mode === 'redirect') res.writeHead(307, {location: '/unexpected'}).end();
+    else if (mode === 'large') res.end('x'.repeat(1024 * 1024 + 1));
+    else res.end(JSON.stringify({response: 'ok', text: 'ok'}));
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  for (const create of [createMlxProvider, createOllamaProvider]) {
+    const provider = create({baseUrl: 'http://localhost:' + server.address().port});
+    const run = () => provider.complete({prompt: 'synthetic'});
+    mode = 'ok';
+    assert.equal((await run()).text, 'ok');
+    mode = 'redirect';
+    await assert.rejects(run);
+    mode = 'large';
+    await assert.rejects(run);
+  }
+  assert.deepEqual(paths, [...Array(3).fill('/v1/completions'), ...Array(3).fill('/api/generate')]);
+});
+
+test('adapters reject empty model output', async () => {
+  for (const create of [createMlxProvider, createOllamaProvider]) {
+    const provider = create({transport: async () => ({response: ' ', text: ''})});
+    await assert.rejects(provider.complete({prompt: 'synthetic'}), {code: 'bad_response'});
+  }
+});

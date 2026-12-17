@@ -1,6 +1,8 @@
 import {isWatchOrigin, originFromUrl} from './constants.mjs';
 import {createSession, STATES} from './session.mjs';
 
+export const WATCH_WINDOW_MS = 15 * 60 * 1000;
+
 function bucketKey(tabId, origin) {
   return `${tabId}\0${origin}`;
 }
@@ -13,6 +15,7 @@ function bucketKey(tabId, origin) {
 export function createWatchWorker({
   extensionId,
   tabs = globalThis.chrome?.tabs,
+  now = Date.now,
 } = {}) {
   const buckets = new Map();
 
@@ -26,9 +29,13 @@ export function createWatchWorker({
 
   function bucketFor(tabId, origin) {
     const key = bucketKey(tabId, origin);
-    let bucket = buckets.get(key);
+    let bucket = liveBucket(tabId, origin);
     if (!bucket) {
       bucket = {
+        tabId,
+        origin,
+        expiresAt: Infinity,
+        timer: null,
         session: createSession(STATES.NEEDS_CONSENT),
         rr: [],
         acts: [],
@@ -38,14 +45,63 @@ export function createWatchWorker({
     return bucket;
   }
 
+  function discard(bucket) {
+    clearTimeout(bucket.timer);
+    bucket.rr.length = 0;
+    bucket.acts.length = 0;
+    buckets.delete(bucketKey(bucket.tabId, bucket.origin));
+  }
+
+  function expire(bucket) {
+    discard(bucket);
+    broadcast(bucket.tabId, STATES.NEEDS_CONSENT);
+  }
+
+  function liveBucket(tabId, origin) {
+    const bucket = buckets.get(bucketKey(tabId, origin));
+    if (bucket && now() >= bucket.expiresAt) {
+      expire(bucket);
+      return undefined;
+    }
+    return bucket;
+  }
+
+  function forgetTab(tabId) {
+    let found = false;
+    for (const bucket of buckets.values()) {
+      if (bucket.tabId === tabId) {
+        discard(bucket);
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  tabs?.onRemoved?.addListener(forgetTab);
+  tabs?.onReplaced?.addListener((_added, removed) => forgetTab(removed));
+  tabs?.onUpdated?.addListener((tabId, change) => {
+    if ((change.status === 'loading' || change.url) && forgetTab(tabId)) {
+      broadcast(tabId, STATES.NEEDS_CONSENT);
+    }
+  });
+
   function broadcast(tabId, state) {
     if (!tabs?.sendMessage || tabId == null) return;
-    try { tabs.sendMessage(tabId, {watch: true, t: 'watch-state', state}); }
+    try { tabs.sendMessage(tabId, {watch: true, t: 'watch-state', state})?.catch(() => {}); }
     catch { /* tab has no content script */ }
   }
 
   function control(bucket, action, tabId) {
-    if (action === 'accept') bucket.session.acceptConsent();
+    if (action === 'accept' && bucket.session.state === STATES.NEEDS_CONSENT) {
+      bucket.expiresAt = now() + WATCH_WINDOW_MS;
+      bucket.timer = setTimeout(() => expire(bucket), WATCH_WINDOW_MS);
+      bucket.timer.unref?.();
+      bucket.session.acceptConsent();
+    }
+    else if (action === 'stop') {
+      expire(bucket);
+      return {state: STATES.NEEDS_CONSENT, capturing: false};
+    }
     else if (action === 'pause') bucket.session.pause();
     else if (action === 'resume') bucket.session.resume();
     broadcast(tabId, bucket.session.state);
@@ -79,7 +135,7 @@ export function createWatchWorker({
   }
 
   function dump(tabId, origin) {
-    const bucket = buckets.get(bucketKey(tabId, origin));
+    const bucket = liveBucket(tabId, origin);
     if (!bucket) return {state: STATES.NEEDS_CONSENT, rr: [], acts: []};
     const out = {
       state: bucket.session.state,

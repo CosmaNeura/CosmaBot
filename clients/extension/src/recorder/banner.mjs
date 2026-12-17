@@ -62,7 +62,7 @@ function trustedClick(handler) {
  * Render the consent / pause banner in a closed shadow root.
  * Watch only — no fill or programmatic page actions.
  */
-export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
+export function mountWatchBanner(doc, {state, onAccept, onPause, onResume, onStop}) {
   const {host, shadow} = ensureHost(doc);
   shadow.replaceChildren();
 
@@ -105,6 +105,12 @@ export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
     const resume = button(doc, 'Resume', 'resume');
     resume.addEventListener('click', trustedClick(onResume), true);
     actions.append(resume);
+  }
+
+  if (state !== STATES.NEEDS_CONSENT) {
+    const stop = button(doc, 'Stop and discard', 'stop');
+    stop.addEventListener('click', trustedClick(onStop), true);
+    actions.append(stop);
   }
 
   shell.append(status, actions);

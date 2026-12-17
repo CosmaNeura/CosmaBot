@@ -1,15 +1,14 @@
 /** Turn a page URL into a stable pattern with ids and query values removed. */
 
-/** Segment kept only when it is a plain alpha path token (no digits, no ;params). */
-const SAFE_SEGMENT = /^[A-Za-z][A-Za-z_.-]*$/;
+// Literal components come from supported routes. Dynamic slots stay anonymous
+// even if their value happens to spell a literal used on another route.
+const ROUTES = [
+  '/openemr-watch.html', '/schedule.html', '/find', '/chart/view',
+  '/patient/{id}/chart', '/openemr/interface/patient_file/{id}/summary',
+].map(route => route.slice(1).split('/'));
 
 export function scrubPathSegment(segment) {
-  if (!segment) return segment;
-  const cut = String(segment).split(';')[0];
-  if (!cut) return '{id}';
-  if (cut === '{id}') return '{id}';
-  if (SAFE_SEGMENT.test(cut)) return cut;
-  return '{id}';
+  return segment ? '{id}' : '';
 }
 
 /** Re-scrub an already-built or raw path/pattern. Query and hash never survive. */
@@ -26,11 +25,11 @@ export function scrubUrlPattern(pattern) {
     path = raw;
   }
   if (!path) path = '/';
-  const parts = path.split('/').map(scrubPathSegment);
-  let out = parts.join('/');
-  if (!out.startsWith('/')) out = `/${out}`;
-  out = out.replace(/\/{2,}/g, '/');
-  if (out.length > 200) out = out.slice(0, 200);
+  const parts = path.split('/').filter(Boolean).map(part => part.split(';')[0]);
+  const route = ROUTES.find(tokens => tokens.length === parts.length &&
+    tokens.every((token, i) => token === '{id}' || token === parts[i]));
+  let out = '/' + (route || parts.map(() => '{id}')).join('/');
+  if (out.length > 200) out = '/{id}';
   return out || '/';
 }
 

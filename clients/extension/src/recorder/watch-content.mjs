@@ -36,7 +36,9 @@ export function bootWatchContent({
   const capture = createCaptureController({
     window: win,
     session,
-    send: message => send(message),
+    send: message => send(message, response => {
+      if (response?.ignored && response.state !== session.state) applyState(response.state);
+    }),
     isTop,
   });
 
@@ -51,6 +53,7 @@ export function bootWatchContent({
     banner = mountWatchBanner(doc, {
       state: session.state,
       onAccept() { control('accept'); },
+      onStop() { control('stop'); },
       onPause() { control('pause'); },
       onResume() { control('resume'); },
     });
