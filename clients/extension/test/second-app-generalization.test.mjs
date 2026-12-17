@@ -109,10 +109,10 @@ test('unmodified recorder snapshots SPA landmarks and masks password PIN on unse
   assert.equal(btnSnap.target.name, 'Stage Rx Proposal');
 });
 
-test('unseen second app URLs scrub subject IDs and store valid 0-value recipes across all 4 workflows', async () => {
+test('unseen second app URLs scrub to anonymous slots and store valid 0-value recipes across all 4 workflows', async () => {
   assert.equal(
     urlPatternFromHref('http://127.0.0.1:8765/medplum/subjects/mp-401/encounter-note?tab=soap'),
-    '/medplum/subjects/{id}/encounter-note',
+    '/{id}/{id}/{id}/{id}',
   );
 
   const store = await openRecipeStore({initSqlJs, wasmBinary, persist: createMemoryPersist()});
@@ -193,13 +193,19 @@ test('unseen second app URLs scrub subject IDs and store valid 0-value recipes a
   for (const {recipe} of allStored) {
     assert.deepEqual(recipe.actions.map((a) => a.kind), ['type', 'type', 'click']);
     assert.deepEqual(recipe.actions.map((a) => a.target.role), ['textbox', 'textbox', 'button']);
-    assert.ok(recipe.actions.every((a) => a.target.locator.css));
-    // Known limit: the on-device strip only keeps allowlisted words, so an unseen
-    // app's field labels are redacted and replay has to rely on role and locator.
-    assert.match(recipe.actions[0].target.name, /\[TEXT\]|\[NAME\]/);
+    // Known limit: the store keeps no page-authored text, so an unseen app's path,
+    // titles, labels and selector attributes are gone. Both text boxes end up with
+    // the same locator, and replay cannot tell them apart.
+    assert.equal(recipe.screens[0].url_pattern, '/{id}/{id}/{id}/{id}');
+    assert.equal(recipe.screens[0].title, '');
+    assert.deepEqual(recipe.actions.map((a) => a.target.name), [null, null, null]);
+    assert.deepEqual(recipe.actions.map((a) => a.target.locator.css), [
+      'form > fieldset > input', 'form > fieldset > input', 'form > fieldset > button',
+    ]);
   }
   const serialized = await store.serializedText();
-  for (const secret of [...SYNTH_SUBJECT_SECRETS, ...SYNTH_TYPED_SECRETS]) {
+  const fieldLabels = workflows.map((wf) => wf.fieldName);
+  for (const secret of [...SYNTH_SUBJECT_SECRETS, ...SYNTH_TYPED_SECRETS, ...fieldLabels]) {
     assert.equal(serialized.includes(secret), false, `stored recipe leaked ${secret}`);
   }
   store.close();

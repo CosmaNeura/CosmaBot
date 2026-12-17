@@ -54,9 +54,10 @@ Routes (synthetic charts `mp-401`, `mp-402`, `mp-409`; locked IDs `2, 7, 10, 35â
 - Each screen accepts one named save/stage action and its own fields; any other action returns HTTP `403`.
 - Append `/saved.json` (or reload the page via `GET`) to verify persisted saved/staged ground truth after reopen.
 
-**Known recorder limit on an unseen app:** the extension's on-device PHI strip keeps only allowlisted
-words, so this app's field labels are stored as `[TEXT]`/`[NAME]`. Recipes keep the role and locator
-but not the label, so replay on an unseen app cannot match by field name until that allowlist grows.
+**Known recorder limit on an unseen app:** the recipe store keeps no page-authored text (#462). For this
+app a recipe keeps only action kinds, roles and bare tag paths such as `form > fieldset > input`; labels
+and titles are dropped and every path segment becomes `{id}`. Two text boxes in one form look identical,
+and so do the four workflow URLs, so a stored recipe cannot be replayed on an unseen app as it stands.
 
 ---
 
