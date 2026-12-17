@@ -32,21 +32,23 @@ class MagisteriumTransport(Protocol):
 
 
 def _hostname(endpoint: str) -> str | None:
+    """Normalize host: lowercase and strip a trailing DNS root dot."""
     if endpoint.startswith("mock://"):
         return None
     parts = urlsplit(endpoint)
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
     return host or None
 
 
 def assert_endpoint_not_real(endpoint: str) -> None:
-    """Refuse real Magisterium hosts and any http(s) network endpoint."""
+    """Refuse real Magisterium hosts and any http(s)/ws(s) network endpoint."""
     host = _hostname(endpoint)
     if host is None:
         return
     if host in REAL_MAGISTERIUM_HOSTS or host.endswith(".magisterium.com"):
         raise MagisteriumClientError("real_host_refused", host)
-    if endpoint.startswith("http://") or endpoint.startswith("https://"):
+    lowered = endpoint.lower()
+    if lowered.startswith(("http://", "https://", "ws://", "wss://")):
         raise MagisteriumClientError("network_host_refused", host or endpoint)
 
 

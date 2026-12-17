@@ -80,17 +80,12 @@ def apply_clinician_override(
             "aggregate": AGGREGATE_TYPE,
         }
     )
-    # Stash override metadata on the in-memory record detail through a re-hold
-    # that preserves the original hold reason and adds override fields.
-    ledger.complete_held(
+    # Dedicated override audit event — always written, even when already HELD
+    # (complete_held returns early on HELD and must not be the only audit path).
+    ledger.record_override(
         check_id,
-        hold_reason=check.hold_reason or "not_permitted",
-        verdict=check.verdict,
-        pattern_class=check.pattern_class,
-        tools_called=list(check.tools_called),
-        cache_hit=check.cache_hit,
-        latency_ms=check.latency_ms,
-        citations=list(check.citations),
-        conditions=[*check.conditions, f"overridden:{override_id[:12]}"],
+        clinician_id=clinician_id,
+        reason=reason,
+        override_id=override_id,
     )
     return OverrideResult(True, None, override_id)

@@ -6,17 +6,21 @@ Requires a SQLAlchemy ``Session`` (no silent no-op). Persists check state in
 
 HOLD is terminal. PASSED is only reachable from CALLING. Duplicate uniqueness
 keys return the existing record; IntegrityError rolls back and reloads.
+
+State guards re-read the durable row under a lock before every transition so
+they hold across ledger instances (not only in one process's memory).
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -142,6 +146,7 @@ class EthicsLedger:
         """Record the check as PENDING and commit before any outbound call."""
         uniqueness = f"{box_id}:{item_ref}:{door}:{abstract_key}"
         with self._lock:
+            self._acquire_key_lock(uniqueness)
             existing = self._find_by_uniqueness(uniqueness)
             if existing is not None:
                 return existing
@@ -182,10 +187,11 @@ class EthicsLedger:
 
         ``claimed`` is True only when this caller owns the outbound slot.
         HOLD/PASSED are unchanged; already-CALLING returns claimed=False so
-        duplicates do not issue a second outbound call.
+        duplicates do not issue a second outbound call. Durable state is
+        re-read under lock so a second ledger instance cannot claim again.
         """
         with self._lock:
-            record = self._require(check_id)
+            record = self._lock_and_reload(check_id)
             if record.state in _TERMINAL_STATES:
                 return record, False
             if record.state == CHECK_STATE_CALLING:
@@ -201,7 +207,7 @@ class EthicsLedger:
                 self._session.commit()
             except IntegrityError:
                 self._session.rollback()
-                reloaded = self._load_from_db(check_id)
+                reloaded = self._load_from_db(check_id, for_update=True)
                 if reloaded is None:
                     raise EthicsLedgerError("ethics_check_integrity_unresolved") from None
                 self._remember(reloaded)
@@ -220,7 +226,7 @@ class EthicsLedger:
         latency_ms: float | None = None,
     ) -> EthicsCheckRecord:
         with self._lock:
-            record = self._require(check_id)
+            record = self._lock_and_reload(check_id)
             if record.state == CHECK_STATE_HELD:
                 # HOLD is terminal — never overwrite with PASS.
                 return record
@@ -262,7 +268,7 @@ class EthicsLedger:
         conditions: list[str] | None = None,
     ) -> EthicsCheckRecord:
         with self._lock:
-            record = self._require(check_id)
+            record = self._lock_and_reload(check_id)
             if record.state == CHECK_STATE_HELD:
                 return record
             # HOLD may be reached from PENDING (scan block) or CALLING (fault).
@@ -287,10 +293,44 @@ class EthicsLedger:
             self._signal_terminal(check_id)
             return record
 
+    def record_override(
+        self,
+        check_id: str,
+        *,
+        clinician_id: str,
+        reason: str,
+        override_id: str,
+    ) -> EthicsCheckRecord:
+        """Always write a dedicated override audit row when an override is accepted.
+
+        HOLD stays terminal; this does not reopen or re-hold the check. The
+        override event is written even when the check is already HELD.
+        """
+        with self._lock:
+            record = self._lock_and_reload(check_id)
+            marker = f"overridden:{override_id[:12]}"
+            if marker not in record.conditions:
+                record.conditions = [*record.conditions, marker]
+            record.updated_at = datetime.now(UTC)
+            self._write_audit(
+                record,
+                event_type="ethics.check.override",
+                outcome="override_accepted",
+                actor_principal_id=clinician_id,
+                detail_extra={
+                    "override_id": override_id,
+                    "override_clinician_id": clinician_id,
+                    "override_reason": reason,
+                    "override_accepted": True,
+                },
+            )
+            self._session.commit()
+            return record
+
     def reconcile_open_to_hold(self, check_id: str) -> EthicsCheckRecord:
         """Crash safety: PENDING/CALLING reconciles to HOLD, never pass."""
         with self._lock:
-            record = self._require(check_id)
+            record = self._lock_and_reload(check_id)
             if record.state in _TERMINAL_STATES:
                 return record
             record.state = CHECK_STATE_HELD
@@ -303,17 +343,23 @@ class EthicsLedger:
             return record
 
     def wait_until_terminal(self, check_id: str, *, timeout: float = 5.0) -> EthicsCheckRecord:
+        """Wait for a terminal durable state (polls DB so cross-instance works)."""
+        deadline = time.monotonic() + timeout
         event = self._terminal_events.setdefault(check_id, threading.Event())
-        record = self.get(check_id)
-        if record is not None and record.state in _TERMINAL_STATES:
-            return record
-        event.wait(timeout=timeout)
-        loaded = self.get(check_id) or self._load_from_db(check_id)
+        while True:
+            loaded = self._load_from_db(check_id)
+            if loaded is not None and loaded.state in _TERMINAL_STATES:
+                self._remember(loaded)
+                return loaded
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            event.wait(timeout=min(0.05, remaining))
+        loaded = self._load_from_db(check_id)
         if loaded is None:
             raise EthicsLedgerError("ethics_check_missing")
         self._remember(loaded)
         if loaded.state not in _TERMINAL_STATES:
-            # Still open after wait — fail closed.
             return self.reconcile_open_to_hold(check_id)
         return loaded
 
@@ -321,6 +367,12 @@ class EthicsLedger:
         with self._lock:
             cached = self._by_id.get(check_id)
             if cached is not None:
+                # Prefer durable state when present so a fresh ledger instance
+                # and a stale cache stay consistent after another writer commits.
+                loaded = self._load_from_db(check_id)
+                if loaded is not None:
+                    self._remember(loaded)
+                    return loaded
                 return cached
             loaded = self._load_from_db(check_id)
             if loaded is not None:
@@ -361,11 +413,41 @@ class EthicsLedger:
                     out.append(record)
             return out
 
+    def _dialect_name(self) -> str:
+        bind = self._session.get_bind()
+        return bind.dialect.name if bind is not None else ""
+
+    def _acquire_key_lock(self, key: str) -> None:
+        """Postgres advisory xact lock; no-op on sqlite (in-process RLock covers it)."""
+        if self._dialect_name() != "postgresql":
+            return
+        self._session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": key},
+        )
+
+    def _lock_and_reload(self, check_id: str) -> EthicsCheckRecord:
+        """Re-read durable state under lock before every state transition."""
+        self._acquire_key_lock(check_id)
+        loaded = self._load_from_db(check_id, for_update=True)
+        if loaded is None:
+            cached = self._by_id.get(check_id)
+            if cached is None:
+                raise KeyError("ethics_check_missing")
+            return cached
+        self._remember(loaded)
+        return loaded
+
     def _find_by_uniqueness(self, uniqueness: str) -> EthicsCheckRecord | None:
+        # Always prefer durable state so a second ledger instance sees commits.
+        from_db = self._load_from_db_by_uniqueness(uniqueness)
+        if from_db is not None:
+            self._remember(from_db)
+            return from_db
         check_id = self._by_key.get(uniqueness)
         if check_id is not None:
             return self._by_id.get(check_id)
-        return self._load_from_db_by_uniqueness(uniqueness)
+        return None
 
     def _remember(self, record: EthicsCheckRecord) -> None:
         self._by_id[record.check_id] = record
@@ -384,17 +466,24 @@ class EthicsLedger:
         self._remember(record)
         return record
 
-    def _load_from_db(self, check_id: str) -> EthicsCheckRecord | None:
-        rows = self._session.scalars(
+    def _load_from_db(
+        self, check_id: str, *, for_update: bool = False
+    ) -> EthicsCheckRecord | None:
+        stmt = (
             select(AuditEvent)
             .where(
                 AuditEvent.aggregate_type == AGGREGATE_TYPE,
                 AuditEvent.aggregate_id == check_id,
             )
             .order_by(AuditEvent.created_at.asc())
-        ).all()
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        rows = self._session.scalars(stmt).all()
         if not rows:
             return None
+        # Prefer the latest state-bearing ethics event (skip override-only extras
+        # that still carry the prior snapshot state).
         return _record_from_detail(dict(rows[-1].detail or {}))
 
     def _load_from_db_by_uniqueness(self, uniqueness: str) -> EthicsCheckRecord | None:
@@ -431,14 +520,19 @@ class EthicsLedger:
         event_type: str,
         outcome: str,
         actor_principal_id: str | None = None,
+        detail_extra: dict[str, Any] | None = None,
     ) -> None:
         detail = record.snapshot()
+        if detail_extra:
+            detail.update(detail_extra)
         digest = payload_hash(
             {
                 "check_id": record.check_id,
                 "abstract_key": record.abstract_key,
                 "state": record.state,
                 "outcome": record.outcome,
+                "event_type": event_type,
+                "override_id": (detail_extra or {}).get("override_id"),
             }
         )
         event = AuditEvent(

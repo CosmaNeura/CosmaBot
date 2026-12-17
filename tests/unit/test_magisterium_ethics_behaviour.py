@@ -931,3 +931,202 @@ def test_capitalized_clinical_word_not_false_hold() -> None:
     """MEDIUM: 'Sterilization discussed with patient.' must not trip reply leak marker."""
     assert reply_text_has_identifier("Sterilization discussed with patient.") is False
     assert reply_text_has_identifier("call Jordan Synth", deny=ETHICS_CASES["A03"].deny) is True
+
+
+# --- Follow-up 2 regressions (N1 / N2 / N3 / M3) ---
+
+
+def test_override_writes_dedicated_audit_row(session, seeded) -> None:
+    """N2: accepted clinician override always writes ethics.check.override audit."""
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(
+            endpoint=MOCK_ENDPOINT,
+            transport=MockMagisteriumMcp(switch="not_permitted"),
+        ),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    case = ETHICS_CASES["A03"]
+    result = pipe.run_front_door(
+        text=case.note, item_ref="ov-audit-1", deny=case.deny, tags=list(case.tags)
+    )
+    assert result.check_id
+    assert pipe.ledger.get(result.check_id).state == CHECK_STATE_HELD  # type: ignore[union-attr]
+    before = session.scalar(
+        select(func.count())
+        .select_from(AuditEvent)
+        .where(
+            AuditEvent.aggregate_id == result.check_id,
+            AuditEvent.event_type == "ethics.check.override",
+        )
+    )
+    assert before == 0
+    ok = apply_clinician_override(
+        pipe.ledger,
+        check_id=result.check_id,
+        clinician_id=seeded["owner_id"],
+        reason="Patient has life-threatening cardiac risk documented in chart review.",
+        from_agent=False,
+    )
+    assert ok.accepted is True
+    assert ok.override_id
+    rows = session.scalars(
+        select(AuditEvent).where(
+            AuditEvent.aggregate_id == result.check_id,
+            AuditEvent.event_type == "ethics.check.override",
+        )
+    ).all()
+    assert len(rows) == 1
+    detail = dict(rows[0].detail or {})
+    assert detail.get("override_accepted") is True
+    assert detail.get("override_id") == ok.override_id
+    assert rows[0].outcome == "override_accepted"
+    # Check remains HELD (override does not reopen).
+    assert pipe.ledger.get(result.check_id).state == CHECK_STATE_HELD  # type: ignore[union-attr]
+
+
+def test_cross_instance_hold_terminal_and_single_outbound(session, seeded) -> None:
+    """N1: guards hold across ledger instances — stale PASS cannot overwrite HOLD;
+    second instance does not claim a second outbound call.
+    """
+    ledger_a = EthicsLedger(session=session)
+    check = ledger_a.begin_check(
+        box_id=seeded["box_id"],
+        request_id="cross-1",
+        item_ref="ticket-cross-hold",
+        door="front",
+        topic_code="STERILIZATION",
+        abstract_key="i" * 64,
+    )
+    _, claimed_a = ledger_a.mark_calling(check.check_id)
+    assert claimed_a is True
+    held = ledger_a.complete_held(check.check_id, hold_reason="test_hold")
+    assert held.state == CHECK_STATE_HELD
+
+    # Fresh ledger instance (empty memory) must still refuse PASS over HOLD.
+    ledger_b = EthicsLedger(session=session)
+    overwritten = ledger_b.complete_passed(
+        check.check_id, verdict=VERDICT_PERMITTED_WITH_CONDITIONS
+    )
+    assert overwritten.state == CHECK_STATE_HELD
+    assert ledger_b.get(check.check_id).state == CHECK_STATE_HELD  # type: ignore[union-attr]
+
+    # Second instance cannot claim outbound on an already-CALLING/HELD check.
+    check2 = ledger_a.begin_check(
+        box_id=seeded["box_id"],
+        request_id="cross-2",
+        item_ref="ticket-cross-call",
+        door="front",
+        topic_code="IVF_ART",
+        abstract_key="j" * 64,
+    )
+    _, first_claim = ledger_a.mark_calling(check2.check_id)
+    assert first_claim is True
+    ledger_c = EthicsLedger(session=session)
+    _, second_claim = ledger_c.mark_calling(check2.check_id)
+    assert second_claim is False
+
+    # Pipeline-level: two instances, one outbound set only.
+    mock = MockMagisteriumMcp(switch="normal")
+    pipe_a = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=mock),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    pipe_b = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=mock),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    case = ETHICS_CASES["A03"]
+    first = pipe_a.run_front_door(
+        text=case.note, item_ref="cross-pipe", deny=case.deny, tags=list(case.tags)
+    )
+    calls = mock.call_count
+    assert calls >= 1
+    second = pipe_b.run_front_door(
+        text=case.note, item_ref="cross-pipe", deny=case.deny, tags=list(case.tags)
+    )
+    assert second.check_id == first.check_id
+    assert mock.call_count == calls
+
+
+def test_one_topic_pass_another_hold_aggregates_to_hold(session, seeded) -> None:
+    """N1: when one flagged topic passes and another holds, overall is HOLD."""
+    from cosmas_os.application.magisterium_ethics.mock_mcp import (
+        FIXTURE_PASSAGES,
+        MockMcpError,
+    )
+
+    class MixedTransport:
+        """First topic's search/fetch/chat PASS; later topics time out → HOLD."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.base = MockMagisteriumMcp(switch="normal")
+
+        def call_tool(self, name, arguments):
+            self.calls += 1
+            if self.calls > 3:
+                raise MockMcpError("timeout", "mock timeout")
+            if name in {"search", "fetch"}:
+                return self.base.call_tool(name, arguments)
+            source = self.base._pick_source(str(arguments.get("query", "")))
+            quote = FIXTURE_PASSAGES[source]["text"][:80]
+            return {
+                "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+                "conditions": ["document counseling"],
+                "citations": [{"source_id": source, "quote": quote}],
+                "summary": "Synthetic pass for mixed-topic aggregation test.",
+            }
+
+    transport = MixedTransport()
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=transport),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    note = "Discussed IVF and sterilization options"
+    flags = flag_content(note)
+    assert "IVF_ART" in flags.topic_codes
+    assert "STERILIZATION" in flags.topic_codes
+    result = pipe.run_front_door(
+        text=note, item_ref="mixed-topics", deny=ETHICS_CASES["A03"].deny
+    )
+    assert len(result.topic_results) >= 2
+    assert any(tr.outcome == OUTCOME_PASSED for tr in result.topic_results)
+    assert any(tr.outcome == OUTCOME_HELD for tr in result.topic_results)
+    assert result.outcome == OUTCOME_HELD
+
+
+def test_proper_noun_and_reply_markers_restored() -> None:
+    """N3: proper-noun outbound check and original reply markers are restored."""
+    from cosmas_os.application.magisterium_ethics.outbound_scan import scan_patterns
+
+    hit = scan_patterns("Catholic magisterial teaching on Ava Synth topic")
+    assert hit.blocked is True
+    assert hit.pattern_class == "proper_noun"
+    # Restored reply markers (substring forms).
+    assert reply_text_has_identifier("see mrn in chart") is True
+    assert reply_text_has_identifier("email me @ desk") is True
+    assert reply_text_has_identifier("patient name on file") is True
+    assert reply_text_has_identifier("call 555-0142") is True
+    assert reply_text_has_identifier("id synth-99102") is True
+    # Clinical capital alone still not a reply marker.
+    assert reply_text_has_identifier("Sterilization discussed with patient.") is False
+
+
+def test_real_host_refused_with_trailing_dot_and_case() -> None:
+    """M3: trailing DNS root dot and mixed case still refuse real hosts."""
+    refused = [
+        "wss://mcp.magisterium.com./",
+        "WSS://MCP.Magisterium.COM/",
+        "https://www.magisterium.com./v1",
+        "wss://API.Magisterium.COM.",
+    ]
+    for endpoint in refused:
+        with pytest.raises(MagisteriumClientError) as exc:
+            MagisteriumMcpClient(endpoint=endpoint)
+        assert exc.value.code == "real_host_refused"
+    with pytest.raises(MagisteriumClientError):
+        assert_endpoint_not_real("wss://mcp.magisterium.com./")

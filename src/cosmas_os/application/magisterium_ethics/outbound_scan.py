@@ -145,12 +145,7 @@ def scan_deny_list(query: str, deny: VisitDenyList) -> ScanHit:
 
 
 def scan_patterns(query: str) -> ScanHit:
-    """Pattern detectors via exported scrub_text plus shape checks on the query.
-
-    Capitalized clinical words are not treated as identifiers here: the closed
-    vocabulary check already rejects any out-of-vocab token on outbound
-    queries. Reply scanning uses ``reply_text_has_identifier`` instead.
-    """
+    """Pattern detectors via exported scrub_text plus shape checks on the query."""
     scrubbed = scrub_text(query)
     if scrubbed != query or REDACTED in scrubbed:
         if _EMAIL_SHAPE.search(query):
@@ -166,6 +161,10 @@ def scan_patterns(query: str) -> ScanHit:
         return ScanHit(True, "phone", None)
     if _DIGIT_RUN.search(query):
         return ScanHit(True, "digit_run", None)
+    # Proper-noun-shaped token not in the closed question vocabulary.
+    for word in re.findall(r"\b[A-Z][a-z]{2,}\b", query):
+        if word.lower() not in QUESTION_VOCAB:
+            return ScanHit(True, "proper_noun", word)
     return ScanHit(False)
 
 
@@ -174,10 +173,10 @@ def reply_text_has_identifier(
 ) -> bool:
     """Fail-closed identifier check for every text field of a mock/vendor reply.
 
-    Uses exported ``scrub_text`` plus contact/ID shapes, and the per-visit deny
-    list when provided. Does not treat bare capitalized clinical words
-    (e.g. \"Sterilization\") or the word \"patient\" alone as identifiers —
-    that would false-HOLD ordinary ruling prose.
+    Restores the original reply markers (``mrn``, ``@``, ``patient ``, ``555-``,
+    ``synth-``) and keeps contact/ID shape checks plus the per-visit deny list.
+    Bare capitalized clinical words alone (e.g. \"Sterilization\") are not
+    markers; ``patient`` alone without a trailing space is not a marker.
     """
     if not text:
         return False
@@ -185,11 +184,13 @@ def reply_text_has_identifier(
         return True
     if _EMAIL_SHAPE.search(text) or _PHONE_SHAPE.search(text):
         return True
-    if re.search(r"(?i)\b(mrn|dob|date of birth)\b\s*[:#]?", text):
+    lower = text.lower()
+    # Original reply markers (substring). Trailing space on ``patient `` avoids
+    # false-HOLD on ordinary prose ending in ``patient.``.
+    markers = ("mrn", "@", "patient ", "555-", "synth-")
+    if any(marker in lower for marker in markers):
         return True
-    if re.search(r"(?i)\bsynth-[a-z0-9-]+\b", text):
-        return True
-    if re.search(r"(?i)\b555-\d{4}\b", text):
+    if re.search(r"(?i)\b(dob|date of birth)\b\s*[:#]?", text):
         return True
     if deny is not None and scan_deny_list(text, deny).blocked:
         return True
