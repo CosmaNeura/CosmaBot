@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs && node ../desktop/chart-matching/test.mjs"
   },
   "dependencies": {
     "@clerk/chrome-extension": "3.1.107",

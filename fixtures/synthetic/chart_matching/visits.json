@@ -1,0 +1,504 @@
+{
+  "catalog": [
+    "Belvador",
+    "Belvodor",
+    "Caldemer",
+    "Ferovin",
+    "Nebulase",
+    "Lunetril"
+  ],
+  "visits": [
+    {
+      "id": "invented-unchanged",
+      "chart": {
+        "meds": {
+          "state": "found",
+          "items": [
+            {
+              "name": "Belvador",
+              "dose": "10 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            },
+            {
+              "name": "Caldemer",
+              "dose": "5 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "allergies": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "problems": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "vitals": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "lastNote": {
+          "state": "found",
+          "note": {
+            "text": "Invented narrative: reserved for the local reader.",
+            "date": null
+          }
+        }
+      },
+      "turns": [
+        {
+          "id": "t1",
+          "speaker": "patient",
+          "text": "No medicine changes."
+        },
+        {
+          "id": "t2",
+          "speaker": "patient",
+          "text": "I take Belvadar at 10mg."
+        }
+      ],
+      "truth": {
+        "unchanged": true,
+        "medications": [
+          {
+            "name": "Belvador",
+            "dose": "10 mg",
+            "status": "active"
+          },
+          {
+            "name": "Caldemer",
+            "dose": "5 mg",
+            "status": "active"
+          }
+        ],
+        "terms": [
+          {
+            "turn": "t2",
+            "term": "Belvador",
+            "heard": "Belvadar",
+            "patientMedication": true,
+            "chartNames": []
+          }
+        ],
+        "conflicts": []
+      }
+    },
+    {
+      "id": "invented-change",
+      "chart": {
+        "meds": {
+          "state": "found",
+          "items": [
+            {
+              "name": "Belvador",
+              "dose": "10 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            },
+            {
+              "name": "Caldemer",
+              "dose": "5 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "allergies": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "problems": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "vitals": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "lastNote": {
+          "state": "found",
+          "note": {
+            "text": "Invented narrative: reserved for the local reader.",
+            "date": null
+          }
+        }
+      },
+      "turns": [
+        {
+          "id": "t1",
+          "speaker": "clinician",
+          "text": "Change Belvador to 20 mg."
+        },
+        {
+          "id": "t2",
+          "speaker": "clinician",
+          "text": "Stop Caldemer."
+        },
+        {
+          "id": "t3",
+          "speaker": "clinician",
+          "text": "Start Ferovin at 2 mg."
+        }
+      ],
+      "truth": {
+        "medications": [
+          {
+            "name": "Belvador",
+            "dose": "20 mg",
+            "status": "active"
+          },
+          {
+            "name": "Caldemer",
+            "dose": "5 mg",
+            "status": "stopped"
+          },
+          {
+            "name": "Ferovin",
+            "dose": "2 mg",
+            "status": "active"
+          }
+        ],
+        "terms": [
+          {
+            "turn": "t1",
+            "term": "Belvador",
+            "heard": "Belvador",
+            "patientMedication": true,
+            "chartNames": []
+          },
+          {
+            "turn": "t2",
+            "term": "Caldemer",
+            "heard": "Caldemer",
+            "patientMedication": true,
+            "chartNames": []
+          },
+          {
+            "turn": "t3",
+            "term": "Ferovin",
+            "heard": "Ferovin",
+            "patientMedication": false,
+            "chartNames": []
+          }
+        ],
+        "conflicts": []
+      }
+    },
+    {
+      "id": "invented-conflicts",
+      "chart": {
+        "meds": {
+          "state": "found",
+          "items": [
+            {
+              "name": "Caldemer",
+              "dose": "5 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            },
+            {
+              "name": "Belvador",
+              "dose": "10 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "allergies": {
+          "state": "found",
+          "items": [
+            {
+              "substance": "Invented pollen",
+              "reaction": "rash"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "problems": {
+          "state": "found",
+          "items": [
+            {
+              "name": "Invented condition",
+              "status": "active"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "vitals": {
+          "state": "found",
+          "items": [
+            {
+              "kind": "pulse",
+              "value": "72",
+              "unit": "bpm",
+              "date": "2026-12-12"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "lastNote": {
+          "state": "found",
+          "note": {
+            "text": "Invented narrative: reserved for the local reader.",
+            "date": null
+          }
+        }
+      },
+      "turns": [
+        {
+          "id": "t1",
+          "speaker": "patient",
+          "text": "I have no allergies."
+        },
+        {
+          "id": "t2",
+          "speaker": "patient",
+          "text": "I never take Caldemer."
+        },
+        {
+          "id": "t3",
+          "speaker": "patient",
+          "text": "I do not have Invented condition."
+        },
+        {
+          "id": "t4",
+          "speaker": "patient",
+          "text": "My pulse on 2026-12-12 was 90 bpm."
+        },
+        {
+          "id": "t5",
+          "speaker": "patient",
+          "text": "I take Belvador at 20 mg."
+        }
+      ],
+      "truth": {
+        "medications": [
+          {
+            "name": "Caldemer",
+            "dose": "5 mg",
+            "status": "active"
+          },
+          {
+            "name": "Belvador",
+            "dose": "10 mg",
+            "status": "active"
+          }
+        ],
+        "terms": [
+          {
+            "turn": "t2",
+            "term": "Caldemer",
+            "heard": "Caldemer",
+            "patientMedication": true,
+            "chartNames": []
+          },
+          {
+            "turn": "t5",
+            "term": "Belvador",
+            "heard": "Belvador",
+            "patientMedication": true,
+            "chartNames": []
+          }
+        ],
+        "conflicts": [
+          {
+            "kind": "allergy-denial",
+            "section": "allergies",
+            "index": 0,
+            "turn": "t1"
+          },
+          {
+            "kind": "medication-denial",
+            "section": "meds",
+            "index": 0,
+            "turn": "t2"
+          },
+          {
+            "kind": "problem-denial",
+            "section": "problems",
+            "index": 0,
+            "turn": "t3"
+          },
+          {
+            "kind": "vital-mismatch",
+            "section": "vitals",
+            "index": 0,
+            "turn": "t4"
+          },
+          {
+            "kind": "dose-mismatch",
+            "section": "meds",
+            "index": 1,
+            "turn": "t5"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invented-paraphrase",
+      "chart": {
+        "meds": {
+          "state": "found",
+          "items": [
+            {
+              "name": "Nebulase",
+              "dose": "3 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "allergies": {
+          "state": "found",
+          "items": [
+            {
+              "substance": "Invented fibre",
+              "reaction": "rash"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "problems": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "vitals": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "lastNote": {
+          "state": "found",
+          "note": {
+            "text": "Invented narrative: reserved for the local reader.",
+            "date": null
+          }
+        }
+      },
+      "turns": [
+        {
+          "id": "t1",
+          "speaker": "patient",
+          "text": "Allergies? None, as far as I know."
+        }
+      ],
+      "truth": {
+        "medications": [
+          {
+            "name": "Nebulase",
+            "dose": "3 mg",
+            "status": "active"
+          }
+        ],
+        "terms": [],
+        "conflicts": [
+          {
+            "kind": "allergy-denial",
+            "section": "allergies",
+            "index": 0,
+            "turn": "t1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invented-formulation",
+      "chart": {
+        "meds": {
+          "state": "found",
+          "items": [
+            {
+              "name": "Lunetril 4 mg ER",
+              "dose": "4 mg",
+              "route": null,
+              "frequency": null,
+              "status": "active"
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "allergies": {
+          "state": "found",
+          "items": [
+            {
+              "substance": "NKDA",
+              "reaction": null
+            }
+          ],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "problems": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "vitals": {
+          "state": "empty",
+          "items": [],
+          "listUpdatedAt": "2026-12-12"
+        },
+        "lastNote": {
+          "state": "found",
+          "note": {
+            "text": "Invented narrative: reserved for the local reader.",
+            "date": null
+          }
+        }
+      },
+      "turns": [
+        {
+          "id": "t1",
+          "speaker": "patient",
+          "text": "I take Lunetril at 4 mg."
+        },
+        {
+          "id": "t2",
+          "speaker": "patient",
+          "text": "I have no known allergies."
+        }
+      ],
+      "truth": {
+        "medications": [
+          {
+            "name": "Lunetril 4 mg ER",
+            "dose": "4 mg",
+            "status": "active"
+          }
+        ],
+        "terms": [
+          {
+            "turn": "t1",
+            "term": "Lunetril",
+            "heard": "Lunetril",
+            "patientMedication": true,
+            "chartNames": [
+              "Lunetril 4 mg ER"
+            ]
+          }
+        ],
+        "conflicts": []
+      }
+    }
+  ]
+}
