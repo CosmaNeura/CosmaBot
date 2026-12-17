@@ -1,7 +1,8 @@
 """Versioned fill-ticket producer (v7 review fix 5).
 
 Joins transcript version, encounter and screen read into one fill ticket and
-binds the API chart-read patient/visit identity. Synthetic fixtures only.
+binds the API chart-read patient/visit identity from a verified-visit
+PrivateItem (ports.ehr_reads). Synthetic fixtures only.
 """
 
 from __future__ import annotations
@@ -11,14 +12,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from cosmas_os.domain.hashing import payload_hash
+from cosmas_os.ports.ehr_reads import PrivateItem
 
 from .binding import (
-    ChartReadPatientVisitBinding,
     EncounterIdentity,
     FillTicketBindingError,
     ScreenReadIdentity,
     binding_as_dict,
     require_page_read_matches_chart_binding,
+    require_verified_visit_binding,
 )
 from .constants import FILL_TICKET_SCHEMA_VERSION
 
@@ -71,9 +73,11 @@ def produce_fill_ticket(
     transcript_version: int,
     encounter: EncounterIdentity,
     screen_read: ScreenReadIdentity,
-    chart_binding: ChartReadPatientVisitBinding,
+    verified_visit: PrivateItem,
+    item_handle: str,
     fields: Mapping[str, Any],
     schema_version: int = FILL_TICKET_SCHEMA_VERSION,
+    patient_link_id: str | None = None,
 ) -> FillTicket:
     """Build one versioned fill ticket or hard-reject on binding mismatch."""
     if schema_version != FILL_TICKET_SCHEMA_VERSION:
@@ -83,6 +87,11 @@ def produce_fill_ticket(
         )
     version = _require_positive_int("transcript_version", transcript_version)
     cleaned_fields = _require_fields(fields)
+    chart_binding = require_verified_visit_binding(
+        verified_visit=verified_visit,
+        item_handle=item_handle,
+        patient_link_id=patient_link_id,
+    )
     require_page_read_matches_chart_binding(
         chart_binding=chart_binding,
         encounter=encounter,
@@ -115,3 +124,16 @@ def produce_fill_ticket(
         fields=cleaned_fields,
         fill_ticket_hash=digest,
     )
+
+
+def recompute_fill_ticket_hash(fill_ticket: FillTicket) -> str:
+    """Recompute the canonical hash from ticket fields (ignores claimed hash)."""
+    body = {
+        "schema_version": fill_ticket.schema_version,
+        "transcript_version": fill_ticket.transcript_version,
+        "encounter": dict(fill_ticket.encounter),
+        "screen_read": dict(fill_ticket.screen_read),
+        "chart_binding": dict(fill_ticket.chart_binding),
+        "fields": dict(fill_ticket.fields),
+    }
+    return payload_hash(body)

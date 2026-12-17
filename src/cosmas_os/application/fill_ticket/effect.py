@@ -95,3 +95,8 @@ class InMemoryFillEffect:
                 status="succeeded",
                 external_reference=f"synth-fill:{operation_id}",
             )
+
+    def inject_receipt(self, receipt: FillEffectReceipt) -> None:
+        """Test helper: plant a receipt without dispatch (crash-after-effect cases)."""
+        with self._lock:
+            self._receipts[receipt.operation_id] = receipt
