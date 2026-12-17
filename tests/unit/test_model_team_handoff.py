@@ -183,6 +183,7 @@ def test_accepted_result_exact_binding(sample, change):
 @pytest.mark.parametrize("label", ["", "Sign", "EPCS", "MFA", "password", "Save", "Submit", "Send",
     "eSignature", "Cosign", "2FA code", "Authenticator code", "Verification code", "PIN", "mfa_code",
     "eSign", "Signed by", "Cosigner", "Countersign", "Passphrase", "userPassword", "userPINCode",
+    "ePCS", "ePCS token", "Multifactor authentication code", "twofactor code", "onetime password",
 ])
 def test_forbidden_or_unlabelled_control_is_refused_even_if_mapped(sample, label):
     versions, _, _ = sample

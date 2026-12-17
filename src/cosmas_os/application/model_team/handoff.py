@@ -33,7 +33,7 @@ FORBIDDEN_LABEL = re.compile(
     r"\b(?:(?:e|co|counter)[ -]?)?sign(?:s|ed|er|ers|ing|off|ature|atures)?\b"
     r"|\bpass[ -]?(?:word|code|phrase)s?\b"
     r"|\b(?:epcs|pin|mfa|2[ -]?fa|otp|save|submit|send)\b"
-    r"|one[ -]time|multi[ -]factor|two[ -]factor|authenticator|verification[ -]code",
+    r"|one[ -]?time|multi[ -]?factor|two[ -]?factor|authenticator|verification[ -]code",
     re.IGNORECASE,
 )
 CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -85,8 +85,9 @@ class ApprovalPanel:
 
 def _label_forbidden(label: str) -> bool:
     normalized = unicodedata.normalize("NFKC", label).replace("_", " ")
-    separated = " ".join(CAMEL_BOUNDARY.sub(" ", normalized).split())
-    return FORBIDDEN_LABEL.search(separated) is not None
+    plain = " ".join(normalized.split())
+    separated = CAMEL_BOUNDARY.sub(" ", plain)
+    return any(FORBIDDEN_LABEL.search(form) is not None for form in (plain, separated))
 
 
 def _controls(
