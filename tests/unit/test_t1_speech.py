@@ -130,7 +130,7 @@ def test_pairing_votes_are_cited_verified_and_preliminary(visit, votes, valid_na
     assert arms["P1-regions"].evaluation_lines == tuple(payload["parakeet"])
     target = payload["medasr" if expected == "medasr" else "parakeet"]
     assert arms["P3"].evaluation_lines[1] == (
-        "did you bring metformin" if expected == "medasr" else target[1]
+        "Did you bring metformin?" if expected == "medasr" else target[1]
     )
 
 
@@ -154,8 +154,24 @@ def test_reconcile_boosted_terms_individually_and_preserve_context(visit):
         lambda text, _: dict(enumerate(text.split(" | "), 1)), vote, lambda *_: True,
     )
     assert recognizers.phrases == ("ALBUTEROL", "ASPIRIN", "METFORMIN")
-    assert arms["P3"].evaluation_lines[1] == "consider metformin 20 mg"
+    assert arms["P3"].evaluation_lines[1] == "Consider metformin 20 mg"
     assert arms["P2"].evaluation_lines[1] == "Consider metformin 10 mg"
+
+@pytest.mark.parametrize("with_dose_change", [False, True])
+def test_reconcile_preserves_unrelated_decimal_and_punctuation(visit, with_dose_change):
+    turns, proposals, payload = visit
+    payload["boosted"][1] = "Take aspirin 0.5 mg."
+    payload["medasr"][1] = "Take metformin 10 mg." if with_dose_change else "Take metformin 0.5 mg."
+    arms = run_pairing(
+        b"synthetic stand-in", label_roles(turns, lambda _: proposals), FakeRecognizers(payload),
+        [Term("metformin", "drug"), Term("aspirin", "drug"), Term("5 mg", "dose"), Term("10 mg", "dose")],
+        frozenset({"metformin", "aspirin"}), lambda text, _: dict(enumerate(text.split(" | "), 1)),
+        lambda diff, _: Vote(diff.line, diff.term_number, "medasr"), lambda *_: True,
+    )
+    expected = "Take aspirin 0.5 mg." if with_dose_change else "Take metformin 0.5 mg."
+    assert arms["P3"].evaluation_lines[1] == expected
+    assert arms["P3"].parakeet_lines[1] == "Take aspirin 0.5 mg."
+
 
 def test_pairing_refuses_missing_aligned_evidence(visit):
     turns, _, payload = visit
@@ -221,6 +237,9 @@ def test_row_12_and_injected_corpus_scorer():
     assert score_pairing({**evidence, "base_term_error": 0, "arm_term_error": 0}).status == "fail"
     assert score_pairing({**evidence, "base_term_error": 0.15, "arm_term_error": 0.10}).status == "pass"
     assert score_pairing({}).status == "missing"
+    assert score_pairing(evidence, unchanged_words=True).status == "fail"
+    same = {**evidence, "arm_wer": evidence["base_wer"], "arm_term_error": evidence["base_term_error"]}
+    assert score_pairing(same, unchanged_words=True).status == "reported"
     assert score_phone({})[0] == "missing"
     with pytest.raises(ValueError, match="finite"):
         score_phone({"first_text_s": float("nan")})
@@ -242,6 +261,7 @@ BASE = Measurement(0.1, 0.1, 0.1, 1, 10, 1.5)
     ({"missed_speech": 0.08}, "silero"),
     ({"missed_speech": 0.0801}, "webrtc"),
     ({"first_text_s": 0.8}, "silero"),
+    ({"first_text_s": 0.8, "false_speech": 1.0}, "webrtc"),
     ({"first_text_s": 0.801}, "webrtc"),
     ({"note_ready_s": 8}, "silero"),
     ({"peak_gb": 1.2}, "silero"),

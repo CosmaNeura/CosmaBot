@@ -22,7 +22,8 @@ class Measurement:
 def _beats_unflagged(candidate: Measurement, baseline: Measurement) -> bool:
     wer_gain = round(baseline.wer - candidate.wer, 12)
     miss_gain = round(baseline.missed_speech - candidate.missed_speech, 12)
-    if wer_gain <= -0.005 or miss_gain <= -0.02:
+    false_speech_loss = round(candidate.false_speech - baseline.false_speech, 12)
+    if wer_gain <= -0.005 or miss_gain <= -0.02 or false_speech_loss >= 0.02:
         return False
     if wer_gain >= 0.005 or miss_gain >= 0.02:
         return True

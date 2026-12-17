@@ -60,8 +60,8 @@ def score_phone(values: Mapping[str, float]) -> tuple[Status, dict[int, Row]]:
     return status, rows
 
 
-def score_pairing(values: Mapping[str, float]) -> Row:
-    return _measure(
+def score_pairing(values: Mapping[str, float], *, unchanged_words: bool = False) -> Row:
+    row = _measure(
         values,
         ("base_wer", "arm_wer", "base_term_error", "arm_term_error", "der", "der_collar_s",
          "word_attribution_error", "role_error", "arrival_order_role_error"),
@@ -71,6 +71,14 @@ def score_pairing(values: Mapping[str, float]) -> Row:
             and (arm_w <= base_w + 0.005 or isclose(arm_w, base_w + 0.005, rel_tol=1e-12))
         ),
     )
+
+    if unchanged_words and row.status != "missing":
+        same_errors = (
+            row.values["base_wer"] == row.values["arm_wer"]
+            and row.values["base_term_error"] == row.values["arm_term_error"]
+        )
+        return Row("reported" if same_errors else "fail", row.values)
+    return row
 
 
 EditCounts = Callable[[list[str], list[str]], tuple[int, int, int]]

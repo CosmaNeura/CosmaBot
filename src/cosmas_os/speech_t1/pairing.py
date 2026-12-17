@@ -79,7 +79,11 @@ def run_pairing(
     if not lexicon or any(not term.strip() for term in lexicon) or len(lexicon) != len(locked_terms):
         raise ValueError("Locked medical terms must be nonempty and unique")
     alternatives = "|".join(re.escape(text) for text in sorted(lexicon, key=len, reverse=True))
-    pattern = re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)|\w+(?:['’]\w+)*")
+    pattern = re.compile(
+        rf"(?<!\w)(?<!\d[.,])(?:{alternatives})(?!\w)(?![.,]\d)"
+        r"|\d+(?:[.,]\d+)+|\w+(?:['’]\w+)*",
+        re.IGNORECASE,
+    )
     lines = range(1, len(turns) + 1)
     drug_names = frozenset(name.casefold() for name in formulary)
     decisions: dict[Disagreement, Finding] = {}
@@ -99,32 +103,30 @@ def run_pairing(
         return decisions[diff]
 
     def compare_line(line: int, left: str, right: str) -> tuple[list[Finding], str]:
-        left_tokens = pattern.findall(left.casefold())
-        right_tokens = pattern.findall(right.casefold())
+        left_matches = list(pattern.finditer(left))
+        right_matches = list(pattern.finditer(right))
+        left_tokens = [match[0].casefold() for match in left_matches]
+        right_tokens = [match[0].casefold() for match in right_matches]
         findings: list[Finding] = []
-        preview: list[str] = []
+        edits: list[tuple[int, int, str]] = []
         same_context = True
         for tag, a, b, c, d in SequenceMatcher(None, left_tokens, right_tokens, autojunk=False).get_opcodes():
-            before, after = left_tokens[a:b], right_tokens[c:d]
             if tag == "equal":
-                preview.extend(before)
                 continue
-
-            # A differing ordinary word makes this edit ambiguous. Record the term evidence
-            # but keep the entire original line in the score-only projection.
-            same_context &= all(token in lexicon for token in (*before, *after))
-            for old, new in zip_longest(before, after):
-                old_term = lexicon.get(old) if old is not None else None
-                new_term = lexicon.get(new) if new is not None else None
+            # A differing ordinary word makes this edit ambiguous. Keep its term
+            # evidence and preserve the original line in the score-only projection.
+            same_context &= all(token in lexicon for token in (*left_tokens[a:b], *right_tokens[c:d]))
+            for old, new in zip_longest(left_matches[a:b], right_matches[c:d]):
+                old_term = lexicon.get(old[0].casefold()) if old is not None else None
+                new_term = lexicon.get(new[0].casefold()) if new is not None else None
                 if old_term == new_term:
-                    if old is not None:
-                        preview.append(old)
                     continue
                 if old_term and new_term and old_term.kind != new_term.kind:
-                    # An edit can contain both a drug deletion and a dose insertion.
                     changes = ((old_term, None), (None, new_term))
                 else:
                     changes = ((old_term, new_term),)
+                replacement: list[str] = []
+                changed = False
                 for previous, proposed in changes:
                     valid = all(
                         term.text in drug_names
@@ -132,11 +134,28 @@ def run_pairing(
                     )
                     finding = decide(Disagreement(line, len(findings) + 1, left, right, previous, proposed, valid))
                     findings.append(finding)
-                    selected = proposed if finding.choice == "medasr" else previous
-                    if selected is not None:
-                        preview.append(selected.text)
-        changed = any(finding.choice == "medasr" for finding in findings)
-        return findings, " ".join(preview) if same_context and changed else left
+                    if finding.choice == "medasr":
+                        changed = True
+                        if proposed is not None and new is not None:
+                            replacement.append(new[0])
+                    elif previous is not None and old is not None:
+                        replacement.append(old[0])
+                if not changed:
+                    continue
+                if old is not None:
+                    edits.append((old.start(), old.end(), " ".join(replacement)))
+                elif b < len(left_matches):
+                    start = left_matches[b].start()
+                    edits.append((start, start, " ".join(replacement) + " "))
+                else:
+                    start = left_matches[b - 1].end() if b else 0
+                    prefix = " " if start else ""
+                    edits.append((start, start, prefix + " ".join(replacement)))
+        preview = left
+        if same_context:
+            for start, end, replacement_text in reversed(edits):
+                preview = preview[:start] + replacement_text + preview[end:]
+        return findings, preview
 
     def compare(
         left: Mapping[int, str], right: Mapping[int, str]

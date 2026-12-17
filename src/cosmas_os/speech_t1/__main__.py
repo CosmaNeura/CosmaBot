@@ -39,7 +39,10 @@ def main() -> None:
         "races": races,
         "proposed": True,
     }
-    pairing = {arm: asdict(score_pairing(receipt.get("pairing", {}).get(arm, {}))) for arm in PAIRING_ARMS}
+    pairing = {
+        arm: asdict(score_pairing(receipt.get("pairing", {}).get(arm, {}), unchanged_words=arm.startswith("P1-")))
+        for arm in PAIRING_ARMS
+    }
     result["12"] = {
         "status": "missing" if any(row["status"] == "missing" for row in pairing.values()) else "reported",
         "arms": pairing,
