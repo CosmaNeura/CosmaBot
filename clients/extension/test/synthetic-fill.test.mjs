@@ -356,5 +356,8 @@ test('teaching uses consent and persists only the stripped structure; unsupporte
   await nodes.finish.handlers.click({isTrusted: true});
   assert.match(nodes['teaching-status'].textContent, /^Saved recipe/);
   assert(!JSON.stringify(values).includes('Private-looking'));
+  const {recipe} = values.syntheticFillLesson;
+  assert.equal(recipe.screens[0].url_pattern, '/');
+  assert.deepEqual(recipe.actions.map(action => action.target.locator.css), ['input', 'input', 'select', 'select']);
   assert.equal((await lesson.script()).steps.length, 8);
 });

@@ -1,16 +1,19 @@
 import {ingestRecipe} from '../recipes/ingest.mjs';
 import {validateRecipe} from '../recipes/validate.mjs';
-import {FIXTURE_FIELDS, FIXTURE_PATH, validateSteps} from '../executor/fill.mjs';
+import {FIXTURE_FIELDS, validateSteps} from '../executor/fill.mjs';
 
+// Teaching is gated by the packaged fixture. Its recipe only needs a
+// structural screen placeholder and the privacy scrubber's bare HTML tags.
+const recipeScreen = '/';
 const storageKey = 'syntheticFillLesson';
 const targets = Object.freeze({
-  slot_subject: {tag: 'input', css: 'input[type="text"]', kind: 'type', role: 'textbox'},
+  slot_subject: {tag: 'input', css: 'input', kind: 'type', role: 'textbox'},
   slot_category: {tag: 'select', css: 'select', kind: 'select', role: 'combobox'}
 });
 
 export async function compileRecipe(recipe) {
   if (!validateRecipe(recipe).ok || recipe.trigger.kind !== 'show_me_once' ||
-      recipe.screens.length !== 1 || recipe.screens[0].url_pattern !== FIXTURE_PATH) return null;
+      recipe.screens.length !== 1 || recipe.screens[0].url_pattern !== recipeScreen) return null;
   const steps = [];
   for (const action of recipe.actions) {
     const slot = Object.keys(targets).find(key => targets[key].css === action.target.locator.css);
@@ -31,7 +34,7 @@ export async function compileRecipe(recipe) {
 export function recipeFromActions(actions) {
   return {
     trigger: {kind: 'show_me_once', start_screen: 0},
-    screens: [{url_pattern: FIXTURE_PATH, title: '', landmarks: []}],
+    screens: [{url_pattern: recipeScreen, title: '', landmarks: []}],
     actions: actions.map(({slot, kind}) => {
       const {role, tag, css} = targets[slot];
       return {kind, screen: 0, target: {role, name: null, nearest_interactive: {role, name: null, tag},
