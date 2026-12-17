@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run-eval":
         backends: dict[str, ModelArmBackend] | None = None
         if args.provider != "synthetic":
-            backends = {
+            live_backends: dict[str, ModelArmBackend] = {
                 "medgemma-2-e4b": LoopbackHttpModelBackend(
                     model_seat="medgemma-2-e4b",
                     provider=args.provider,
@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
                     base_url=args.base_url,
                 ),
             }
+            backends = live_backends
         report = run_four_arm_eval_matrix(dataset_path=args.dataset, backends_by_seat=backends)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0

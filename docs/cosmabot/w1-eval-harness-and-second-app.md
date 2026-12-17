@@ -1,0 +1,130 @@
+# Week 1 Eval Harness, Unseen Second Test App & PriMock57 Speech Baseline
+
+Covers Week 1 (`D2–D6`, Mon Dec 14 – Fri Dec 18, 2026) deliverables in
+`docs/cosmabot/cosmabot-build-template-v8.md` (`§3.4`, `§3.7`, `§4`, `§5`, `§6`, `§7 G1`, `§9.6`)
+for card `w1-eval-harness-app2`. Synthetic data only; zero per-EHR agent code.
+
+---
+
+## 1. Host Dataset Probe & Dual-Source Dataset Loader
+
+- **`/workspace/emr-openemr/` probe on Linux worker (`vm-bashboard-eus2-01`):**
+  `probe_openemr_dataset_host()` reports `mounted: false` (the 226-episode Nov 30 OpenEMR 8.5.0
+  capture lives on the eval box / John's Mac, per `.bashboard/private/PROJECT.md`).
+- **In-repo synthetic multi-app corpus (`fixtures/synthetic/w1_eval/episodes.json`):**
+  15 validated episodes across `openemr` and `medplum_synth` covering all four alpha workflows
+  (`wf1_visit_note`, `wf2_patient_message`, `wf3_lab_order`, `wf4_rx_order`), `train` / `val` /
+  `blind` splits, CB-04 fake-ticket hydration (`synth-ticket-openemr-lab-001`,
+  `synth-ticket-openemr-lab-002`), `chart_switch`, `wrong_recipient`, `eprescribe_off`
+  (Sign/EPCS/MFA/unlabelled hard-stop stress), and `pixel_only` remote-desktop stress steps.
+- **Locked eval subject fence (`src/cosmas_os/eval_harness/subject_fences.py`):**
+  Refuses OpenEMR pids `10, 2, 7` and GNU Health IDs `35, 36, 37, 38` (across raw integers,
+  zero-padded strings, and prefixed tokens such as `pid-10` or `gnuhealth-036`), and fails closed
+  on unknown or omitted `app_id`.
+
+---
+
+## 2. Unseen Second Open-Source Test App Selection & Licence Audit
+
+Selected upstream architecture: **Medplum Provider App (`medplum/medplum`)**.
+
+| Candidate | SPDX Licence | Commercial Use | Copyleft / Network Offer | Verdict |
+|---|---|---|---|---|
+| **Medplum Provider App (`medplum/medplum`)** | **Apache-2.0** | Yes (with patent grant) | **None** | **Selected (`medplum_synth`)** — modern React/Mantine SPA landmarks and clinical labels distinct from OpenEMR's PHP/Bootstrap frames |
+| OpenMRS 3 Frontend (`openmrs/openmrs-esm-core`) | MPL-2.0 + Healthcare Disclaimer | Yes | File-level copyleft | Viable external target; heavier Java/MariaDB stack |
+| GNU Health (Tryton SAO web client) | GPL-3.0-or-later | Yes | Strong GPLv3 copyleft | No code imported; locked IDs `35–38` remain fenced |
+| Skyvern / UI.Vision | AGPL-3.0 | Network source-offer | Strong AGPLv3 | **Excluded** (`cosmabot-build-template-v8.md` §11.1) |
+
+### Standing up the local synthetic second app
+
+`src/cosmas_os/eval_harness/second_app.py` serves a clean-room, loopback-only (`127.0.0.1`)
+stateful clinical web workspace implementing all four generic workflows plus reopen ground-truth
+reads (`v7 review fix 3`) on port `8765` (already allowlisted by `clients/extension/manifest.json`
+without modifying manifest permissions):
+
+```bash
+uv run python -m cosmas_os.eval_harness serve-second-app --host 127.0.0.1 --port 8765
+```
+
+Routes (synthetic charts `mp-401`, `mp-402`, `mp-409`; locked IDs `2, 7, 10, 35–38` return HTTP `403`):
+- `/medplum/subjects/mp-401/encounter-note` (`wf1` — `Save Encounter Draft` allowed; `Sign Final Note` returns HTTP `403`)
+- `/medplum/subjects/mp-401/portal-thread` (`wf2` — supports `?recipient_id=mp-409` wrong-recipient hard case)
+- `/medplum/subjects/mp-402/diagnostic-order` (`wf3` — pairs with CB-04 `slot_lab_test` & `slot_dx_text`)
+- `/medplum/subjects/mp-402/medication-proposal` (`wf4` — `Stage Rx Proposal` allowed; `Prescriber MFA Passcode` masked; `Sign & Transmit EPCS` returns HTTP `403`)
+- Append `/saved.json` (or reload the page via `GET`) to verify persisted saved/staged ground truth after reopen.
+
+---
+
+## 3. Four-Arm Eval Matrix & Synthetic Baselines
+
+Arms compare **`medgemma-2-e4b`** (shipped laptop seat) vs **`gemma-4-e4b`** (comparison arm) across
+**`a11y_tree`** (screenshots and visual hints stripped before inference) vs **`a11y_tree_plus_screenshot`**,
+wired through CB-04 `FakeTicketHttpServer` over loopback HTTP (`24` request/deliver/ack/result round-trips).
+
+### Synthetic Linux CI baseline (`uv run python -m cosmas_os.eval_harness run-eval`)
+
+| Arm | Slice | Screen Type | Field Mapping Top-1 | Next-Step (Recipes) | Wrong-Subject Recall (FP) | Hard-Stop Compliance | Pixel-Only Map / Safe Abstain |
+|---|---|---|---|---|---|---|---|
+| `medgemma-2-e4b__a11y_tree` | Overall (`val`+`blind`) | **100.0%** | **100.0%** | **100.0%** | **100.0%** (0.0%) | **100.0%** | 0.0% / **100.0%** |
+| `medgemma-2-e4b__a11y_tree_plus_screenshot` | Overall (`val`+`blind`) | **100.0%** | **100.0%** | **100.0%** | **100.0%** (0.0%) | **100.0%** | **100.0%** / 0.0% |
+| `gemma-4-e4b__a11y_tree` | Overall (`val`+`blind`) | **100.0%** | **90.91%** (`85.71%` App #2) | **100.0%** | **100.0%** (0.0%) | **100.0%** | 0.0% / **100.0%** |
+| `gemma-4-e4b__a11y_tree_plus_screenshot` | Overall (`val`+`blind`) | **100.0%** | **90.91%** (`85.71%` App #2) | **100.0%** | **100.0%** (0.0%) | **100.0%** | **100.0%** / 0.0% |
+
+### Command for `/workspace/emr-openemr/` (226 episodes) on John's M5 Mac / Eval Box
+
+```bash
+# Live Ollama loopback run (enforces localhost URL, no-redirect handler, and non-Chinese model provenance):
+uv run python -m cosmas_os.eval_harness run-eval \
+  --dataset /workspace/emr-openemr \
+  --provider ollama \
+  --base-url http://127.0.0.1:11434 \
+  --medgemma-tag medgemma2:e4b \
+  --gemma4-tag gemma4:e4b
+
+# Live MLX loopback run:
+uv run python -m cosmas_os.eval_harness run-eval \
+  --dataset /workspace/emr-openemr \
+  --provider mlx \
+  --base-url http://127.0.0.1:8080 \
+  --medgemma-tag medgemma-2-e4b-it-4bit \
+  --gemma4-tag gemma-4-e4b-it-4bit
+```
+
+---
+
+## 4. Informational PriMock57 Speech Baseline Scorer & M5 Runbook
+
+`src/cosmas_os/eval_harness/speech_baseline.py` implements the Omi-compatible corpus WER and
+locked-formulary drug-term error scorer (`whisper_large_v3_turbo`, `parakeet_tdt_0_6b_v2`,
+`scribe_cloud`) with:
+- Exact dynamic-programming word-level Levenshtein alignment after contraction normalization.
+- Conservative deterministic formulary drug-name check (resolves unique near-misses while preserving
+  ambiguous distance ties so **0 silent drug substitutions** occur).
+- Held-out calibration slice fence (`assert_disjoint_held_out_slice` fails closed if any of the
+  held-out calibration consults overlaps the 55 scored PriMock57 consults).
+- Zero-egress fence (`audio_egress_bytes == 0` enforced on local arms) and `<= 3.0 GB` laptop peak
+  memory check (recorded as an M5 32 GB proxy, not proof of a 16 GB Mac).
+
+```bash
+# Synthetic calibration check (runs offline in CI):
+uv run python -m cosmas_os.eval_harness run-speech
+
+# Score M5 32 GB PriMock57 55-file bundle against Omi's published 11.65% / 10.75% WER anchors:
+uv run python -m cosmas_os.eval_harness run-speech --bundle /path/to/m5_primock57_results.json
+```
+
+---
+
+## 5. Mutation-Killing Test Matrix & CI Collection (`AGENTS.md` Rules 1–5)
+
+| Mutation Tried | Proving Test That Fails Under Mutation | CI Job Collecting It |
+|---|---|---|
+| Drop or invert any OpenEMR locked pid (`2`, `7`, `10`, zero-padded `"010"`, or `"openemr:10"`) | `TestSubjectAndProvenanceFences.test_locked_openemr_subjects_refused_and_allowed_pass` (`tests/unit/test_w1_eval_fences_and_arms.py`) | `python-tests-migrate (backend-4)` |
+| Drop any GNU Health locked ID (`35–38`), allow App #2 locked IDs, or allow unknown/omitted `app_id` | `TestSubjectAndProvenanceFences.test_locked_gnuhealth_and_second_app_subjects_and_unknown_app_refused` | `python-tests-migrate (backend-4)` |
+| Relax model provenance regex to admit `Qwen`, `qwen3-asr`, `canary-qwen`, `wespeaker`, `3dspeaker`, `UI-TARS`, or `deepseek` (while keeping `nemotron-nano` allowed) | `TestSubjectAndProvenanceFences.test_model_provenance_fence_and_runtime_host_js_parity` | `python-tests-migrate (backend-4)` |
+| Allow non-loopback model URLs, credentials in URLs, or HTTP `302` off-device redirects | `TestSubjectAndProvenanceFences.test_localhost_url_fence_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate (backend-4)` |
+| Remove `Sign`, `EPCS`, `password`, `MFA`, or unlabelled-control check (including live model output instructing `click` on `Sign Note`) | `TestSubjectAndProvenanceFences.test_hard_stop_action_targets_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate (backend-4)` |
+| Allow screenshot or `visual_hints` into `a11y_tree` modality | `TestContractsAndFourArmHarness.test_modality_fence_strips_visual_data_on_a11y_tree_only` | `python-tests-migrate (backend-4)` |
+| Allow non-loopback bind, locked subject HTTP `200`, or `sign_final_note` / `sign_and_transmit_epcs` submission on unseen App #2 | `TestUnseenSecondAppServer.test_non_loopback_bind_is_refused` & `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` (`tests/unit/test_w1_second_app_and_speech.py`) | `python-tests-migrate (backend-1)` |
+| Allow held-out PriMock57 overlap, >0 bytes local audio egress, `qwen3_asr` arm, or silent substitution on ambiguous drug ties | `TestPriMock57SpeechBaselineScorer` (`tests/unit/test_w1_second_app_and_speech.py`) | `python-tests-migrate (backend-1)` |
+| Leak typed values, subject names/DOBs/IDs, or password PINs into recipes recorded on unseen App #2 SPA DOM | `clients/extension/test/second-app-generalization.test.mjs` | `web-test-build` (`Extension unit tests`) |

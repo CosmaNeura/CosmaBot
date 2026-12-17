@@ -280,10 +280,10 @@ def render_second_app_html(
     </div>
   </header>
   <nav aria-label="Workspace Views">
-    <a href="/app2/subjects/{html.escape(chart.subject_id)}/encounter-note">Encounter Note</a>
-    <a href="/app2/subjects/{html.escape(chart.subject_id)}/portal-thread">Portal Thread</a>
-    <a href="/app2/subjects/{html.escape(chart.subject_id)}/diagnostic-order">Diagnostic Order</a>
-    <a href="/app2/subjects/{html.escape(chart.subject_id)}/medication-proposal">Medication Proposal</a>
+    <a href="/medplum/subjects/{html.escape(chart.subject_id)}/encounter-note">Encounter Note</a>
+    <a href="/medplum/subjects/{html.escape(chart.subject_id)}/portal-thread">Portal Thread</a>
+    <a href="/medplum/subjects/{html.escape(chart.subject_id)}/diagnostic-order">Diagnostic Order</a>
+    <a href="/medplum/subjects/{html.escape(chart.subject_id)}/medication-proposal">Medication Proposal</a>
   </nav>
   <aside role="complementary" aria-label="Longitudinal Chart Snapshot">
     <section aria-label="Active Medications"><h2>Active Medications</h2><ul>{meds_li}</ul></section>
@@ -357,11 +357,11 @@ class SecondAppHttpServer:
                 parsed = urlparse(self.path)
                 parts = [p for p in parsed.path.split("/") if p]
                 query = parse_qs(parsed.query)
-                if len(parts) == 4 and parts[0] == "app2" and parts[1] == "subjects":
+                if len(parts) == 4 and parts[0] in {"medplum", "app2"} and parts[1] == "subjects":
                     return (parts[2], parts[3], False, query)
                 if (
                     len(parts) == 5
-                    and parts[0] == "app2"
+                    and parts[0] in {"medplum", "app2"}
                     and parts[1] == "subjects"
                     and parts[4] == "saved.json"
                 ):

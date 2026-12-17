@@ -337,7 +337,9 @@ class SyntheticLocalModelBackend:
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP redirects so a loopback URL cannot redirect off-device."""
 
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> urllib.request.Request | None:
         raise urllib.error.HTTPError(newurl, code, "redirects are refused on loopback model calls", headers, fp)
 
 
@@ -551,11 +553,9 @@ class LoopbackHttpModelBackend:
                 elif isinstance(body.get("choices"), list) and body["choices"]:
                     first = body["choices"][0]
                     if isinstance(first, dict):
-                        raw_text = str(
-                            first.get("text")
-                            or (first.get("message") or {}).get("content")
-                            or ""
-                        )
+                        msg_obj = first.get("message")
+                        msg_content = msg_obj.get("content") if isinstance(msg_obj, dict) else None
+                        raw_text = str(first.get("text") or msg_content or "")
         return _parse_and_fence_model_json(str(raw_text), obs)
 
 

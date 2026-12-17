@@ -18,14 +18,14 @@ from cosmas_os.application.ticket_transport.fake_source import (
 from cosmas_os.application.ticket_transport.schema import parse_message as parse_ticket_message
 
 from .arms import (
-    MODALITIES,
-    MODEL_SEATS,
     ModelArmBackend,
     StructuralRecipeMemory,
     SyntheticLocalModelBackend,
     evaluate_single_step,
 )
 from .contracts import (
+    MODALITIES,
+    MODEL_SEATS,
     EvalContractError,
     EvalEpisode,
     EvalStep,
@@ -352,9 +352,12 @@ def run_four_arm_eval_matrix(
 ) -> dict[str, Any]:
     """Execute all 4 Week 1 arms across OpenEMR, unseen App #2, and combined slices."""
     episodes, resolved_source = load_eval_dataset(dataset_path)
-    backends = backends_by_seat or {
+    default_backends: dict[str, ModelArmBackend] = {
         seat: SyntheticLocalModelBackend(seat) for seat in MODEL_SEATS
     }
+    backends: dict[str, ModelArmBackend] = (
+        backends_by_seat if backends_by_seat is not None else default_backends
+    )
     host_probe = probe_openemr_dataset_host()
 
     ticket_source = FakeTicketSource()
