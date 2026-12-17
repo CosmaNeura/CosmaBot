@@ -40,7 +40,8 @@ const NAME_LIKE_RE = /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b/g;
 
 const ROLE_RE = /^[a-z]{1,32}$/;
 const TAG_RE = /^[a-z][a-z0-9-]{0,40}$/;
-const IDENT_RE = /^[a-z][a-z0-9_-]{0,40}$/;
+/** Locators: letters, underscore, hyphen only — no digits (blocks name="pt_998877"). */
+const IDENT_RE = /^[a-z][a-z_-]{0,40}$/;
 const META_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 function dropValueFields(node) {
@@ -126,7 +127,8 @@ function finalWordRunGuard(text) {
 /** Replace patient-looking spans in page text. Default-deny at word level. */
 export function stripPageText(text) {
   if (text == null) return null;
-  const original = String(text);
+  // NFKC first so circled / full-width letters normalize into detectable runs.
+  const original = String(text).normalize('NFKC');
   if (!original.length) return original;
   if (isAllowlistedLabel(original)) return original.replace(/\s+/g, ' ').trim();
 
@@ -144,13 +146,14 @@ export function stripPageText(text) {
   return finalWordRunGuard(out);
 }
 
-const ALLOWED_ATTR_RE = /\[(name|type|role)\s*=\s*["'][a-z][a-z0-9_-]{0,40}["']\s*\]/gi;
+const ALLOWED_ATTR_RE = /\[(name|type|role)\s*=\s*["'][a-z][a-z_-]{0,40}["']\s*\]/gi;
 
 /**
  * Keep only tag names, `>`, `:nth-of-type(n)`, and [name|type|role="ident"].
  * Drop #ids and other attribute selectors. Null if nothing remains.
- * Rejects selectors whose quotes/brackets are not confined to allowed attrs
- * (so `>` inside quoted values cannot fake a combinator).
+ * Rejects selectors whose quotes/brackets/backslashes are not confined to
+ * allowed attrs (so `>` inside quoted values cannot fake a combinator, and
+ * escaped selectors like a#crumb-Patients\>Doe are refused).
  */
 export function sanitizeCssLocator(css) {
   if (css == null) return null;
@@ -163,7 +166,7 @@ export function sanitizeCssLocator(css) {
     savedAttrs.push(match);
     return token;
   });
-  if (/["'\[\]]/.test(withoutAttrs)) return null;
+  if (/["'\[\]\\]/.test(withoutAttrs)) return null;
 
   const segments = withoutAttrs.split(/\s*>\s*/);
   const cleaned = [];

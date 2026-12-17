@@ -7,7 +7,13 @@ export {
   sanitizeTag,
   PLACEHOLDERS,
 } from './strip.mjs';
-export {STATIC_LABEL_ALLOWLIST, isAllowlistedLabel, isAllowlistedWord} from './allowlist.mjs';
+export {
+  STATIC_LABEL_ALLOWLIST,
+  SURNAME_RISK_WORDS,
+  isAllowlistedLabel,
+  isAllowlistedWord,
+  allowlistWordVocab,
+} from './allowlist.mjs';
 export {recipeFromSession} from './from-session.mjs';
 export {urlPatternFromHref, scrubUrlPattern, scrubPathSegment} from './url-pattern.mjs';
 export {createStubEmbedder} from './embedder.mjs';

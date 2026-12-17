@@ -9,6 +9,9 @@ import {
   sanitizeCssLocator,
   PLACEHOLDERS,
   isAllowlistedLabel,
+  isAllowlistedWord,
+  allowlistWordVocab,
+  SURNAME_RISK_WORDS,
   recipeFromSession,
   urlPatternFromHref,
   scrubUrlPattern,
@@ -155,8 +158,8 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.equal(stripPageText('Smith, John'), PLACEHOLDERS.text);
   assert.equal(stripPageText('SMITH, JOHN'), PLACEHOLDERS.text);
   assert.equal(stripPageText('john smith'), PLACEHOLDERS.text);
-  // "for" is in the allowlist vocabulary (fixture sentence); names still collapse to [TEXT].
-  assert.equal(stripPageText('Open chart for Smith, John'), `${PLACEHOLDERS.text} chart for ${PLACEHOLDERS.text}`);
+  // Non-allowlisted words collapse; "chart" stays from the UI label vocab.
+  assert.equal(stripPageText('Open chart for Smith, John'), `${PLACEHOLDERS.text} chart ${PLACEHOLDERS.text}`);
   assert.equal(stripPageText('Patient: Jane'), `Patient: ${PLACEHOLDERS.text}`);
   // Punctuation-glued names: final letter/digit-run guard fails the whole string.
   assert.equal(stripPageText('Patient:Smith'), PLACEHOLDERS.text);
@@ -175,12 +178,30 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.match(stripPageText('12 Invented St'), new RegExp(PLACEHOLDERS.address.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('code 12345'), new RegExp(PLACEHOLDERS.digits.replace(/[[\]]/g, '\\$&')));
   assert.equal(stripPageText('Visit 12'), `Visit ${PLACEHOLDERS.text}`);
+  // NFKC: circled / full-width letters normalize before deny.
+  assert.equal(stripPageText('Ｓｍｉｔｈ'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('Ⓢmith'), PLACEHOLDERS.text);
   assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input[name="q"]');
   assert.equal(sanitizeCssLocator('button#search-btn'), 'button');
   // Disallowed attrs leave quotes/brackets → null (do not split on ">" inside quotes).
   assert.equal(sanitizeCssLocator('div[contenteditable="true"]'), null);
   assert.equal(sanitizeCssLocator('a[aria-label="Chart > John Smith"]'), null);
   assert.equal(sanitizeCssLocator('#only-id'), null);
+  // Backslash escape must refuse (CB-02 carry-forward).
+  assert.equal(sanitizeCssLocator('a#crumb-Patients\\>Doe'), null);
+  // Digits inside allowed [name="…"] values must refuse.
+  assert.equal(sanitizeCssLocator('input[name="pt_998877"]'), null);
+  assert.equal(sanitizeCssLocator('input[name="visit-type"]'), 'input[name="visit-type"]');
+});
+
+test('allowlist vocabulary drops surname-risk words such as Page', () => {
+  const vocab = allowlistWordVocab();
+  for (const word of SURNAME_RISK_WORDS) {
+    assert.equal(isAllowlistedWord(word), false, `${word} must not be allowlisted`);
+    assert.equal(vocab.has(word), false, `${word} must not be in word vocab`);
+  }
+  assert.equal(isAllowlistedWord('page'), false);
+  assert.equal(stripPageText('Page'), PLACEHOLDERS.text);
 });
 
 test('recipeFromSession never copies typed values into the draft', () => {
