@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from .arms import LoopbackHttpModelBackend, ModelArmBackend, SyntheticLocalModelBackend
+from .arms import LoopbackHttpModelBackend, ModelArmBackend
 from .runner import run_four_arm_eval_matrix
 from .second_app import SecondAppHttpServer
 from .speech_baseline import run_speech_baseline_bundle
