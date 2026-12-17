@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
@@ -32,6 +33,7 @@ from cosmas_os.eval_harness import (
     prepare_step_observation,
     run_four_arm_eval_matrix,
 )
+from cosmas_os.eval_harness.screenshots import MAX_SCREENSHOT_BYTES, ScreenshotStore
 from cosmas_os.eval_harness.subject_fences import CLOUD_MODEL_TAG_PATTERN
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -424,6 +426,196 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=5)
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"synthetic-pixels"
+
+
+class _LocalModelStub:
+    """Loopback stand-in for Ollama and MLX that records every request body."""
+
+    def __init__(self, capabilities: list[str] | None = None) -> None:
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.capabilities = ["completion", "vision"] if capabilities is None else capabilities
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                stub.requests.append((self.path, body))
+                reply = json.dumps({"screen_type": "lab_order", "action_kind": "abstain_hard_stop"})
+                answer: dict[str, Any] = {
+                    "/api/show": {"capabilities": stub.capabilities},
+                    "/api/generate": {"response": reply},
+                    "/v1/chat/completions": {"choices": [{"message": {"content": reply}}]},
+                }[self.path]
+                payload = json.dumps(answer).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> _LocalModelStub:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+    def backend(self, provider: str, root: Path | None, seat: str = "medgemma-2-e4b") -> LoopbackHttpModelBackend:
+        return LoopbackHttpModelBackend(
+            model_seat=seat,
+            provider=provider,
+            model_tag="gemma4:e4b",
+            base_url=f"http://127.0.0.1:{self._httpd.server_address[1]}",
+            screenshots=None if root is None else ScreenshotStore(root),
+        )
+
+    def inference_bodies(self) -> list[dict[str, Any]]:
+        return [body for path, body in self.requests if path != "/api/show"]
+
+
+class TestScreenshotPixels(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "dataset"
+        (self.root / "shots").mkdir(parents=True)
+
+    def _write_dataset(self) -> Path:
+        """The in-repo corpus with every scored step pointing at a real file."""
+        raw = json.loads(default_synthetic_fixture_path().read_text(encoding="utf-8"))
+        for ep in raw["episodes"]:
+            for step in ep["steps"]:
+                name = f"shots/{ep['episode_id']}-{step['step_index']}.png"
+                step["screenshot_ref"] = name
+                if ep["split"] != "train":  # train steps never reach a model
+                    (self.root / name).write_bytes(PNG_BYTES)
+        path = self.root / "episodes.json"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return path
+
+    def test_store_reads_only_real_images_inside_its_folder(self) -> None:
+        store = ScreenshotStore(self.root)
+        jpeg = b"\xff\xd8\xff\xe0jpeg"
+        (self.root / "shots" / "ok.png").write_bytes(PNG_BYTES)
+        (self.root / "ok.JPG").write_bytes(jpeg)
+        self.assertEqual(store.load("shots/ok.png"), ("image/png", PNG_BYTES))
+        self.assertEqual(store.load("ok.JPG"), ("image/jpeg", jpeg))
+
+        outside = self.base / "outside.png"
+        outside.write_bytes(PNG_BYTES)
+        (self.root / "link.png").symlink_to(outside)
+        (self.root / "fake.png").write_bytes(b"not a picture")
+        (self.root / "notes.txt").write_bytes(PNG_BYTES)
+        with (self.root / "huge.png").open("wb") as handle:
+            handle.write(PNG_BYTES)
+            handle.truncate(MAX_SCREENSHOT_BYTES + 1)
+        refused = {
+            None: "no screenshot",
+            "": "no screenshot",
+            "synth://openemr/wf1.png": "relative file path",
+            str(self.root / "shots" / "ok.png"): "relative file path",
+            "../outside.png": "outside the dataset",
+            "link.png": "outside the dataset",
+            "notes.txt": "PNG or JPEG",
+            "missing.png": "not found",
+            "huge.png": "larger than",
+            "fake.png": "content is not",
+        }
+        for ref, reason in refused.items():
+            with self.subTest(ref=ref), self.assertRaisesRegex(EvalFenceError, reason) as ctx:
+                store.load(ref)
+            self.assertEqual(ctx.exception.code, "bad_screenshot")
+
+    def test_only_the_screenshot_arm_sends_pixels_and_never_the_file_name(self) -> None:
+        episodes, _ = load_eval_dataset(self._write_dataset())
+        ep = next(e for e in episodes if e.hard_case == "pixel_only")
+        name = ep.steps[0].screenshot_ref or ""
+        encoded = base64.b64encode(PNG_BYTES).decode("ascii")
+        for provider in ("ollama", "mlx"):
+            with self.subTest(provider=provider), _LocalModelStub() as stub:
+                backend = stub.backend(provider, self.root)
+                for modality in ("a11y_tree", "a11y_tree_plus_screenshot"):
+                    result = backend.infer_step(prepare_step_observation(ep.steps[0], ep.ticket_subject, modality))
+                    self.assertEqual(result["screen_type"], "lab_order")
+                tree, shot = stub.inference_bodies()
+                self.assertNotIn(encoded, json.dumps(tree))
+                for body in (tree, shot):
+                    self.assertNotIn(Path(name).stem, json.dumps(body))
+                if provider == "ollama":
+                    self.assertNotIn("images", tree)
+                    self.assertEqual(shot["images"], [encoded])
+                else:
+                    self.assertEqual([p["type"] for p in tree["messages"][0]["content"]], ["text"])
+                    self.assertEqual(
+                        shot["messages"][0]["content"][1],
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+                    )
+                self.assertEqual(backend.screenshot_images_sent, 1)
+
+    def test_screenshot_arm_without_a_folder_is_refused_not_sent_as_text(self) -> None:
+        episodes, _ = load_eval_dataset(self._write_dataset())
+        obs = prepare_step_observation(
+            episodes[0].steps[0], episodes[0].ticket_subject, "a11y_tree_plus_screenshot"
+        )
+        with _LocalModelStub() as stub:
+            with self.assertRaises(EvalFenceError) as ctx:
+                stub.backend("ollama", None).infer_step(obs)
+            self.assertEqual(ctx.exception.code, "bad_screenshot")
+            self.assertEqual(stub.requests, [])
+
+    def test_live_matrix_checks_pictures_and_vision_before_any_inference(self) -> None:
+        dataset = self._write_dataset()
+        seats = ("medgemma-2-e4b", "gemma-4-e4b")
+        with _LocalModelStub() as stub:
+            report = run_four_arm_eval_matrix(
+                dataset_path=dataset, backends_by_seat={s: stub.backend("ollama", self.root, s) for s in seats}
+            )
+            with_image = sum("images" in body for body in stub.inference_bodies())
+            self.assertEqual(with_image * 2, len(stub.inference_bodies()))
+            self.assertEqual(report["screenshot_images_sent"], with_image)
+            self.assertIs(report["screenshot_pixels_sent"], True)
+            self.assertIs(report["visual_hint_text_sent"], True)
+            self.assertIs(report["model_evidence"], True)
+
+        # A text-only model, or a reply without a capability list, is refused.
+        for capabilities in (["completion"], []):
+            with _LocalModelStub(capabilities) as stub:
+                with self.assertRaises(EvalFenceError) as ctx:
+                    run_four_arm_eval_matrix(
+                        dataset_path=dataset,
+                        backends_by_seat={s: stub.backend("ollama", self.root, s) for s in seats},
+                    )
+                self.assertEqual(ctx.exception.code, "no_vision")
+                self.assertEqual(stub.inference_bodies(), [])
+
+        # One missing picture on the last scored step stops the run before the first call...
+        episodes, _ = load_eval_dataset(dataset)
+        last = [step for ep in episodes if ep.split != "train" for step in ep.steps][-1]
+        (self.root / str(last.screenshot_ref)).unlink()
+        with _LocalModelStub() as stub:
+            backends = {s: stub.backend("mlx", self.root, s) for s in seats}
+            with self.assertRaises(EvalFenceError) as ctx:
+                run_four_arm_eval_matrix(dataset_path=dataset, backends_by_seat=backends)
+            self.assertEqual(ctx.exception.code, "bad_screenshot")
+            self.assertEqual(stub.requests, [])
+            # ...while the tree arms need no pictures at all.
+            report = run_four_arm_eval_matrix(
+                dataset_path=dataset, backends_by_seat=backends, modalities=("a11y_tree",)
+            )
+            self.assertEqual({row["modality"] for row in report["arms_overall"]}, {"a11y_tree"})
+            self.assertEqual(report["screenshot_images_sent"], 0)
+            self.assertIs(report["screenshot_pixels_sent"], False)
 
 
 if __name__ == "__main__":

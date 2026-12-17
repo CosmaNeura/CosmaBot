@@ -26,7 +26,9 @@ import time
 from pathlib import Path
 
 from .arms import LoopbackHttpModelBackend, ModelArmBackend
-from .runner import run_four_arm_eval_matrix
+from .contracts import MODALITIES
+from .runner import default_synthetic_fixture_path, run_four_arm_eval_matrix
+from .screenshots import ScreenshotStore
 from .second_app import SecondAppHttpServer
 from .speech_baseline import run_speech_baseline_bundle
 
@@ -46,6 +48,14 @@ def main(argv: list[str] | None = None) -> int:
     eval_p.add_argument("--base-url", type=str, default="http://127.0.0.1:11434", help="Loopback Ollama/MLX URL")
     eval_p.add_argument("--medgemma-tag", type=str, default="medgemma2:e4b", help="Local tag for MedGemma 2 E4B")
     eval_p.add_argument("--gemma4-tag", type=str, default="gemma4:e4b", help="Local tag for Gemma 4 E4B")
+    eval_p.add_argument(
+        "--screenshots-root",
+        type=Path,
+        default=None,
+        help="Folder that screenshot_ref paths are relative to (default: the dataset's folder)",
+    )
+    eval_p.add_argument("--tree-only", action="store_true", help="Skip the two screenshot arms")
+    eval_p.add_argument("--timeout-seconds", type=float, default=120.0, help="Limit for each live model call")
 
     app_p = sub.add_parser("serve-second-app", help="Serve the synthetic Medplum-shaped second test app on loopback")
     app_p.add_argument("--host", type=str, default="127.0.0.1", help="Loopback bind host (127.0.0.1 or localhost)")
@@ -59,22 +69,34 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run-eval":
         backends: dict[str, ModelArmBackend] | None = None
         if args.provider != "synthetic":
+            dataset = args.dataset or default_synthetic_fixture_path()
+            screenshots = ScreenshotStore(
+                args.screenshots_root or (dataset if dataset.is_dir() else dataset.parent)
+            )
             live_backends: dict[str, ModelArmBackend] = {
                 "medgemma-2-e4b": LoopbackHttpModelBackend(
                     model_seat="medgemma-2-e4b",
                     provider=args.provider,
                     model_tag=args.medgemma_tag,
                     base_url=args.base_url,
+                    timeout_seconds=args.timeout_seconds,
+                    screenshots=screenshots,
                 ),
                 "gemma-4-e4b": LoopbackHttpModelBackend(
                     model_seat="gemma-4-e4b",
                     provider=args.provider,
                     model_tag=args.gemma4_tag,
                     base_url=args.base_url,
+                    timeout_seconds=args.timeout_seconds,
+                    screenshots=screenshots,
                 ),
             }
             backends = live_backends
-        report = run_four_arm_eval_matrix(dataset_path=args.dataset, backends_by_seat=backends)
+        report = run_four_arm_eval_matrix(
+            dataset_path=args.dataset,
+            backends_by_seat=backends,
+            modalities=("a11y_tree",) if args.tree_only else MODALITIES,
+        )
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 

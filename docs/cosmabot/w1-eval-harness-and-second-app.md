@@ -89,8 +89,18 @@ Not yet run. Two things to know first:
 - **Dataset shape is unconfirmed.** The loader accepts only this harness's own episode contract
   (`contracts.py`) and refuses anything else. The Nov 30 capture was not readable from this host, so
   it probably needs a small converter before these commands load it.
-- **The screenshot arm does not send the picture yet.** Live prompts carry the screenshot's name and
-  any `visual_hints` text (`screenshot_pixels_sent: false`). Do not read that arm as a vision result.
+- **The screenshot arm sends the real picture.** Each `screenshot_ref` must be a PNG or JPEG path
+  relative to the dataset folder (or `--screenshots-root`), at most 10 MiB. Every scored step is checked
+  before the first model call, and one missing or unreadable picture stops the run. Use `--tree-only` to
+  run just the two tree arms when there are no pictures. The in-repo synthetic corpus has none.
+- **That arm is the picture plus any `visual_hints` text**, so it is not vision alone
+  (`visual_hint_text_sent` in the report says when). The file name is never sent, because names such as
+  `chart-switch.png` give the answer away.
+- **Can the model see?** Ollama is asked first, and a model without the `vision` capability is refused.
+  MLX has no such check: serve a vision model with `mlx_vlm.server`, and confirm by hand that it reads a
+  test picture. Both MLX arms use `/v1/chat/completions`.
+- **Only tested against stand-in servers.** The request formats follow the Ollama and `mlx-vlm` sources;
+  no real model has been run. Each call may take up to `--timeout-seconds` (default 120).
 
 Model tags ending in `:cloud` or `-cloud` are refused, because Ollama forwards those prompts off the
 machine. System proxy settings are ignored for the same reason.
@@ -157,5 +167,8 @@ Shards are assigned by file order, so they move as tests are added. Today the fe
 | Drop the `:cloud` / `-cloud` refusal, or let either live provider skip it; admit `yi:34b` or `glm:latest` | `test_cloud_forwarding_tags_refused_on_both_live_providers` & `test_yi_and_glm_ollama_tags_refused_without_catching_lookalikes` | `python-tests-migrate` (a `backend-*` shard) |
 | Trust the model's claimed control name or an id not on the page; use system proxy settings | `test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate` (a `backend-*` shard) |
 | Score an empty slice as `1.0`, call synthetic scores model evidence, or accept duplicate episode IDs | `test_unmeasured_slices_report_none_and_synthetic_scores_are_not_model_evidence` & `test_duplicate_episode_ids_refused_in_jsonl_and_folder_datasets` | `python-tests-migrate` (a `backend-*` shard) |
+| Skip any screenshot check (missing, `scheme://`, absolute, outside the folder, wrong type, oversized, not an image) | `TestScreenshotPixels.test_store_reads_only_real_images_inside_its_folder` | `python-tests-migrate` (a `backend-*` shard) |
+| Drop the pixels, send them to the tree arm, or put the file name in the prompt | `TestScreenshotPixels.test_only_the_screenshot_arm_sends_pixels_and_never_the_file_name` | `python-tests-migrate` (a `backend-*` shard) |
+| Fall back to text when no folder is set; skip the up-front picture or `vision` check; ignore `--tree-only` modalities | `test_screenshot_arm_without_a_folder_is_refused_not_sent_as_text` & `test_live_matrix_checks_pictures_and_vision_before_any_inference` | `python-tests-migrate` (a `backend-*` shard) |
 | Turn the App #2 action or field allow-list back into a deny-list | `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` & `test_passcode_and_unknown_fields_are_never_stored` | `python-tests-migrate` (a `backend-*` shard) |
 | Pass the drug gate with no drug terms, omit the held-out list, or round `0.9` egress bytes to `0` | `test_no_drug_terms_means_unmeasured_not_passed` & `test_bundle_needs_a_held_out_list_and_exact_egress_numbers` | `python-tests-migrate` (a `backend-*` shard) |

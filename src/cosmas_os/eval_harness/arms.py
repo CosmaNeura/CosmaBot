@@ -12,6 +12,7 @@ and optional visual hints.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -32,6 +33,7 @@ from .contracts import (
     SubjectBanner,
     VisualHint,
 )
+from .screenshots import ScreenshotStore
 from .subject_fences import (
     EvalFenceError,
     assert_action_target_allowed,
@@ -393,7 +395,8 @@ def _build_local_model_prompt(obs: StepObservation) -> str:
             }
         ),
         "a11y_controls": controls_payload,
-        "screenshot_ref": obs.screenshot_ref,
+        # Not the file name: names such as "chart-switch.png" give the answer away.
+        "screenshot_attached": obs.modality == "a11y_tree_plus_screenshot",
         "visual_hints": hints_payload,
         "draft_slots": sorted(obs.draft_slots.keys()),
     }
@@ -492,7 +495,11 @@ def _parse_and_fence_model_json(raw_text: str, obs: StepObservation) -> dict[str
 
 
 class LoopbackHttpModelBackend:
-    """Loopback-only HTTP adapter for Ollama (/api/generate) or MLX (/v1/completions)."""
+    """Loopback-only HTTP adapter for Ollama (/api/generate) or MLX (/v1/chat/completions).
+
+    MLX uses the chat endpoint for both modalities, because that is the only one
+    that takes pictures and the two arms must differ by the picture alone.
+    """
 
     def __init__(
         self,
@@ -501,7 +508,8 @@ class LoopbackHttpModelBackend:
         provider: str,
         model_tag: str,
         base_url: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 120.0,
+        screenshots: ScreenshotStore | None = None,
     ) -> None:
         if model_seat not in MODEL_SEATS:
             raise ValueError(f"unsupported model_seat: {model_seat!r}")
@@ -515,40 +523,77 @@ class LoopbackHttpModelBackend:
         self._model_tag = model_tag
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._screenshots = screenshots
+        self.screenshot_images_sent = 0
         self._opener = build_loopback_opener()
 
     @property
     def model_seat(self) -> str:
         return self._model_seat
 
-    def infer_step(self, obs: StepObservation) -> dict[str, Any]:
+    def _post(self, path: str, payload: dict[str, Any]) -> Any:
         assert_localhost_url(self._base_url)
-        prompt = _build_local_model_prompt(obs)
+        req = urllib.request.Request(
+            f"{self._base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self._opener.open(req, timeout=self._timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _load_screenshot(self, ref: str | None) -> tuple[str, bytes]:
+        if self._screenshots is None:
+            raise EvalFenceError("bad_screenshot", "the live screenshot arm needs a screenshots folder")
+        return self._screenshots.load(ref)
+
+    def check_screenshot_arm(self, steps: list[EvalStep]) -> None:
+        """Refuse up front if any picture is unusable or Ollama says the model cannot see.
+
+        MLX has no such capability report, so there a text-only model is not detected.
+        """
+        for step in steps:
+            self._load_screenshot(step.screenshot_ref)
         if self._provider == "ollama":
-            endpoint = f"{self._base_url}/api/generate"
+            shown = self._post("/api/show", {"model": self._model_tag})
+            capabilities = shown.get("capabilities") if isinstance(shown, dict) else None
+            if not isinstance(capabilities, list) or "vision" not in capabilities:
+                raise EvalFenceError("no_vision", f"Ollama does not report vision for {self._model_tag!r}")
+
+    def infer_step(self, obs: StepObservation) -> dict[str, Any]:
+        prompt = _build_local_model_prompt(obs)
+        image = (
+            self._load_screenshot(obs.screenshot_ref)
+            if obs.modality == "a11y_tree_plus_screenshot"
+            else None
+        )
+        encoded = base64.b64encode(image[1]).decode("ascii") if image else ""
+        if self._provider == "ollama":
+            path = "/api/generate"
             payload: dict[str, Any] = {
                 "model": self._model_tag,
                 "prompt": prompt,
                 "stream": False,
                 "format": "json",
             }
+            if image:
+                payload["images"] = [encoded]
         else:
-            endpoint = f"{self._base_url}/v1/completions"
+            path = "/v1/chat/completions"
+            content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            if image:
+                url = f"data:{image[0]};base64,{encoded}"
+                content.append({"type": "image_url", "image_url": {"url": url}})
             payload = {
                 "model": self._model_tag,
-                "prompt": prompt,
+                "messages": [{"role": "user", "content": content}],
                 "max_tokens": 256,
                 "stream": False,
             }
 
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with self._opener.open(req, timeout=self._timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        body = self._post(path, payload)
+        if image:
+            self.screenshot_images_sent += 1
 
         if self._provider == "ollama":
             raw_text = body.get("response", "") if isinstance(body, dict) else ""

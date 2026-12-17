@@ -18,6 +18,7 @@ from cosmas_os.application.ticket_transport.fake_source import (
 from cosmas_os.application.ticket_transport.schema import parse_message as parse_ticket_message
 
 from .arms import (
+    LoopbackHttpModelBackend,
     ModelArmBackend,
     StructuralRecipeMemory,
     SyntheticLocalModelBackend,
@@ -35,6 +36,7 @@ from .contracts import (
 )
 
 DEFAULT_OPENEMR_HOST_DIR = Path("/workspace/emr-openemr")
+SCORED_SPLITS = frozenset({"val", "blind"})
 
 
 def default_synthetic_fixture_path() -> Path:
@@ -219,7 +221,7 @@ def score_arm(
     modality: str,
     ticket_base_url: str,
     app_filter: str = "all",
-    eval_splits: frozenset[str] = frozenset({"val", "blind"}),
+    eval_splits: frozenset[str] = SCORED_SPLITS,
 ) -> ArmMetrics:
     """Train structural recipes on 'train' and score one (model_seat, modality) arm."""
     recipe_memory = StructuralRecipeMemory()
@@ -357,8 +359,9 @@ def run_four_arm_eval_matrix(
     *,
     dataset_path: Path | None = None,
     backends_by_seat: dict[str, ModelArmBackend] | None = None,
+    modalities: tuple[str, ...] = MODALITIES,
 ) -> dict[str, Any]:
-    """Execute all 4 Week 1 arms across OpenEMR, unseen App #2, and combined slices."""
+    """Execute the Week 1 arms (all 4 by default) across OpenEMR, unseen App #2, and combined slices."""
     episodes, resolved_source = load_eval_dataset(dataset_path)
     default_backends: dict[str, ModelArmBackend] = {
         seat: SyntheticLocalModelBackend(seat) for seat in MODEL_SEATS
@@ -368,6 +371,12 @@ def run_four_arm_eval_matrix(
     )
     host_probe = probe_openemr_dataset_host()
 
+    live = [b for b in backends.values() if isinstance(b, LoopbackHttpModelBackend)]
+    scored_steps = [step for ep in episodes if ep.split in SCORED_SPLITS for step in ep.steps]
+    if "a11y_tree_plus_screenshot" in modalities:
+        for live_backend in live:
+            live_backend.check_screenshot_arm(scored_steps)
+
     ticket_source = FakeTicketSource()
     arm_rows: list[dict[str, Any]] = []
     per_app_rows: dict[str, list[dict[str, Any]]] = {"openemr": [], "medplum_synth": []}
@@ -375,7 +384,7 @@ def run_four_arm_eval_matrix(
     with FakeTicketHttpServer(source=ticket_source, host="127.0.0.1", port=0) as ticket_srv:
         for seat in MODEL_SEATS:
             backend = backends[seat]
-            for modality in MODALITIES:
+            for modality in modalities:
                 overall = score_arm(
                     episodes,
                     backend=backend,
@@ -394,13 +403,16 @@ def run_four_arm_eval_matrix(
                     )
                     per_app_rows[app_id].append(app_metrics.__dict__)
 
+    images_sent = sum(b.screenshot_images_sent for b in live)
     synthetic = all(isinstance(b, SyntheticLocalModelBackend) for b in backends.values())
     return {
         "dataset_source": resolved_source,
         # The synthetic backend is a keyword stand-in, so its scores say nothing about a model.
         "model_evidence": not synthetic,
-        # Live prompts carry visual-hint text and the screenshot's name, not its pixels.
-        "screenshot_pixels_sent": False,
+        "screenshot_images_sent": images_sent,
+        "screenshot_pixels_sent": images_sent > 0,
+        # Hint labels sit beside the picture in the prompt, so that arm is not vision alone.
+        "visual_hint_text_sent": images_sent > 0 and any(step.visual_hints for step in scored_steps),
         "total_episodes_loaded": len(episodes),
         "openemr_host_probe": host_probe,
         "fake_ticket_acks_recorded": len(ticket_source.recorded_acks()),
