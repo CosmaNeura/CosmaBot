@@ -1,5 +1,15 @@
 /** Minimal DOM tree for unit tests (no browser, no PHI). */
 
+const VOID = new Set([
+  'AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META', 'PARAM', 'SOURCE', 'TRACK', 'WBR',
+]);
+
+const BLOCK = new Set([
+  'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DIV', 'DL', 'FIELDSET', 'FIGCAPTION', 'FIGURE',
+  'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV',
+  'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL',
+]);
+
 export function createElement(tag, attrs = {}, children = []) {
   const node = {
     tagName: String(tag).toUpperCase(),
@@ -20,6 +30,8 @@ export function createElement(tag, attrs = {}, children = []) {
     title: attrs.title,
     placeholder: attrs.placeholder,
     id: attrs.id,
+    className: attrs.class || attrs.className || '',
+    selectedIndex: 0,
     onclick: typeof attrs.onclick === 'function' ? attrs.onclick : null,
     innerText: '',
     textContent: '',
@@ -29,7 +41,13 @@ export function createElement(tag, attrs = {}, children = []) {
       return value === true || value === '' ? '' : String(value);
     },
     hasAttribute(name) { return name in this.attributes; },
-    setAttribute(name, value) { this.attributes[name] = value; },
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+      if (name === 'id') this.id = value;
+      if (name === 'class') this.className = value;
+      if (name === 'value') this.value = value;
+      if (name === 'type') this.type = value;
+    },
     closest(selector) {
       let current = this;
       while (current) {
@@ -40,13 +58,20 @@ export function createElement(tag, attrs = {}, children = []) {
     },
     matches(selector) { return matches(this, selector); },
     querySelector(selector) {
-      const all = [];
-      walk(this, n => { if (matches(n, selector)) all.push(n); });
+      const all = this.querySelectorAll(selector);
       return all[0] || null;
     },
     querySelectorAll(selector) {
+      const parts = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
       const all = [];
-      walk(this, n => { if (n !== this && matches(n, selector)) all.push(n); });
+      const seen = new Set();
+      walk(this, (n) => {
+        if (n === this) return;
+        if (parts.some((part) => matches(n, part)) && !seen.has(n)) {
+          seen.add(n);
+          all.push(n);
+        }
+      });
       return all;
     },
     getBoundingClientRect() { return {left: 0, top: 0, width: 10, height: 10}; },
@@ -55,66 +80,280 @@ export function createElement(tag, attrs = {}, children = []) {
   for (const key of [
     'href', 'role', 'aria-label', 'aria-labelledby', 'aria-expanded', 'aria-selected',
     'aria-pressed', 'aria-checked', 'aria-disabled', 'aria-required', 'aria-readonly',
-    'name', 'alt', 'for', 'id', 'type', 'value', 'title', 'placeholder',
+    'aria-modal', 'name', 'alt', 'for', 'id', 'type', 'value', 'title', 'placeholder',
+    'class', 'className', 'data-pid', 'data-patient-name', 'data-patient-pid',
+    'data-updated-at', 'data-note-body', 'data-note-date', 'data-chart-banner',
+    'data-validation-error', 'datetime', 'open', 'hidden',
   ]) {
-    if (attrs[key] != null) node.attributes[key] = attrs[key];
+    if (attrs[key] != null) node.attributes[key === 'className' ? 'class' : key] = attrs[key];
+  }
+  if (attrs.class || attrs.className) {
+    node.className = attrs.class || attrs.className;
+    node.attributes.class = node.className;
   }
 
   for (const child of children) {
-    if (typeof child === 'string') {
-      node.innerText += child;
-      node.textContent += child;
+    appendChild(node, child);
+  }
+  refreshText(node);
+  return node;
+}
+
+function appendChild(node, child) {
+  if (typeof child === 'string') {
+    node.children.push({nodeType: 3, textContent: child, parentElement: node, parentNode: node});
+    return;
+  }
+  child.parentElement = node;
+  child.parentNode = node;
+  node.children.push(child);
+}
+
+function refreshText(node) {
+  let text = '';
+  let rich = '';
+  for (const child of node.children || []) {
+    if (child.nodeType === 3) {
+      text += child.textContent || '';
+      rich += child.textContent || '';
       continue;
     }
-    child.parentElement = node;
-    child.parentNode = node;
-    node.children.push(child);
-    node.innerText += child.innerText || '';
-    node.textContent += child.textContent || child.innerText || '';
+    refreshText(child);
+    const piece = child.innerText || '';
+    text += piece;
+    if (BLOCK.has(child.tagName) && rich && !rich.endsWith('\n')) rich += '\n';
+    rich += piece;
+    if (BLOCK.has(child.tagName)) rich += '\n';
   }
-  return node;
+  node.textContent = text;
+  node.innerText = rich.replace(/\n+/g, '\n').trim();
 }
 
 function walk(node, visit) {
   visit(node);
-  for (const child of node.children || []) walk(child, visit);
+  for (const child of node.children || []) {
+    if (child.nodeType === 1) walk(child, visit);
+  }
 }
 
 function matches(node, selector) {
   if (!node || node.nodeType !== 1) return false;
-  if (selector.startsWith('#')) return node.id === selector.slice(1) || node.getAttribute('id') === selector.slice(1);
-  if (selector.startsWith('[role=')) {
-    const role = selector.slice(6, -1).replace(/"/g, '');
-    return node.getAttribute('role') === role;
-  }
-  if (selector.includes('[')) {
-    const m = selector.match(/^([a-z0-9]*)\[([^\]]+)\]$/i);
-    if (m) {
-      const tag = m[1];
-      const attr = m[2];
-      if (tag && node.tagName !== tag.toUpperCase()) return false;
-      if (attr.includes('=')) {
-        const [name, raw] = attr.split('=');
-        return node.getAttribute(name) === raw.replace(/^["']|["']$/g, '');
+  const sel = String(selector).trim();
+  if (!sel) return false;
+
+  // Simple descendant: "table tr" — last compound must match node; an ancestor matches the prefix.
+  if (/\s+/.test(sel) && !sel.includes('[')) {
+    const parts = sel.split(/\s+/);
+    if (!matches(node, parts[parts.length - 1])) return false;
+    let current = node.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      let found = false;
+      while (current) {
+        if (matches(current, parts[i])) { found = true; break; }
+        current = current.parentElement;
       }
-      return node.hasAttribute(attr);
+      if (!found) return false;
+      current = current.parentElement;
     }
+    return true;
   }
-  return node.tagName === selector.toUpperCase();
+
+  return matchesCompound(node, sel);
+}
+
+function matchesCompound(node, selector) {
+  let rest = selector;
+
+  const attrRe = /\[([^\]]+)\]/g;
+  const attrs = [];
+  rest = rest.replace(attrRe, (_, body) => {
+    attrs.push(body);
+    return '';
+  });
+
+  let tag = null;
+  const tagMatch = rest.match(/^([a-z][a-z0-9-]*)/i);
+  if (tagMatch) {
+    tag = tagMatch[1].toUpperCase();
+    rest = rest.slice(tagMatch[1].length);
+  }
+
+  const ids = [];
+  const classes = [];
+  const tokenRe = /([#.])([a-zA-Z0-9_-]+)/g;
+  let token;
+  while ((token = tokenRe.exec(rest)) !== null) {
+    if (token[1] === '#') ids.push(token[2]);
+    else classes.push(token[2]);
+  }
+  if (tag && node.tagName !== tag) return false;
+  for (const id of ids) {
+    if ((node.id || node.getAttribute('id')) !== id) return false;
+  }
+  const className = node.className || node.getAttribute('class') || '';
+  const classSet = new Set(String(className).split(/\s+/).filter(Boolean));
+  for (const cls of classes) {
+    if (!classSet.has(cls)) return false;
+  }
+  for (const attr of attrs) {
+    if (!matchesAttr(node, attr)) return false;
+  }
+  // Bare ".class" / "#id" / "[attr]" with no tag is fine.
+  if (!tag && ids.length === 0 && classes.length === 0 && attrs.length === 0) {
+    return node.tagName === selector.toUpperCase();
+  }
+  return true;
+}
+
+function matchesAttr(node, body) {
+  if (body.includes('=')) {
+    const eq = body.indexOf('=');
+    const name = body.slice(0, eq).trim();
+    let raw = body.slice(eq + 1).trim();
+    raw = raw.replace(/^["']|["']$/g, '');
+    return node.getAttribute(name) === raw;
+  }
+  return node.hasAttribute(body.trim());
 }
 
 export function mountDocument(root) {
   const elements = new Map();
+  let body = root;
+  if (root.tagName === 'HTML') {
+    body = root.children.find((c) => c.tagName === 'BODY') || root;
+  }
   const doc = {
-    documentElement: root,
-    body: root.tagName === 'BODY' ? root : root,
+    documentElement: root.tagName === 'HTML' ? root : root,
+    body,
     getElementById(id) { return elements.get(id) || null; },
-    querySelector(selector) { return root.querySelector(selector); },
-    querySelectorAll(selector) { return root.querySelectorAll(selector); },
+    querySelector(selector) {
+      if (root.matches?.(selector)) return root;
+      return root.querySelector(selector);
+    },
+    querySelectorAll(selector) {
+      const all = [];
+      if (root.matches?.(selector)) all.push(root);
+      all.push(...root.querySelectorAll(selector));
+      return all;
+    },
   };
-  walk(root, n => {
+  walk(root, (n) => {
     if (n.id) elements.set(n.id, n);
     n.ownerDocument = doc;
   });
   return doc;
+}
+
+/**
+ * Parse a static HTML fixture into the DOM mock.
+ * Supports the OpenEMR-like card/table markup used by chart-reader tests.
+ */
+export function parseHtml(html) {
+  const source = String(html).replace(/<!doctype[^>]*>/i, '').trim();
+  const root = parseFragment(source);
+  let docRoot = root;
+  if (root.tagName !== 'HTML') {
+    const htmlEl = createElement('html', {}, []);
+    const body = createElement('body', {}, []);
+    // Re-parent: parseFragment may return a single top node or a synthetic fragment.
+    if (root.tagName === '#FRAGMENT') {
+      for (const child of root.children.slice()) {
+        child.parentElement = body;
+        child.parentNode = body;
+        body.children.push(child);
+      }
+    } else {
+      root.parentElement = body;
+      root.parentNode = body;
+      body.children.push(root);
+    }
+    refreshText(body);
+    body.parentElement = htmlEl;
+    body.parentNode = htmlEl;
+    htmlEl.children.push(body);
+    refreshText(htmlEl);
+    docRoot = htmlEl;
+  }
+  return mountDocument(docRoot);
+}
+
+function parseFragment(html) {
+  const fragment = createElement('#fragment', {}, []);
+  fragment.tagName = '#FRAGMENT';
+  const stack = [fragment];
+  let i = 0;
+  const s = html;
+
+  while (i < s.length) {
+    if (s[i] === '<') {
+      if (s.startsWith('<!--', i)) {
+        const end = s.indexOf('-->', i + 4);
+        i = end === -1 ? s.length : end + 3;
+        continue;
+      }
+      const close = s.indexOf('>', i + 1);
+      if (close === -1) break;
+      const raw = s.slice(i + 1, close).trim();
+      i = close + 1;
+      if (raw.startsWith('/')) {
+        const tag = raw.slice(1).trim().toLowerCase();
+        while (stack.length > 1) {
+          const top = stack.pop();
+          refreshText(top);
+          if (top.tagName === tag.toUpperCase()) break;
+        }
+        continue;
+      }
+      const selfClosing = raw.endsWith('/');
+      const cleaned = selfClosing ? raw.slice(0, -1).trim() : raw;
+      const parsed = parseOpenTag(cleaned);
+      const el = createElement(parsed.tag, parsed.attrs, []);
+      const parent = stack[stack.length - 1];
+      el.parentElement = parent;
+      el.parentNode = parent;
+      parent.children.push(el);
+      if (!selfClosing && !VOID.has(el.tagName)) stack.push(el);
+      else refreshText(el);
+      continue;
+    }
+    const next = s.indexOf('<', i);
+    const text = s.slice(i, next === -1 ? s.length : next);
+    i = next === -1 ? s.length : next;
+    if (text) {
+      const parent = stack[stack.length - 1];
+      appendChild(parent, decodeEntities(text));
+    }
+  }
+  while (stack.length > 1) refreshText(stack.pop());
+  refreshText(fragment);
+  if (fragment.children.length === 1 && fragment.children[0].nodeType === 1) {
+    return fragment.children[0];
+  }
+  return fragment;
+}
+
+function parseOpenTag(raw) {
+  const m = raw.match(/^([a-zA-Z][a-zA-Z0-9-]*)\s*(.*)$/);
+  if (!m) return {tag: 'div', attrs: {}};
+  const tag = m[1];
+  const attrs = {};
+  const attrRe = /([:@a-zA-Z_data][a-zA-Z0-9:_-]*)\s*(=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  const rest = m[2] || '';
+  while ((match = attrRe.exec(rest)) !== null) {
+    const name = match[1];
+    const value = match[3] ?? match[4] ?? match[5] ?? '';
+    attrs[name] = value;
+  }
+  return {tag, attrs};
+}
+
+function decodeEntities(text) {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ');
 }
