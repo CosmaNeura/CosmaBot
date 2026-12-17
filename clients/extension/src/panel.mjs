@@ -1,3 +1,4 @@
+import {attachApprovalPanel} from './approval/panel.mjs';
 import {renderResult} from './panel-view.mjs';
 let revision = 0;
 async function send(message) {
@@ -21,4 +22,5 @@ document.querySelector('#copy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(document.querySelector('#prep').textContent); }
   catch { document.querySelector('#status').textContent = 'Copy unavailable. Select the prep text to copy it.'; }
 });
+attachApprovalPanel(document, message => chrome.runtime.sendMessage(message));
 void send({type: 'connect'});
