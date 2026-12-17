@@ -1,7 +1,5 @@
 """Synthetic control mapping and receipt proof over the existing F-8 ledger."""
 
-import re
-import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
@@ -29,14 +27,12 @@ from cosmas_os.ports.ehr_reads import PrivateItem
 
 from .pipeline import Dose, DraftVersions, Run, candidate_binding
 
-FORBIDDEN_LABEL = re.compile(
-    r"\b(?:(?:e|co|counter)[ -]?)?sign(?:s|ed|er|ers|ing|off|ature|atures)?\b"
-    r"|\bpass[ -]?(?:word|code|phrase)s?\b"
-    r"|\b(?:epcs|pin|mfa|2[ -]?fa|otp|save|submit|send)\b"
-    r"|one[ -]?time|multi[ -]?factor|two[ -]?factor|authenticator|verification[ -]code",
-    re.IGNORECASE,
-)
-CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+# Only the synthetic clinical form controls are supported by this proof.
+# The caller's slot mapping may narrow these labels, but cannot extend them.
+FILL_LABELS = frozenset({
+    "Assessment", "Clinical concern", "Patient-reported history", "Follow-up",
+    "Visit summary", "Plan", "Medication instructions", "Assigned clinic", "Design notes",
+})
 FILL_ROLES = frozenset({"textbox", "textarea"})
 
 
@@ -83,13 +79,6 @@ class ApprovalPanel:
     encounter: EncounterIdentity
 
 
-def _label_forbidden(label: str) -> bool:
-    normalized = unicodedata.normalize("NFKC", label).replace("_", " ")
-    plain = " ".join(normalized.split())
-    separated = CAMEL_BOUNDARY.sub(" ", plain)
-    return any(FORBIDDEN_LABEL.search(form) is not None for form in (plain, separated))
-
-
 def _controls(
     screen: Screen, field_slots: set[str], allowed: Mapping[str, Control],
 ) -> dict[str, Control]:
@@ -102,8 +91,7 @@ def _controls(
         and control.slot.startswith("slot_")
         and control.control_id.strip()
         and control.role in FILL_ROLES
-        and control.label.strip()
-        and not _label_forbidden(control.label)
+        and control.label in FILL_LABELS
         and control.action == "fill"
         and allowed.get(control.slot) == control
     }

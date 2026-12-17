@@ -43,8 +43,11 @@ WHEN = datetime(2026, 12, 17, 15, tzinfo=UTC)
 ENCOUNTER = EncounterIdentity("synth-encounter", "2201", "1101")
 GOOD = Candidate("text", "Invented screening", (1,))
 CONTROLS = {
-    f"slot_{kind}": Control(f"slot_{kind}", f"ctrl-{kind}", "textbox", f"Synthetic {kind} field")
-    for kind in ("ok", "ethics", "speaker", "unresolved", "missing", "rejected")
+    f"slot_{kind}": Control(f"slot_{kind}", f"ctrl-{kind}", "textbox", label)
+    for kind, label in (
+        ("ok", "Assessment"), ("ethics", "Clinical concern"), ("speaker", "Patient-reported history"),
+        ("unresolved", "Follow-up"), ("missing", "Visit summary"), ("rejected", "Plan"),
+    )
 }
 SCREEN = Screen("2201", "1101", "synthetic", tuple(CONTROLS.values()))
 SLOTS = {key.removeprefix("slot_"): key for key in CONTROLS}
@@ -184,6 +187,8 @@ def test_accepted_result_exact_binding(sample, change):
     "eSignature", "Cosign", "2FA code", "Authenticator code", "Verification code", "PIN", "mfa_code",
     "eSign", "Signed by", "Cosigner", "Countersign", "Passphrase", "userPassword", "userPINCode",
     "ePCS", "ePCS token", "Multifactor authentication code", "twofactor code", "onetime password",
+    "2-factor code", "2 factor authentication", "Authentication code", "2-step code", "E-PCS",
+    "Two‑factor code", "Unrecognized synthetic widget",
 ])
 def test_forbidden_or_unlabelled_control_is_refused_even_if_mapped(sample, label):
     versions, _, _ = sample
