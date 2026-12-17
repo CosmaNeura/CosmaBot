@@ -9,7 +9,7 @@ const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.met
 if (config.issuer) manifest.content_security_policy.extension_pages =
   manifest.content_security_policy.extension_pages.replace('; base-uri', ` ${config.issuer}; base-uri`);
 await mkdir(new URL('./dist/', import.meta.url), {recursive: true});
-const application = await build({absWorkingDir: import.meta.dirname, entryPoints: ['src/worker.mjs', 'src/panel.mjs'],
+const application = await build({absWorkingDir: import.meta.dirname, entryPoints: {worker: 'src/worker.mjs', panel: 'src/panel.mjs', 'fill-fixture': 'src/executor/fixture.mjs'},
   outdir: 'dist', bundle: true, platform: 'browser', format: 'esm', target: 'chrome120',
   minify: true, sourcemap: false, metafile: true, define: {'__CLERK_CONFIG__': JSON.stringify(config), 'process.env.NODE_ENV': '"production"'}});
 const content = await build({absWorkingDir: import.meta.dirname, entryPoints: ['src/content.mjs'],
@@ -21,6 +21,6 @@ for (const result of [application, content])
 await writeFile(new URL('./dist/bundle-audit.json', import.meta.url), JSON.stringify({
   bundled: true, externalImports: [], inputs: Object.keys(application.metafile.inputs)
 }, null, 2) + '\n');
-for (const file of ['panel.html', 'panel.css']) await copyFile(new URL(`./${file}`, import.meta.url), new URL(`./dist/${file}`, import.meta.url));
+for (const file of ['panel.html', 'panel.css', 'fill-fixture.html']) await copyFile(new URL(`./${file}`, import.meta.url), new URL(`./dist/${file}`, import.meta.url));
 await writeFile(new URL('./dist/manifest.json', import.meta.url), JSON.stringify(manifest, null, 2) + '\n');
 console.log(config.publishableKey ? 'Built local development proof' : 'Built unconfigured inspection artifact (sign-in disabled)');

@@ -1,7 +1,7 @@
 const messages = {
   available: 'Open the invented form to prepare a fill.',
   ready: 'Review the proposed fill.',
-  opening: 'Opening the synthetic fixture…',
+  fixture_open: 'Use the invented form to teach a recipe, or prepare a fill.',
   succeeded: 'Fields filled. Review them in the fixture.',
   failed: 'Nothing was filled. Check the fixture before retrying.',
   unknown: 'Fill interrupted. Review the fixture before continuing.',
@@ -45,7 +45,8 @@ export function attachApprovalPanel(document, send) {
       row.append(label, diff, source);
       fields.append(row);
     }
-    actions.open.hidden = !['available', 'refused', 'rejected', 'manual', 'succeeded', 'paused'].includes(response?.state);
+    actions.open.hidden = !['available', 'fixture_open', 'refused', 'rejected', 'manual', 'succeeded', 'paused'].includes(response?.state);
+    actions.open.textContent = response?.state === 'fixture_open' ? 'Prepare fill' : 'Open invented form';
     actions.approve.hidden = actions.edit.hidden = actions.reject.hidden = response?.state !== 'ready';
     actions.retry.hidden = response?.state !== 'failed';
     actions.save.hidden = true;
@@ -95,5 +96,5 @@ export function attachApprovalPanel(document, send) {
       void request(action, binding);
     });
   }
-  void request('probe');
+  return () => request('probe');
 }

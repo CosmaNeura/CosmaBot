@@ -6,7 +6,10 @@ async function send(message) {
   renderResult(document, {state: 'sign_in_required'}); // Immediately clear prior prep, including on failure.
   try {
     const response = await chrome.runtime.sendMessage(message);
-    if (revision === current) renderResult(document, response);
+    if (revision === current) {
+      renderResult(document, response);
+      if (['connect', 'sign-in', 'sign-out'].includes(message.type)) void refreshApproval();
+    }
   } catch { if (revision === current) renderResult(document, {state: 'box_unavailable'}); }
 }
 document.querySelector('#signin').addEventListener('submit', event => {
@@ -22,5 +25,5 @@ document.querySelector('#copy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(document.querySelector('#prep').textContent); }
   catch { document.querySelector('#status').textContent = 'Copy unavailable. Select the prep text to copy it.'; }
 });
-attachApprovalPanel(document, message => chrome.runtime.sendMessage(message));
+const refreshApproval = attachApprovalPanel(document, message => chrome.runtime.sendMessage(message));
 void send({type: 'connect'});

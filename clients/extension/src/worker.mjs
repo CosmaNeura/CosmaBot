@@ -1,6 +1,7 @@
 import {createClerkClient} from '@clerk/chrome-extension/client';
 import profile from '../local-profile.json' with {type: 'json'};
-import {handleMessage} from './worker-core.mjs';
+import {boxCall, handleMessage, panelSender} from './worker-core.mjs';
+import {createFillWorker} from './approval/worker.mjs';
 import {openMacRawSession} from './recorder/raw-port.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
 
@@ -28,13 +29,30 @@ async function readFixture() {
   try { return await chrome.tabs.sendMessage(tab.id, {type: 'read-screen'}); } catch { return null; }
 }
 
+const fill = createFillWorker({
+  extensionOrigin: profile.extensionOrigin, extensionId: profile.extensionId,
+  allowedPanel: panelSender, tabs: chrome.tabs, storage: chrome.storage.session,
+  api: async (path, body) => {
+    const response = await boxCall(getClerk, fetch, path, body);
+    return response.state === 'connected' ? response.result : null;
+  }
+});
+chrome.runtime.onConnect.addListener(fill.connect);
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.watch === true) {
     platform.then(() => watch.ingest(message, sender)).then(result => reply(result ?? {state: 'request_refused'}),
       () => reply({state: 'needs_consent', custodyUnavailable: true}));
     return true;
   }
-  handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture}).then(reply, () => reply({state: 'request_refused'}));
+  if (message?.type === 'synthetic-fill') {
+    fill.request(message, sender).then(reply, () => reply({state: 'refused'}));
+    return true;
+  }
+  const handle = async () => {
+    if (message?.type === 'sign-out' && panelSender(sender)) await fill.request({action: 'pause'}, sender);
+    return handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture});
+  };
+  handle().then(reply, () => reply({state: 'request_refused'}));
   return true;
 });
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true}).catch(() => {});

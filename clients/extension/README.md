@@ -178,3 +178,9 @@ on this Mac. Implementation follows the supplied 17 Nov test prompt; comparison
 against Fable's Challenge item 1 and PLAN packet remains unverified. Fable's
 review of the final head remains outstanding. No cross-task contact is made by
 this implementation.
+
+## Synthetic fill and Show me once
+
+For an empty dedicated extension proof database, use `uv run python clients/extension/run-local.py --init --fill` with the local development profile described above. Run the launcher with `--fill` to enable the synthetic F-8 API. In the built extension, sign in with the development account and open the invented form from the side panel. Use **Prepare fill** to review the proposal. The fixture has no save or submit actions.
+
+To teach a recipe, click **Watch me** in the invented form, change the subject and category, then click **Save demonstration**. The extension stores the structure locally and uses the current F-8 draft values when running the recipe. The side panel's **Approve fill** runs the approved field changes after the fixture passes its dry run. **Take over** stops the attempt and leaves the form available for manual editing. **Stop fill for this session** locks out new attempts for the rest of the extension session.
