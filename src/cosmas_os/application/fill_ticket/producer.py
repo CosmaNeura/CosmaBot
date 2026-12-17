@@ -7,9 +7,11 @@ PrivateItem (ports.ehr_reads). Synthetic fixtures only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from cosmas_os.domain.hashing import payload_hash
 from cosmas_os.ports.ehr_reads import PrivateItem
@@ -23,6 +25,14 @@ from .binding import (
     require_verified_visit_binding,
 )
 from .constants import FILL_TICKET_SCHEMA_VERSION
+
+# Shared with the synthetic extension handoff in understand/map-screen.mjs.
+_PAGE_READ_VERSION = 1
+_PAGE_SCREEN_KINDS = frozenset({"visit_note", "lab_order", "message", "prescription_proposal"})
+_PAGE_WORK_REF = re.compile(r"[a-f0-9]{32}")
+_PAGE_SLOT = re.compile(r"slot_[a-z][a-z0-9_]{0,54}")
+_MAX_PAGE_SLOTS = 32
+_SCREEN_SHAPE = re.compile(r"[a-f0-9]{64}")
 
 
 @dataclass(frozen=True)
@@ -137,3 +147,105 @@ def recompute_fill_ticket_hash(fill_ticket: FillTicket) -> str:
         "fields": dict(fill_ticket.fields),
     }
     return payload_hash(body)
+
+
+@dataclass(frozen=True)
+class PageReadWork:
+    """Trusted work context issued before local screen inference."""
+
+    encounter: EncounterIdentity
+    item_handle: str
+    transcript_version: int
+    draft_hash: str
+    work_ref: str
+
+
+@dataclass(frozen=True)
+class CurrentPageReadWork:
+    """Server-owned encounter, transcript and exact draft from one consistent read."""
+
+    encounter: EncounterIdentity
+    item_handle: str
+    transcript_version: int
+    fields: Mapping[str, str]
+    verified_visit: PrivateItem
+
+
+def issue_page_read_work(current: CurrentPageReadWork) -> PageReadWork:
+    """Capture the exact draft the mapper is working against."""
+    return PageReadWork(
+        encounter=current.encounter,
+        item_handle=current.item_handle,
+        transcript_version=_require_positive_int("transcript_version", current.transcript_version),
+        draft_hash=payload_hash(_require_fields(current.fields)),
+        work_ref=uuid4().hex,
+    )
+
+
+def produce_fill_ticket_from_page_read(
+    *,
+    handoff: Mapping[str, Any],
+    expected: PageReadWork,
+    read_current: Callable[[str, str], CurrentPageReadWork | None],
+) -> FillTicket:
+    """Join a synthetic page read to a fresh trusted work record.
+
+    The reader resolves the supplied encounter and chart handle together, after
+    local inference. This produces an inert CB-08 ticket; the browser target is
+    outside the v1 ticket contract.
+    """
+    if (
+        not isinstance(handoff, Mapping)
+        or handoff.keys() != {"version", "work_ref", "page_read", "slots"}
+        or type(handoff["version"]) is not int
+        or handoff["version"] != _PAGE_READ_VERSION
+        or not isinstance(handoff["work_ref"], str)
+        or not _PAGE_WORK_REF.fullmatch(handoff["work_ref"])
+    ):
+        raise FillTicketBindingError("page_read_invalid", "unsupported page-read handoff")
+    if handoff["work_ref"] != expected.work_ref:
+        raise FillTicketBindingError("page_read_stale", "page-read belongs to different work")
+    read = handoff["page_read"]
+    if (
+        not isinstance(read, Mapping)
+        or read.keys() != {"patient_id", "visit_id", "screen_kind", "tree_shape_hash"}
+        or any(not isinstance(value, str) or not value.strip() or len(value) > 256 for value in read.values())
+        or read["screen_kind"] not in _PAGE_SCREEN_KINDS
+        or not _SCREEN_SHAPE.fullmatch(read["tree_shape_hash"])
+    ):
+        raise FillTicketBindingError("page_read_invalid", "invalid page-read identity or shape")
+
+    slots = handoff["slots"]
+    if (
+        not isinstance(slots, list)
+        or not 1 <= len(slots) <= _MAX_PAGE_SLOTS
+        or any(not isinstance(slot, str) or not _PAGE_SLOT.fullmatch(slot) for slot in slots)
+        or len(set(slots)) != len(slots)
+    ):
+        raise FillTicketBindingError("page_read_invalid", "invalid page-read draft slots")
+
+    current = read_current(expected.encounter.encounter_id, expected.item_handle)
+    if current is None:
+        raise FillTicketBindingError("page_read_stale", "page-read work is unavailable")
+    fields = _require_fields(current.fields)
+    if (
+        current.encounter != expected.encounter
+        or current.item_handle != expected.item_handle
+        or current.transcript_version != expected.transcript_version
+        or payload_hash(fields) != expected.draft_hash
+        or set(slots) != fields.keys()
+    ):
+        raise FillTicketBindingError("page_read_stale", "page-read work no longer matches the draft")
+    return produce_fill_ticket(
+        transcript_version=current.transcript_version,
+        encounter=current.encounter,
+        screen_read=ScreenReadIdentity(
+            patient_id=read["patient_id"],
+            visit_id=read["visit_id"],
+            screen_kind=read["screen_kind"],
+            tree_shape_hash=read["tree_shape_hash"],
+        ),
+        verified_visit=current.verified_visit,
+        item_handle=current.item_handle,
+        fields=fields,
+    )
