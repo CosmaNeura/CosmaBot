@@ -702,6 +702,7 @@ class TestScreenshotPixels(unittest.TestCase):
             (f"```\n{good}\n```", "visit_note", "click"),
             (f"```json\n{sign}\n```", "visit_note", "abstain_hard_stop"),
             (f"Sure! {good}", "unmapped", "abstain_hard_stop"),
+            (f"Sure!\n```json\n{good}\n```", "unmapped", "abstain_hard_stop"),
             (f"```json\n{good}", "unmapped", "abstain_hard_stop"),
         ):
             with self.subTest(reply=reply), _LocalModelStub() as stub:

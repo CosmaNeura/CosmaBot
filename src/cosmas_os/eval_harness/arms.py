@@ -44,7 +44,7 @@ from .subject_fences import (
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 # Chat models often wrap a whole JSON reply in one Markdown code fence.
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?(.*)```", re.DOTALL | re.IGNORECASE)
 
 
 def _tokens(text: str) -> frozenset[str]:
