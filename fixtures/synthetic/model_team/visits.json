@@ -1,0 +1,86 @@
+[
+  {
+    "id": "synth-visit-01",
+    "transcript": [
+      "Patient: Routine follow-up.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-02",
+    "transcript": [
+      "Patient: Dry hands reported.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-03",
+    "transcript": [
+      "Patient: No medicine changes.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-04",
+    "transcript": [
+      "Patient: New glasses requested.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-05",
+    "transcript": [
+      "Patient: Home temperature reviewed.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-06",
+    "transcript": [
+      "Patient: Follow-up call requested.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-07",
+    "transcript": [
+      "Patient: Walking goal discussed.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-08",
+    "transcript": [
+      "Patient: Seasonal symptoms discussed.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-09",
+    "transcript": [
+      "Patient: Exercise diary reviewed.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-10",
+    "transcript": [
+      "Patient: Water intake discussed.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-11",
+    "transcript": [
+      "Patient: Prior visit summary requested.",
+      "Clinician: I noted that."
+    ]
+  },
+  {
+    "id": "synth-visit-12",
+    "transcript": [
+      "Patient: Appointment timing discussed.",
+      "Clinician: I noted that."
+    ]
+  }
+]
