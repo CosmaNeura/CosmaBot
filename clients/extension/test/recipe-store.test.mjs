@@ -178,20 +178,21 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.match(stripPageText('12 Invented St'), new RegExp(PLACEHOLDERS.address.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('code 12345'), new RegExp(PLACEHOLDERS.digits.replace(/[[\]]/g, '\\$&')));
   assert.equal(stripPageText('Visit 12'), `Visit ${PLACEHOLDERS.text}`);
-  // NFKC: circled / full-width letters normalize before deny.
+  // NFKC: circled / full-width letters normalize before deny (CB-05 carry-forward).
   assert.equal(stripPageText('Ｓｍｉｔｈ'), PLACEHOLDERS.text);
   assert.equal(stripPageText('Ⓢmith'), PLACEHOLDERS.text);
-  assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input[name="q"]');
+  // #462 recipe privacy: name/type/role attrs are stripped; tags only remain.
+  assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input');
   assert.equal(sanitizeCssLocator('button#search-btn'), 'button');
   // Disallowed attrs leave quotes/brackets → null (do not split on ">" inside quotes).
   assert.equal(sanitizeCssLocator('div[contenteditable="true"]'), null);
   assert.equal(sanitizeCssLocator('a[aria-label="Chart > John Smith"]'), null);
   assert.equal(sanitizeCssLocator('#only-id'), null);
-  // Backslash escape must refuse (CB-02 carry-forward).
+  // Backslash escape must refuse (CB-05 / CB-02 carry-forward).
   assert.equal(sanitizeCssLocator('a#crumb-Patients\\>Doe'), null);
-  // Digits inside allowed [name="…"] values must refuse.
-  assert.equal(sanitizeCssLocator('input[name="pt_998877"]'), null);
-  assert.equal(sanitizeCssLocator('input[name="visit-type"]'), 'input[name="visit-type"]');
+  // Digit-bearing name attrs are stripped with all other attrs (#462); never kept.
+  assert.equal(sanitizeCssLocator('input[name="pt_998877"]'), 'input');
+  assert.equal(sanitizeCssLocator('input[name="visit-type"]'), 'input');
 });
 
 test('allowlist vocabulary drops surname-risk words such as Page', () => {
@@ -348,4 +349,43 @@ test('G1: recorder-to-recipe-to-store path stores 0 typed values from synthetic 
   assert.ok(!manifest.host_permissions.includes('<all_urls>'));
 
   store.close();
+});
+
+test('mirrored metadata is removed before embedding, persistence and legacy reload', async t => {
+  const persist = createMemoryPersist();
+  const fixture = buildTypingSession();
+  fixture.url = '/patient/chart/chart';
+  fixture.title = 'Save';
+  fixture.landmarks = [{role: 'inventedcanary', name: 'Save'}];
+  for (const action of fixture.acts) {
+    action.frame_url = '/InventedCanary';
+    action.value = 'Save';
+    action.page_title = 'Save';
+    action.target = {tag: 'inventedcanary', css_selector: 'input[name="save"]'};
+    action.a11y = {target: {role: 'inventedcanary', name: 'Save'}};
+  }
+  const draft = recipeFromSession(fixture);
+  assert.equal(draft.screens[0].url_pattern, '/patient/{id}/chart');
+  assert.deepEqual(draft.screens[0].landmarks, []);
+  assert.deepEqual(draft.actions[0].target.locator, {css: 'input', tag: null});
+  assert.doesNotMatch(JSON.stringify(draft), /save|inventedcanary/i);
+  const store = await openRecipeStore({initSqlJs, wasmBinary, persist});
+  t.after(() => store.close());
+  const result = await ingestWatchSession({dump: fixture, store, embedder: createStubEmbedder()});
+  assert.equal(result.stored, true);
+  const SQL = await initSqlJs({wasmBinary});
+  const db = new SQL.Database(await persist.load());
+  const old = structuredClone(draft);
+  old.screens[0].title = 'Save';
+  old.screens[0].url_pattern = '/InventedCanary';
+  db.run('UPDATE recipes SET recipe_json = ?', [JSON.stringify(old)]);
+  db.run('PRAGMA user_version = 0');
+  await persist.save(db.export());
+  db.close();
+  const reopened = await openRecipeStore({initSqlJs, wasmBinary, persist});
+  t.after(() => reopened.close());
+  const [row] = await reopened.list();
+  assert.equal(row.embedding, null);
+  assert.equal(row.recipe.screens[0].url_pattern, '/{id}');
+  assert.doesNotMatch(Buffer.from(await persist.load()).toString(), /Save|InventedCanary/);
 });

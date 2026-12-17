@@ -38,10 +38,8 @@ const ADDRESS_RE = /\b\d{1,5}\s+[A-Z][A-Za-z0-9.'\-]*(?:\s+[A-Z][A-Za-z0-9.'\-]*
 const DIGITS_RE = /\d{4,}/g;
 const NAME_LIKE_RE = /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b/g;
 
-const ROLE_RE = /^[a-z]{1,32}$/;
-const TAG_RE = /^[a-z][a-z0-9-]{0,40}$/;
-/** Locators: letters, underscore, hyphen only — no digits (blocks name="pt_998877"). */
-const IDENT_RE = /^[a-z][a-z_-]{0,40}$/;
+const ROLES = new Set('banner button checkbox combobox dialog form grid gridcell heading link list listbox listitem main menu menuitem navigation option radio region row search searchbox spinbutton switch tab table tablist tabpanel textbox toolbar'.split(' '));
+const TAGS = new Set('a article aside body button div fieldset footer form h1 h2 h3 header html img input label legend li main nav ol option p section select span table tbody td textarea th thead tr ul'.split(' '));
 const META_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 function dropValueFields(node) {
@@ -146,64 +144,30 @@ export function stripPageText(text) {
   return finalWordRunGuard(out);
 }
 
-const ALLOWED_ATTR_RE = /\[(name|type|role)\s*=\s*["'][a-z][a-z_-]{0,40}["']\s*\]/gi;
-
-/**
- * Keep only tag names, `>`, `:nth-of-type(n)`, and [name|type|role="ident"].
- * Drop #ids and other attribute selectors. Null if nothing remains.
- * Rejects selectors whose quotes/brackets/backslashes are not confined to
- * allowed attrs (so `>` inside quoted values cannot fake a combinator, and
- * escaped selectors like a#crumb-Patients\>Doe are refused).
- */
+/** Keep structural HTML tags only. Attribute values and page-chosen indices
+ * can contain captured text. A quoted combinator must never create a segment.
+ * Also refuse backslash escapes (CB-05 / CB-02 carry-forward). */
 export function sanitizeCssLocator(css) {
-  if (css == null) return null;
-  const raw = String(css).trim();
-  if (!raw) return null;
-
-  const savedAttrs = [];
-  const withoutAttrs = raw.replace(ALLOWED_ATTR_RE, (match) => {
-    const token = `\0ATTR${savedAttrs.length}\0`;
-    savedAttrs.push(match);
-    return token;
+  if (typeof css !== 'string') return null;
+  const bare = css.replace(/\[(?:name|type|role)=["'][a-z0-9_-]+["']\]/gi, '');
+  if (/["'\[\]\\]/.test(bare)) return null;
+  const tags = bare.split(/\s*>\s*/).map(segment => {
+    const tag = segment.trim().match(/^([a-z][a-z0-9-]*)(?:[#.:]|$)/i)?.[1];
+    return sanitizeTag(tag);
   });
-  if (/["'\[\]\\]/.test(withoutAttrs)) return null;
-
-  const segments = withoutAttrs.split(/\s*>\s*/);
-  const cleaned = [];
-  for (const segment of segments) {
-    const restored = segment.replace(/\0ATTR(\d+)\0/g, (_, idx) => savedAttrs[Number(idx)] || '');
-    const tagMatch = restored.match(/^([a-z][a-z0-9-]{0,40})/i);
-    if (!tagMatch) continue;
-    let piece = tagMatch[1].toLowerCase();
-    if (!TAG_RE.test(piece)) continue;
-
-    const nth = restored.match(/:nth-of-type\((\d+)\)/i);
-    if (nth) piece += `:nth-of-type(${nth[1]})`;
-
-    for (const attr of ['name', 'type', 'role']) {
-      const attrRe = new RegExp(`\\[\\s*${attr}\\s*=\\s*["']([^"']+)["']\\s*\\]`, 'i');
-      const found = restored.match(attrRe);
-      if (!found) continue;
-      const ident = found[1].toLowerCase();
-      if (!IDENT_RE.test(ident)) continue;
-      piece += `[${attr}="${ident}"]`;
-    }
-    cleaned.push(piece);
-  }
-  if (!cleaned.length) return null;
-  return cleaned.join(' > ').slice(0, 200);
+  if (tags.some(tag => !tag)) return null;
+  const locator = tags.join(' > ');
+  return locator.length <= 200 ? locator : null;
 }
 
 export function sanitizeRole(role) {
-  if (role == null) return null;
-  const value = String(role).toLowerCase();
-  return ROLE_RE.test(value) ? value : null;
+  const value = typeof role === 'string' && role.toLowerCase();
+  return ROLES.has(value) ? value : null;
 }
 
 export function sanitizeTag(tag) {
-  if (tag == null) return null;
-  const value = String(tag).toLowerCase();
-  return TAG_RE.test(value) ? value : null;
+  const value = typeof tag === 'string' && tag.toLowerCase();
+  return TAGS.has(value) ? value : null;
 }
 
 export function isValidMetaId(id) {
@@ -231,7 +195,8 @@ function stripTextFields(node) {
     const out = {};
     for (const [key, value] of Object.entries(node)) {
       if (TEXT_KEYS.has(key) && (typeof value === 'string' || value === null)) {
-        out[key] = value == null ? null : stripPageText(value);
+        // The recorder has no trusted source for page-authored labels.
+        out[key] = key === 'title' ? '' : null;
       } else {
         out[key] = stripTextFields(value);
       }
@@ -243,7 +208,9 @@ function stripTextFields(node) {
 
 function sanitizeStructure(node, keyHint = null) {
   if (Array.isArray(node)) {
-    return node.map(item => sanitizeStructure(item, keyHint));
+    const items = node.map(item => sanitizeStructure(item, keyHint));
+    if (keyHint === 'landmarks') return items.filter(item => item?.role);
+    return items;
   }
   if (node && typeof node === 'object') {
     const out = {};

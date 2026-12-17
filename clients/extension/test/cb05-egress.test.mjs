@@ -46,7 +46,13 @@ test('CB-05 new modules have no fetch/XHR/WebSocket/sendNativeMessage/network im
 
 test('manifest host permissions stay loopback/test only; no new permissions in this PR scope', () => {
   const manifest = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'clipboardWrite']);
+  // #462 added nativeMessaging for the Mac watch custody host; CB-05 adds none.
+  assert.deepEqual(manifest.permissions, [
+    'sidePanel',
+    'storage',
+    'clipboardWrite',
+    'nativeMessaging',
+  ]);
   assert.deepEqual(manifest.host_permissions, [
     'http://127.0.0.1:8765/*',
     'http://127.0.0.1:8766/*',
@@ -54,4 +60,6 @@ test('manifest host permissions stay loopback/test only; no new permissions in t
     'http://openemr/*',
   ]);
   assert.ok(!manifest.host_permissions.includes('<all_urls>'));
+  assert.ok(!manifest.permissions.includes('debugger'));
+  assert.ok(!manifest.permissions.includes('tabs'));
 });

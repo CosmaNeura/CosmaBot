@@ -15,7 +15,7 @@ test('manifest identity, bundled scripts, permissions and profile agree', () => 
   const id = [...digest].flatMap(b => [String.fromCharCode(97 + (b >> 4)), String.fromCharCode(97 + (b & 15))]).join('');
   assert.equal(id, profile.extensionId);
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'clipboardWrite']);
+  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'clipboardWrite', 'nativeMessaging']);
   assert.ok(!manifest.permissions.includes('debugger'));
   assert.ok(!manifest.permissions.includes('tabs'));
   assert.deepEqual(manifest.host_permissions, [

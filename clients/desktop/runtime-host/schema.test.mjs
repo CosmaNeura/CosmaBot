@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {PROTOCOL_VERSION} from './constants.mjs';
+import {parseRequest, SchemaError} from './schema.mjs';
+
+function base(overrides = {}) {
+  return JSON.stringify({
+    version: PROTOCOL_VERSION,
+    id: 'schema-1',
+    kind: 'health',
+    payload: {},
+    ...overrides,
+  });
+}
+
+test('schema accepts a minimal health request and freezes the result', () => {
+  const parsed = parseRequest(base());
+  assert.equal(parsed.version, PROTOCOL_VERSION);
+  assert.equal(parsed.kind, 'health');
+  assert.throws(() => {
+    parsed.kind = 'model.infer';
+  });
+});
+
+test('schema rejects unknown fields (fail closed)', () => {
+  const raw = JSON.stringify({
+    version: PROTOCOL_VERSION,
+    id: 'schema-2',
+    kind: 'health',
+    payload: {},
+    extra: true,
+  });
+  assert.throws(() => parseRequest(raw), (error) => {
+    assert.ok(error instanceof SchemaError);
+    assert.equal(error.code, 'unknown_field');
+    return true;
+  });
+
+  // Nested unknown field on handshake client.
+  const nested = JSON.stringify({
+    version: PROTOCOL_VERSION,
+    id: 'schema-3',
+    kind: 'handshake',
+    payload: {client: {name: 'ext', version: '1', surprise: 1}},
+  });
+  assert.throws(() => parseRequest(nested), (error) => {
+    assert.equal(error.code, 'unknown_field');
+    return true;
+  });
+
+  // Mutation kill: if unknown fields were ignored, parse would return ok.
+  assert.throws(() => parseRequest(raw));
+});
+
+test('schema rejects oversize messages', () => {
+  const max = 256;
+  const padding = 'x'.repeat(max);
+  const raw = JSON.stringify({
+    version: PROTOCOL_VERSION,
+    id: 'schema-4',
+    kind: 'model.infer',
+    payload: {prompt: padding},
+  });
+  assert.ok(Buffer.byteLength(raw, 'utf8') > max);
+  assert.throws(() => parseRequest(raw, {maxMessageBytes: max}), (error) => {
+    assert.equal(error.code, 'oversize');
+    return true;
+  });
+
+  // Exactly at the limit still has to be valid JSON of a legal shape; keep a tiny legal body under the ceiling.
+  const small = base();
+  assert.ok(Buffer.byteLength(small, 'utf8') <= max);
+  assert.equal(parseRequest(small, {maxMessageBytes: max}).kind, 'health');
+});
+
+test('schema rejects wrong types', () => {
+  const cases = [
+    JSON.stringify({
+      version: PROTOCOL_VERSION,
+      id: 99,
+      kind: 'health',
+      payload: {},
+    }),
+    JSON.stringify({
+      version: PROTOCOL_VERSION,
+      id: 'schema-5',
+      kind: 'health',
+      payload: [],
+    }),
+    JSON.stringify({
+      version: PROTOCOL_VERSION,
+      id: 'schema-6',
+      kind: 'model.infer',
+      payload: {prompt: 12},
+    }),
+    JSON.stringify({
+      version: PROTOCOL_VERSION,
+      id: 'schema-7',
+      kind: 'handshake',
+      payload: {client: {name: 'ext', version: false}},
+    }),
+    '{not-json',
+    '',
+  ];
+  for (const raw of cases) {
+    assert.throws(() => parseRequest(raw), (error) => {
+      assert.ok(error instanceof SchemaError);
+      assert.equal(error.code, 'bad_type');
+      return true;
+    });
+  }
+});
+
+test('schema rejects unsupported protocol versions', () => {
+  const raw = base({version: PROTOCOL_VERSION + 1});
+  assert.throws(() => parseRequest(raw), (error) => {
+    assert.equal(error.code, 'bad_version');
+    return true;
+  });
+  const zero = base({version: 0});
+  assert.throws(() => parseRequest(zero), (error) => {
+    assert.equal(error.code, 'bad_version');
+    return true;
+  });
+  // Mutation kill: accepting any integer version would make this pass.
+  assert.throws(() => parseRequest(base({version: 999})));
+});
