@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 
 import uvicorn
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import Connection, create_engine, inspect
 from sqlalchemy.orm import Session
 
 from cosmas_os.adapters.extension_observation_store import initialize_observations
 from cosmas_os.extension_local_profile import LocalExtensionProfile
 from cosmas_os.models import BoxContext, ExternalIdentity, Principal
+
+
+def initialize_fill_tables(connection: Connection) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[2] / "migrations"))
+    config.attributes["connection"] = connection
+    command.upgrade(config, "head")
 
 
 def main() -> None:
@@ -34,8 +45,7 @@ def main() -> None:
                 if inspect(connection).get_table_names() or "extension_signin_proof" in inspect(connection).get_schema_names():
                     raise ValueError("local_extension_database_must_be_empty")
                 if args.fill:
-                    from cosmas_os.db import Base
-                    Base.metadata.create_all(connection)
+                    initialize_fill_tables(connection)
                 else:
                     for table in [BoxContext.__table__, Principal.__table__, ExternalIdentity.__table__]:
                         table.create(connection)

@@ -432,3 +432,43 @@ def test_edit_and_claim_serialize_on_the_same_ticket(engine, first):
     with Session(bind=engine) as verify:
         actual = verify.get(Operation, operation_id)
         assert (actual.status, actual.attempt_count) == (("running", 1) if first == "claim" else ("failed", 0))
+
+
+def test_fill_launcher_initializes_a_fresh_database(engine):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from sqlalchemy import create_engine, inspect
+
+    if not os.environ.get("COSMAS_TEST_DATABASE_TOKEN"):
+        pytest.skip("requires the owned backend test cluster")
+    launcher = Path(__file__).resolve().parents[2] / "clients/extension/run-local.py"
+    url = engine.url.set(database="cosmabot_extension_synth")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COSMABOT_EXTENSION_")}
+    env.update(
+        COSMABOT_EXTENSION_DATABASE_URL=url.render_as_string(hide_password=False),
+        COSMABOT_EXTENSION_CLERK_ISSUER="https://invented-extension.clerk.accounts.dev",
+        COSMABOT_EXTENSION_CLERK_ORGANIZATION_ID="org_invented",
+        COSMABOT_EXTENSION_BOX_ID=str(uuid4()),
+        COSMABOT_EXTENSION_CLERK_SUBJECT="user_invented_local",
+    )
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as admin:
+        admin.execute(text("CREATE DATABASE cosmabot_extension_synth"))
+        try:
+            argv = [sys.executable, str(launcher), "--init", "--fill"]
+            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+            assert result.returncode == 0, result.stderr
+            local = create_engine(url, hide_parameters=True)
+            try:
+                assert {"tickets", "action_revisions", "decisions", "operations", "alembic_version"} <= set(
+                    inspect(local).get_table_names()
+                )
+            finally:
+                local.dispose()
+            repeat = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+            assert repeat.returncode == 1
+            assert "Local extension setup refused" in repeat.stderr
+        finally:
+            admin.execute(text("DROP DATABASE cosmabot_extension_synth"))
