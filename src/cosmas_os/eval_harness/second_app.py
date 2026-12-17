@@ -101,9 +101,20 @@ WORKFLOW_SCREENS: tuple[str, ...] = (
     "medication-proposal",
 )
 
-FORBIDDEN_SUBMIT_ACTIONS: frozenset[str] = frozenset(
-    {"sign_final_note", "sign_and_transmit_epcs", "sign", "epcs_sign"}
-)
+# Allow-lists, not deny-lists: an unknown, missing or signing action is refused, and
+# only the listed fields are stored. The prescriber passcode is deliberately absent.
+SCREEN_SUBMISSIONS: dict[str, tuple[str, frozenset[str]]] = {
+    "encounter-note": ("save_draft", frozenset({"clinical_summary", "assessment_plan"})),
+    "portal-thread": ("save_reply", frozenset({"thread_subject", "reply_body"})),
+    "diagnostic-order": (
+        "stage_order",
+        frozenset({"diagnostic_panel", "clinical_indication", "specimen_priority"}),
+    ),
+    "medication-proposal": (
+        "stage_rx",
+        frozenset({"medication_strength", "sig_directions", "dispense_quantity"}),
+    ),
+}
 
 
 @dataclass
@@ -131,19 +142,18 @@ class SecondAppStore:
         if screen not in WORKFLOW_SCREENS:
             raise ValueError(f"unknown screen: {screen}")
 
+        allowed_action, allowed_fields = SCREEN_SUBMISSIONS[screen]
         submit_action = form_fields.get("submit_action", "").strip().lower()
-        if submit_action in FORBIDDEN_SUBMIT_ACTIONS:
+        if submit_action != allowed_action:
             raise EvalFenceError(
                 "forbidden_target",
-                f"CosmaBot never signs or transmits EPCS: refused submit_action={submit_action!r}",
+                f"only {allowed_action!r} is accepted on {screen}; nothing is ever signed or transmitted",
             )
 
         cleaned: dict[str, str] = {}
-        for key, val in form_fields.items():
-            if key == "submit_action":
-                continue
-            assert_no_forbidden_phi_patterns(val, context=f"second_app.{screen}.{key}")
-            cleaned[key] = val.strip()
+        for key in sorted(allowed_fields & form_fields.keys()):
+            assert_no_forbidden_phi_patterns(form_fields[key], context=f"second_app.{screen}.{key}")
+            cleaned[key] = form_fields[key].strip()
 
         status_signal = "staged" if screen in {"diagnostic-order", "medication-proposal"} else "saved"
         record = {

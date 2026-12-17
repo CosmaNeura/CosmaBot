@@ -258,8 +258,10 @@ class SpeechArmReport:
     scored_files: int
     reference_words: int
     wer: float
-    raw_drug_term_error_rate: float
-    checked_drug_term_error_rate: float
+    raw_drug_term_error_rate: float | None
+    checked_drug_term_error_rate: float | None
+    drug_check_corrections: int
+    drug_check_ambiguous_kept: int
     audio_egress_bytes: int
     peak_memory_gb: float
     within_laptop_3gb_proxy_cap: bool
@@ -307,6 +309,8 @@ def score_speech_arm(
     raw_drug_missed = 0
     checked_drug_missed = 0
     total_drug_refs = 0
+    corrections = 0
+    ambiguous = 0
 
     for cid in scored_ids:
         ref_text = references_by_id[cid]
@@ -323,7 +327,9 @@ def score_speech_arm(
         total_ref_words += len(ref_words)
 
         missed_raw, drug_refs = compute_drug_term_errors(ref_words, hyp_words)
-        checked_words, _ = apply_formulary_drug_check(hyp_words)
+        checked_words, check_flags = apply_formulary_drug_check(hyp_words)
+        corrections += sum(f["status"] == "unique_match" for f in check_flags)
+        ambiguous += sum(f["status"] == "ambiguous_tie_preserved" for f in check_flags)
         missed_checked, _ = compute_drug_term_errors(ref_words, checked_words)
         raw_drug_missed += missed_raw
         checked_drug_missed += missed_checked
@@ -333,8 +339,9 @@ def score_speech_arm(
         raise EvalContractError("bad_value", "reference corpus has zero words")
 
     wer = round((total_subs + total_dels + total_ins) / total_ref_words, 4)
-    raw_drug_err = round(raw_drug_missed / total_drug_refs, 4) if total_drug_refs else 0.0
-    checked_drug_err = round(checked_drug_missed / total_drug_refs, 4) if total_drug_refs else 0.0
+    # None means no drug term was spoken, which must not count as passing the drug gate.
+    raw_drug_err = round(raw_drug_missed / total_drug_refs, 4) if total_drug_refs else None
+    checked_drug_err = round(checked_drug_missed / total_drug_refs, 4) if total_drug_refs else None
 
     omi = OMI_PUBLISHED_REFERENCE.get(arm_id)
     omi_wer = omi["wer"] if omi else None
@@ -353,14 +360,16 @@ def score_speech_arm(
         wer=wer,
         raw_drug_term_error_rate=raw_drug_err,
         checked_drug_term_error_rate=checked_drug_err,
+        drug_check_corrections=corrections,
+        drug_check_ambiguous_kept=ambiguous,
         audio_egress_bytes=audio_egress_bytes,
         peak_memory_gb=round(float(peak_memory_gb), 3),
         within_laptop_3gb_proxy_cap=within_mem_cap,
         omi_published_wer=omi_wer,
         omi_wer_delta=omi_delta,
         t1_wer_pass_proposed=wer <= 0.125,
-        t1_drug_raw_pass_proposed=raw_drug_err <= 0.16,
-        t1_drug_checked_pass_proposed=checked_drug_err <= 0.12,
+        t1_drug_raw_pass_proposed=raw_drug_err is not None and raw_drug_err <= 0.16,
+        t1_drug_checked_pass_proposed=checked_drug_err is not None and checked_drug_err <= 0.12,
         within_2pp_of_cloud=within_cloud,
     )
 
@@ -374,7 +383,10 @@ def run_speech_baseline_bundle(fixture_path: Path | None = None) -> dict[str, An
     if not isinstance(payload, dict):
         raise EvalContractError("bad_type", "speech bundle must be a JSON object")
 
-    held_out = list(payload.get("held_out_consult_ids") or [])
+    held_out_raw = payload.get("held_out_consult_ids")
+    if not isinstance(held_out_raw, list) or not all(isinstance(i, str) for i in held_out_raw):
+        raise EvalContractError("missing_field", "held_out_consult_ids must be a list of strings")
+    held_out: list[str] = held_out_raw
     consults = payload.get("scored_consults")
     if not isinstance(consults, list) or not consults:
         raise EvalContractError("bad_value", "scored_consults must be a non-empty list")
@@ -398,8 +410,8 @@ def run_speech_baseline_bundle(fixture_path: Path | None = None) -> dict[str, An
         references_by_id=references,
         hypotheses_by_id={str(k): str(v) for k, v in cloud_entry["hypotheses"].items()},
         held_out_ids=held_out,
-        audio_egress_bytes=int(cloud_entry["audio_egress_bytes"]),
-        peak_memory_gb=float(cloud_entry["peak_memory_gb"]),
+        audio_egress_bytes=cloud_entry["audio_egress_bytes"],
+        peak_memory_gb=cloud_entry["peak_memory_gb"],
         cloud_baseline_wer=None,
     )
 
@@ -411,8 +423,8 @@ def run_speech_baseline_bundle(fixture_path: Path | None = None) -> dict[str, An
             references_by_id=references,
             hypotheses_by_id={str(k): str(v) for k, v in entry["hypotheses"].items()},
             held_out_ids=held_out,
-            audio_egress_bytes=int(entry["audio_egress_bytes"]),
-            peak_memory_gb=float(entry["peak_memory_gb"]),
+            audio_egress_bytes=entry["audio_egress_bytes"],
+            peak_memory_gb=entry["peak_memory_gb"],
             cloud_baseline_wer=cloud_report.wer,
         )
         reports.append(rep.__dict__)

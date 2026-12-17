@@ -63,6 +63,7 @@ from .subject_fences import (
     assert_action_target_allowed,
     assert_allowed_eval_subject,
     assert_allowed_model_tag,
+    assert_local_model_tag,
     assert_localhost_url,
     assert_no_forbidden_phi_patterns,
 )
@@ -100,6 +101,7 @@ __all__ = [
     "assert_action_target_allowed",
     "assert_allowed_eval_subject",
     "assert_allowed_model_tag",
+    "assert_local_model_tag",
     "assert_allowed_speech_arm",
     "assert_disjoint_held_out_slice",
     "assert_local_speech_arm_telemetry",

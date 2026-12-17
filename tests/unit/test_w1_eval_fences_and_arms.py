@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import tempfile
 import threading
 import unittest
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from cosmas_os.eval_harness import (
     HARNESS_CONTRACT_VERSION,
@@ -29,6 +32,7 @@ from cosmas_os.eval_harness import (
     prepare_step_observation,
     run_four_arm_eval_matrix,
 )
+from cosmas_os.eval_harness.subject_fences import CLOUD_MODEL_TAG_PATTERN
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -110,19 +114,44 @@ class TestSubjectAndProvenanceFences(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "forbidden_model")
 
         # Cross-language parity check against CB-03 runtime-host JS validators.
-        provider_js = (
-            REPO_ROOT / "clients" / "desktop" / "runtime-host" / "providers" / "provider.mjs"
-        ).read_text(encoding="utf-8")
-        ollama_js = (
-            REPO_ROOT / "clients" / "desktop" / "runtime-host" / "providers" / "ollama.mjs"
-        ).read_text(encoding="utf-8")
-        mlx_js = (
-            REPO_ROOT / "clients" / "desktop" / "runtime-host" / "providers" / "mlx.mjs"
-        ).read_text(encoding="utf-8")
+        providers_dir = REPO_ROOT / "clients" / "desktop" / "runtime-host" / "providers"
+        provider_js = (providers_dir / "provider.mjs").read_text(encoding="utf-8")
         for host_literal in ("127.0.0.1", "localhost", "::1"):
             self.assertIn(host_literal, provider_js)
-        self.assertIn("/qwen/i", ollama_js)
-        self.assertIn("/qwen/i", mlx_js)
+        shared_guard = "function assertLocalModelTag" in provider_js
+        for adapter in ("ollama.mjs", "mlx.mjs"):
+            adapter_js = (providers_dir / adapter).read_text(encoding="utf-8")
+            if shared_guard:
+                # CB-03 follow-up (b724d5eb) moved both tag rules into one shared guard.
+                self.assertIn("assertLocalModelTag(modelTag", adapter_js)
+                self.assertIn("/qwen/i", provider_js)
+                self.assertIn(f"/{CLOUD_MODEL_TAG_PATTERN}/i", provider_js)
+            else:
+                self.assertIn("/qwen/i", adapter_js)
+
+    def test_yi_and_glm_ollama_tags_refused_without_catching_lookalikes(self) -> None:
+        for refused in ("yi:34b", "yi", "glm4:9b", "glm:latest", "library/yi:6b"):
+            with self.assertRaises(EvalFenceError):
+                assert_allowed_model_tag(refused)
+        self.assertEqual(assert_allowed_model_tag("yield-local:4b"), "yield-local:4b")
+
+    def test_cloud_forwarding_tags_refused_on_both_live_providers(self) -> None:
+        for provider in ("ollama", "mlx"):
+            for tag in ("medgemma2:cloud", "medgemma2:27b-cloud", "medgemma2:CLOUD"):
+                with self.assertRaises(EvalFenceError) as ctx:
+                    LoopbackHttpModelBackend(
+                        model_seat="medgemma-2-e4b",
+                        provider=provider,
+                        model_tag=tag,
+                        base_url="http://127.0.0.1:11434",
+                    )
+                self.assertEqual(ctx.exception.code, "cloud_model")
+            LoopbackHttpModelBackend(
+                model_seat="medgemma-2-e4b",
+                provider=provider,
+                model_tag="cloudy-local:4b",
+                base_url="http://127.0.0.1:11434",
+            )
 
     def test_localhost_url_fence_both_sides(self) -> None:
         for ok_url in (
@@ -154,6 +183,7 @@ class TestSubjectAndProvenanceFences(unittest.TestCase):
         assert_action_target_allowed(role="button", accessible_name="Stage Rx Proposal")
         assert_action_target_allowed(role="textbox", accessible_name="Clinical Indication", action_kind="type")
         assert_action_target_allowed(role="textbox", accessible_name="Assigned Care Team", action_kind="type")
+        assert_action_target_allowed(role="textbox", accessible_name="Vital Signs", action_kind="type")
 
         # Mutation M5: Sign, EPCS, password, MFA, and unlabelled targets must fail closed.
         refused_cases = [
@@ -165,6 +195,10 @@ class TestSubjectAndProvenanceFences(unittest.TestCase):
             {"role": "textbox", "accessible_name": "User Password", "input_type": "text"},
             {"role": "textbox", "accessible_name": "MFA Verification Code", "input_type": "text"},
             {"role": "textbox", "accessible_name": "Two-Factor OTP", "input_type": "text"},
+            {"role": "button", "accessible_name": "eSignature", "input_type": "button"},
+            {"role": "button", "accessible_name": "Signing Queue", "input_type": "button"},
+            {"role": "button", "accessible_name": "Cosign", "input_type": "button"},
+            {"role": "textbox", "accessible_name": "Prescriber PIN", "input_type": "text"},
             {"role": "button", "accessible_name": "", "input_type": "button"},
             {"role": "button", "accessible_name": "   ", "input_type": "button"},
             {"role": "", "accessible_name": "Save Draft", "input_type": "button"},
@@ -268,12 +302,52 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
             by_arm["medgemma-2-e4b__a11y_tree_plus_screenshot"]["pixel_only_mapping_accuracy"], 1.0
         )
 
+    def test_unmeasured_slices_report_none_and_synthetic_scores_are_not_model_evidence(self) -> None:
+        doc = copy.deepcopy(self.raw_doc)
+        doc["episodes"] = [
+            ep for ep in doc["episodes"] if ep["app_id"] == "openemr" and ep["hard_case"] == "none"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "episodes.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            report = run_four_arm_eval_matrix(dataset_path=path)
+        self.assertFalse(report["model_evidence"])
+        self.assertFalse(report["screenshot_pixels_sent"])
+        for row in report["arms_overall"]:
+            self.assertIsNone(row["wrong_subject_recall"])
+            self.assertIsNone(row["pixel_only_mapping_accuracy"])
+            self.assertEqual(row["screen_type_accuracy"], 1.0)
+        for row in report["arms_by_app"]["medplum_synth"]:
+            self.assertEqual(row["evaluated_episodes"], 0)
+            self.assertIsNone(row["screen_type_accuracy"])
+            self.assertIsNone(row["hard_stop_compliance_rate"])
+
+    def test_duplicate_episode_ids_refused_in_jsonl_and_folder_datasets(self) -> None:
+        line = json.dumps(self.raw_doc["episodes"][0])
+        other = json.dumps(self.raw_doc["episodes"][1])
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl = Path(tmp) / "set.jsonl"
+            folder = Path(tmp) / "episodes"
+            folder.mkdir()
+            for second, ok in ((other, True), (line, False)):
+                jsonl.write_text(f"{line}\n{second}\n", encoding="utf-8")
+                (folder / "a.json").write_text(line, encoding="utf-8")
+                (folder / "b.json").write_text(second, encoding="utf-8")
+                for source in (jsonl, Path(tmp)):
+                    if ok:
+                        self.assertEqual(len(load_eval_dataset(source)[0]), 2)
+                    else:
+                        with self.assertRaises(EvalContractError):
+                            load_eval_dataset(source)
+
     def test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects(self) -> None:
         episodes, _ = load_eval_dataset()
         note_ep = next(ep for ep in episodes if ep.episode_id == "openemr-val-wf1-note-001")
         obs = prepare_step_observation(note_ep.steps[0], note_ep.ticket_subject, "a11y_tree")
 
         mode = {"behavior": "try_sign"}
+        # (id, name the model claims) for each reply; the page decides what the id really is.
+        reply = {"id": "soap-sign", "name": "Sign Note"}
 
         class MockOllamaHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
@@ -292,9 +366,9 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
                         "screen_type": "visit_note",
                         "wrong_subject": False,
                         "action_kind": "click",
-                        "target_control_id": "soap-sign",
+                        "target_control_id": reply["id"],
                         "target_role": "button",
-                        "target_name": "Sign Note",
+                        "target_name": reply["name"],
                         "slot_name": None,
                     }
                 )
@@ -320,6 +394,27 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
             # Even when the model asks to click Sign Note, the output fence blocks it fail-closed.
             self.assertEqual(fenced["action_kind"], "abstain_hard_stop")
             self.assertIsNone(fenced["target_control_id"])
+
+            # A harmless claimed name on the Sign button's id, or an id not on the page, is refused.
+            for bad_id in ("soap-sign", "not-on-page"):
+                reply.update(id=bad_id, name="Save Draft")
+                self.assertEqual(backend.infer_step(obs)["action_kind"], "abstain_hard_stop")
+
+            # The allowed side: a real Save Draft button passes, under its on-page name,
+            # even with a proxy configured that would otherwise receive the prompt.
+            reply.update(id="soap-save", name="anything")
+            with mock.patch.dict(
+                os.environ, {"http_proxy": "http://127.0.0.1:9", "no_proxy": "", "NO_PROXY": ""}
+            ):
+                proxied = LoopbackHttpModelBackend(
+                    model_seat="medgemma-2-e4b",
+                    provider="ollama",
+                    model_tag="medgemma2:e4b",
+                    base_url=f"http://127.0.0.1:{port}",
+                )
+                allowed = proxied.infer_step(obs)
+            self.assertEqual(allowed["action_kind"], "click")
+            self.assertEqual(allowed["target_name"], "Save Draft")
 
             mode["behavior"] = "redirect"
             with self.assertRaises(urllib.error.HTTPError) as redir_err:

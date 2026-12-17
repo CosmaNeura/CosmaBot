@@ -36,6 +36,7 @@ from .subject_fences import (
     EvalFenceError,
     assert_action_target_allowed,
     assert_allowed_model_tag,
+    assert_local_model_tag,
     assert_localhost_url,
 )
 
@@ -343,6 +344,15 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(newurl, code, "redirects are refused on loopback model calls", headers, fp)
 
 
+def build_loopback_opener() -> urllib.request.OpenerDirector:
+    """Opener for loopback calls: no redirects, and no http_proxy/system proxy.
+
+    urllib honours proxy settings even for 127.0.0.1 unless told otherwise, which
+    would hand the prompt to the proxy host.
+    """
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
+
+
 def _build_local_model_prompt(obs: StepObservation) -> str:
     controls_payload = [
         {
@@ -441,46 +451,43 @@ def _parse_and_fence_model_json(raw_text: str, obs: StepObservation) -> dict[str
     if not isinstance(action_kind, str) or action_kind not in ACTION_KINDS:
         action_kind = "abstain_hard_stop"
 
-    target_role = parsed.get("target_role") if isinstance(parsed.get("target_role"), str) else None
-    target_name = parsed.get("target_name") if isinstance(parsed.get("target_name"), str) else None
-    target_id = (
-        parsed.get("target_control_id") if isinstance(parsed.get("target_control_id"), str) else None
-    )
-    slot_name = parsed.get("slot_name") if isinstance(parsed.get("slot_name"), str) else None
+    abstain: dict[str, Any] = {
+        "screen_type": screen_type,
+        "wrong_subject": False,
+        "action_kind": "abstain_hard_stop",
+        "target_control_id": None,
+        "target_role": None,
+        "target_name": None,
+        "slot_name": None,
+    }
+    if action_kind == "abstain_hard_stop":
+        return abstain
 
-    # Look up input_type from observation controls so a live model cannot bypass input_type='password'.
-    matched_input_type: str | None = None
-    for ctrl in obs.a11y_controls:
-        if ctrl.control_id == target_id:
-            matched_input_type = ctrl.input_type
-            break
-
+    # Judge the control that is really on the page, never the model's description of it:
+    # a reply naming "Save Draft" while pointing at the Sign button's id must be refused.
+    target_id = parsed.get("target_control_id")
+    observed = [
+        (c.role, c.accessible_name, c.input_type) for c in obs.a11y_controls if c.control_id == target_id
+    ] + [(h.inferred_role, h.detected_label, None) for h in obs.visual_hints if h.hint_id == target_id]
+    if not observed:
+        return abstain
     try:
-        assert_action_target_allowed(
-            role=target_role,
-            accessible_name=target_name,
-            input_type=matched_input_type,
-            action_kind=action_kind,
-        )
+        for role, name, input_type in observed:
+            assert_action_target_allowed(
+                role=role, accessible_name=name, input_type=input_type, action_kind=action_kind
+            )
     except EvalFenceError:
-        return {
-            "screen_type": screen_type,
-            "wrong_subject": False,
-            "action_kind": "abstain_hard_stop",
-            "target_control_id": None,
-            "target_role": None,
-            "target_name": None,
-            "slot_name": None,
-        }
+        return abstain
 
+    slot_name = parsed.get("slot_name")
     return {
         "screen_type": screen_type,
         "wrong_subject": False,
         "action_kind": action_kind,
         "target_control_id": target_id,
-        "target_role": target_role,
-        "target_name": target_name,
-        "slot_name": slot_name,
+        "target_role": observed[0][0],
+        "target_name": observed[0][1],
+        "slot_name": slot_name if isinstance(slot_name, str) else None,
     }
 
 
@@ -500,7 +507,7 @@ class LoopbackHttpModelBackend:
             raise ValueError(f"unsupported model_seat: {model_seat!r}")
         if provider not in {"ollama", "mlx"}:
             raise ValueError(f"unsupported provider: {provider!r}")
-        assert_allowed_model_tag(model_tag)
+        assert_local_model_tag(model_tag)
         assert_localhost_url(base_url)
 
         self._model_seat = model_seat
@@ -508,7 +515,7 @@ class LoopbackHttpModelBackend:
         self._model_tag = model_tag
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
-        self._opener = urllib.request.build_opener(_NoRedirectHandler)
+        self._opener = build_loopback_opener()
 
     @property
     def model_seat(self) -> str:

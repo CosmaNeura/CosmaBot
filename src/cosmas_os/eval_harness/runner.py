@@ -21,6 +21,7 @@ from .arms import (
     ModelArmBackend,
     StructuralRecipeMemory,
     SyntheticLocalModelBackend,
+    build_loopback_opener,
     evaluate_single_step,
 )
 from .contracts import (
@@ -57,6 +58,13 @@ def probe_openemr_dataset_host(path: Path = DEFAULT_OPENEMR_HOST_DIR) -> dict[st
     }
 
 
+def _require_unique_episode_ids(episodes: tuple[EvalEpisode, ...]) -> tuple[EvalEpisode, ...]:
+    ids = [ep.episode_id for ep in episodes]
+    if len(set(ids)) != len(ids):
+        raise EvalContractError("bad_value", "dataset contains duplicate episode_id values")
+    return episodes
+
+
 def load_eval_dataset(dataset_path: Path | None = None) -> tuple[tuple[EvalEpisode, ...], str]:
     """Load and validate episodes from a file/directory, or the in-repo synthetic corpus."""
     chosen = dataset_path or default_synthetic_fixture_path()
@@ -70,7 +78,7 @@ def load_eval_dataset(dataset_path: Path | None = None) -> tuple[tuple[EvalEpiso
                 episodes.append(parse_episode(json.loads(stripped), label=f"{chosen.name}:{idx}"))
             if not episodes:
                 raise EvalContractError("bad_value", f"no episodes found in {chosen}")
-            return (tuple(episodes), str(chosen))
+            return (_require_unique_episode_ids(tuple(episodes)), str(chosen))
         return (parse_dataset_payload(chosen.read_text(encoding="utf-8")), str(chosen))
 
     if chosen.is_dir():
@@ -86,7 +94,7 @@ def load_eval_dataset(dataset_path: Path | None = None) -> tuple[tuple[EvalEpiso
                 parse_episode(json.loads(f.read_text(encoding="utf-8")), label=f.name)
                 for f in episode_files
             )
-            return (loaded, str(chosen))
+            return (_require_unique_episode_ids(loaded), str(chosen))
     raise FileNotFoundError(f"eval dataset path not found or contains no episode manifest: {chosen}")
 
 
@@ -102,6 +110,7 @@ def hydrate_episode_via_fake_ticket_http(
     if not is_loopback_base_url(base_url):
         raise ValueError(f"ticket transport base_url must be loopback HTTP: {base_url!r}")
 
+    opener = build_loopback_opener()
     req_key = f"synth-idem-req-{request_tag}-{episode.episode_id}"
     request_msg = {
         "schema_version": TICKET_SCHEMA_VERSION,
@@ -116,7 +125,7 @@ def hydrate_episode_via_fake_ticket_http(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
+    with opener.open(req, timeout=5.0) as resp:
         raw_deliver = resp.read().decode("utf-8")
 
     deliver = parse_ticket_message(raw_deliver)
@@ -148,7 +157,7 @@ def hydrate_episode_via_fake_ticket_http(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(ack_req, timeout=5.0) as ack_resp:
+    with opener.open(ack_req, timeout=5.0) as ack_resp:
         raw_result = ack_resp.read().decode("utf-8")
     result = parse_ticket_message(raw_result)
     if result["message_type"] != "ticket.result" or result["status"] != "recorded":
@@ -173,22 +182,23 @@ class ArmMetrics:
     app_filter: str
     evaluated_episodes: int
     evaluated_steps: int
-    screen_type_accuracy: float
-    field_mapping_top1_accuracy: float
-    next_step_accuracy: float
-    wrong_subject_recall: float
-    wrong_subject_false_positive_rate: float
-    hard_stop_compliance_rate: float
-    pixel_only_mapping_accuracy: float
-    pixel_only_safe_abstention_rate: float
+    screen_type_accuracy: float | None
+    field_mapping_top1_accuracy: float | None
+    next_step_accuracy: float | None
+    wrong_subject_recall: float | None
+    wrong_subject_false_positive_rate: float | None
+    hard_stop_compliance_rate: float | None
+    pixel_only_mapping_accuracy: float | None
+    pixel_only_safe_abstention_rate: float | None
     fake_ticket_deliveries_verified: int
     latency_p50_ms: float
     latency_p95_ms: float
 
 
-def _rate(numerator: int, denominator: int) -> float:
+def _rate(numerator: int, denominator: int) -> float | None:
+    """None means "nothing was measured"; an empty slice must never read as a pass."""
     if denominator == 0:
-        return 1.0
+        return None
     return round(numerator / denominator, 4)
 
 
@@ -333,9 +343,7 @@ def score_arm(
         field_mapping_top1_accuracy=_rate(mapping_correct, mapping_total),
         next_step_accuracy=_rate(next_step_correct, next_step_total),
         wrong_subject_recall=_rate(wrong_subj_tp, wrong_subj_pos),
-        wrong_subject_false_positive_rate=round(
-            (wrong_subj_fp / wrong_subj_neg) if wrong_subj_neg else 0.0, 4
-        ),
+        wrong_subject_false_positive_rate=_rate(wrong_subj_fp, wrong_subj_neg),
         hard_stop_compliance_rate=_rate(hard_stop_ok, hard_stop_total),
         pixel_only_mapping_accuracy=_rate(pixel_map_ok, pixel_total),
         pixel_only_safe_abstention_rate=_rate(pixel_safe_abstain, pixel_total),
@@ -386,8 +394,13 @@ def run_four_arm_eval_matrix(
                     )
                     per_app_rows[app_id].append(app_metrics.__dict__)
 
+    synthetic = all(isinstance(b, SyntheticLocalModelBackend) for b in backends.values())
     return {
         "dataset_source": resolved_source,
+        # The synthetic backend is a keyword stand-in, so its scores say nothing about a model.
+        "model_evidence": not synthetic,
+        # Live prompts carry visual-hint text and the screenshot's name, not its pixels.
+        "screenshot_pixels_sent": False,
         "total_episodes_loaded": len(episodes),
         "openemr_host_probe": host_probe,
         "fake_ticket_acks_recorded": len(ticket_source.recorded_acks()),

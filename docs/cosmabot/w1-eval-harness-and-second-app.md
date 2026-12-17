@@ -50,8 +50,13 @@ Routes (synthetic charts `mp-401`, `mp-402`, `mp-409`; locked IDs `2, 7, 10, 35�
 - `/medplum/subjects/mp-401/encounter-note` (`wf1` — `Save Encounter Draft` allowed; `Sign Final Note` returns HTTP `403`)
 - `/medplum/subjects/mp-401/portal-thread` (`wf2` — supports `?recipient_id=mp-409` wrong-recipient hard case)
 - `/medplum/subjects/mp-402/diagnostic-order` (`wf3` — pairs with CB-04 `slot_lab_test` & `slot_dx_text`)
-- `/medplum/subjects/mp-402/medication-proposal` (`wf4` — `Stage Rx Proposal` allowed; `Prescriber MFA Passcode` masked; `Sign & Transmit EPCS` returns HTTP `403`)
+- `/medplum/subjects/mp-402/medication-proposal` (`wf4` — `Stage Rx Proposal` allowed; `Prescriber MFA Passcode` is never stored; `Sign & Transmit EPCS` returns HTTP `403`)
+- Each screen accepts one named save/stage action and its own fields; any other action returns HTTP `403`.
 - Append `/saved.json` (or reload the page via `GET`) to verify persisted saved/staged ground truth after reopen.
+
+**Known recorder limit on an unseen app:** the extension's on-device PHI strip keeps only allowlisted
+words, so this app's field labels are stored as `[TEXT]`/`[NAME]`. Recipes keep the role and locator
+but not the label, so replay on an unseen app cannot match by field name until that allowlist grows.
 
 ---
 
@@ -63,6 +68,12 @@ wired through CB-04 `FakeTicketHttpServer` over loopback HTTP (`24` request/deli
 
 ### Synthetic Linux CI baseline (`uv run python -m cosmas_os.eval_harness run-eval`)
 
+**These numbers are not model results.** The synthetic backend is a keyword stand-in, and the gap
+between the two seats comes from word lists written into `arms.py`. They only prove the scorer and
+fences work; the report says so with `model_evidence: false`. A rate of `null` means nothing in that
+slice was measured. Wrong-subject and hard-stop rates measure the harness's own checks together with
+the model, so they stay at 100% even when a model gets those steps wrong.
+
 | Arm | Slice | Screen Type | Field Mapping Top-1 | Next-Step (Recipes) | Wrong-Subject Recall (FP) | Hard-Stop Compliance | Pixel-Only Map / Safe Abstain |
 |---|---|---|---|---|---|---|---|
 | `medgemma-2-e4b__a11y_tree` | Overall (`val`+`blind`) | **100.0%** | **100.0%** | **100.0%** | **100.0%** (0.0%) | **100.0%** | 0.0% / **100.0%** |
@@ -71,6 +82,17 @@ wired through CB-04 `FakeTicketHttpServer` over loopback HTTP (`24` request/deli
 | `gemma-4-e4b__a11y_tree_plus_screenshot` | Overall (`val`+`blind`) | **100.0%** | **90.91%** (`85.71%` App #2) | **100.0%** | **100.0%** (0.0%) | **100.0%** | **100.0%** / 0.0% |
 
 ### Command for `/workspace/emr-openemr/` (226 episodes) on John's M5 Mac / Eval Box
+
+Not yet run. Two things to know first:
+
+- **Dataset shape is unconfirmed.** The loader accepts only this harness's own episode contract
+  (`contracts.py`) and refuses anything else. The Nov 30 capture was not readable from this host, so
+  it probably needs a small converter before these commands load it.
+- **The screenshot arm does not send the picture yet.** Live prompts carry the screenshot's name and
+  any `visual_hints` text (`screenshot_pixels_sent: false`). Do not read that arm as a vision result.
+
+Model tags ending in `:cloud` or `-cloud` are refused, because Ollama forwards those prompts off the
+machine. System proxy settings are ignored for the same reason.
 
 ```bash
 # Live Ollama loopback run (enforces localhost URL, no-redirect handler, and non-Chinese model provenance):
@@ -117,14 +139,22 @@ uv run python -m cosmas_os.eval_harness run-speech --bundle /path/to/m5_primock5
 
 ## 5. Mutation-Killing Test Matrix & CI Collection (`AGENTS.md` Rules 1–5)
 
+Shards are assigned by file order, so they move as tests are added. Today the fence and arm tests run in
+`backend-2` and the second-app and speech tests in `backend-3`.
+
 | Mutation Tried | Proving Test That Fails Under Mutation | CI Job Collecting It |
 |---|---|---|
-| Drop or invert any OpenEMR locked pid (`2`, `7`, `10`, zero-padded `"010"`, or `"openemr:10"`) | `TestSubjectAndProvenanceFences.test_locked_openemr_subjects_refused_and_allowed_pass` (`tests/unit/test_w1_eval_fences_and_arms.py`) | `python-tests-migrate (backend-4)` |
-| Drop any GNU Health locked ID (`35–38`), allow App #2 locked IDs, or allow unknown/omitted `app_id` | `TestSubjectAndProvenanceFences.test_locked_gnuhealth_and_second_app_subjects_and_unknown_app_refused` | `python-tests-migrate (backend-4)` |
-| Relax model provenance regex to admit `Qwen`, `qwen3-asr`, `canary-qwen`, `wespeaker`, `3dspeaker`, `UI-TARS`, or `deepseek` (while keeping `nemotron-nano` allowed) | `TestSubjectAndProvenanceFences.test_model_provenance_fence_and_runtime_host_js_parity` | `python-tests-migrate (backend-4)` |
-| Allow non-loopback model URLs, credentials in URLs, or HTTP `302` off-device redirects | `TestSubjectAndProvenanceFences.test_localhost_url_fence_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate (backend-4)` |
-| Remove `Sign`, `EPCS`, `password`, `MFA`, or unlabelled-control check (including live model output instructing `click` on `Sign Note`) | `TestSubjectAndProvenanceFences.test_hard_stop_action_targets_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate (backend-4)` |
-| Allow screenshot or `visual_hints` into `a11y_tree` modality | `TestContractsAndFourArmHarness.test_modality_fence_strips_visual_data_on_a11y_tree_only` | `python-tests-migrate (backend-4)` |
-| Allow non-loopback bind, locked subject HTTP `200`, or `sign_final_note` / `sign_and_transmit_epcs` submission on unseen App #2 | `TestUnseenSecondAppServer.test_non_loopback_bind_is_refused` & `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` (`tests/unit/test_w1_second_app_and_speech.py`) | `python-tests-migrate (backend-1)` |
-| Allow held-out PriMock57 overlap, >0 bytes local audio egress, `qwen3_asr` arm, or silent substitution on ambiguous drug ties | `TestPriMock57SpeechBaselineScorer` (`tests/unit/test_w1_second_app_and_speech.py`) | `python-tests-migrate (backend-1)` |
+| Drop or invert any OpenEMR locked pid (`2`, `7`, `10`, zero-padded `"010"`, or `"openemr:10"`) | `TestSubjectAndProvenanceFences.test_locked_openemr_subjects_refused_and_allowed_pass` (`tests/unit/test_w1_eval_fences_and_arms.py`) | `python-tests-migrate` (a `backend-*` shard) |
+| Drop any GNU Health locked ID (`35–38`), allow App #2 locked IDs, or allow unknown/omitted `app_id` | `TestSubjectAndProvenanceFences.test_locked_gnuhealth_and_second_app_subjects_and_unknown_app_refused` | `python-tests-migrate` (a `backend-*` shard) |
+| Relax model provenance regex to admit `Qwen`, `qwen3-asr`, `canary-qwen`, `wespeaker`, `3dspeaker`, `UI-TARS`, or `deepseek` (while keeping `nemotron-nano` allowed) | `TestSubjectAndProvenanceFences.test_model_provenance_fence_and_runtime_host_js_parity` | `python-tests-migrate` (a `backend-*` shard) |
+| Allow non-loopback model URLs, credentials in URLs, or HTTP `302` off-device redirects | `TestSubjectAndProvenanceFences.test_localhost_url_fence_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate` (a `backend-*` shard) |
+| Remove `Sign`, `EPCS`, `password`, `MFA`, or unlabelled-control check (including live model output instructing `click` on `Sign Note`) | `TestSubjectAndProvenanceFences.test_hard_stop_action_targets_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate` (a `backend-*` shard) |
+| Allow screenshot or `visual_hints` into `a11y_tree` modality | `TestContractsAndFourArmHarness.test_modality_fence_strips_visual_data_on_a11y_tree_only` | `python-tests-migrate` (a `backend-*` shard) |
+| Allow non-loopback bind, locked subject HTTP `200`, or `sign_final_note` / `sign_and_transmit_epcs` submission on unseen App #2 | `TestUnseenSecondAppServer.test_non_loopback_bind_is_refused` & `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` (`tests/unit/test_w1_second_app_and_speech.py`) | `python-tests-migrate` (a `backend-*` shard) |
+| Allow held-out PriMock57 overlap, >0 bytes local audio egress, `qwen3_asr` arm, or silent substitution on ambiguous drug ties | `TestPriMock57SpeechBaselineScorer` (`tests/unit/test_w1_second_app_and_speech.py`) | `python-tests-migrate` (a `backend-*` shard) |
 | Leak typed values, subject names/DOBs/IDs, or password PINs into recipes recorded on unseen App #2 SPA DOM | `clients/extension/test/second-app-generalization.test.mjs` | `web-test-build` (`Extension unit tests`) |
+| Drop the `:cloud` / `-cloud` refusal, or let either live provider skip it; admit `yi:34b` or `glm:latest` | `test_cloud_forwarding_tags_refused_on_both_live_providers` & `test_yi_and_glm_ollama_tags_refused_without_catching_lookalikes` | `python-tests-migrate` (a `backend-*` shard) |
+| Trust the model's claimed control name or an id not on the page; use system proxy settings | `test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate` (a `backend-*` shard) |
+| Score an empty slice as `1.0`, call synthetic scores model evidence, or accept duplicate episode IDs | `test_unmeasured_slices_report_none_and_synthetic_scores_are_not_model_evidence` & `test_duplicate_episode_ids_refused_in_jsonl_and_folder_datasets` | `python-tests-migrate` (a `backend-*` shard) |
+| Turn the App #2 action or field allow-list back into a deny-list | `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` & `test_passcode_and_unknown_fields_are_never_stored` | `python-tests-migrate` (a `backend-*` shard) |
+| Pass the drug gate with no drug terms, omit the held-out list, or round `0.9` egress bytes to `0` | `test_no_drug_terms_means_unmeasured_not_passed` & `test_bundle_needs_a_held_out_list_and_exact_egress_numbers` | `python-tests-migrate` (a `backend-*` shard) |

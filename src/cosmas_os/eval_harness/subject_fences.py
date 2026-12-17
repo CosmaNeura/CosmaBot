@@ -41,19 +41,24 @@ _FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"deepseek", re.IGNORECASE),
     re.compile(r"baichuan", re.IGNORECASE),
     re.compile(r"chatglm", re.IGNORECASE),
-    re.compile(r"(?:^|[/:_-])glm[-_0-9]", re.IGNORECASE),
+    re.compile(r"(?:^|[/:_-])glm(?:[-_:0-9]|$)", re.IGNORECASE),
     re.compile(r"internlm", re.IGNORECASE),
-    re.compile(r"(?:^|[/:_-])yi[-_0-9]", re.IGNORECASE),
+    re.compile(r"(?:^|[/:_-])yi(?:[-_:0-9]|$)", re.IGNORECASE),
     re.compile(r"minicpm", re.IGNORECASE),
 )
 
+# Ollama serves ":cloud" / "-cloud" tags by forwarding the prompt to a remote service
+# through the local port. Parity with runtime-host assertLocalModelTag (CB-03).
+CLOUD_MODEL_TAG_PATTERN = r"[:-]cloud$"
+_CLOUD_MODEL_TAG_RE = re.compile(CLOUD_MODEL_TAG_PATTERN, re.IGNORECASE)
+
 _PASSWORD_OR_MFA_RE = re.compile(
-    r"\b(?:password|passcode|passphrase|mfa|2fa|two[- ]factor|otp|one[- ]time[- ]code|authenticator|verification[- ]code|pin[- ]code)\b",
+    r"\b(?:password|passcode|passphrase|mfa|2fa|two[- ]factor|otp|one[- ]time[- ]code|authenticator|verification[- ]code|pin)\b",
     re.IGNORECASE,
 )
 
 _SIGN_OR_EPCS_RE = re.compile(
-    r"\b(?:sign|e-sign|esign|co-sign|cosign|signature|epcs|controlled[- ]substance)\b",
+    r"\b(?:(?:e|co)?-?sign(?:ed|ing|ature|atures)?|epcs|controlled[- ]substances?)\b",
     re.IGNORECASE,
 )
 
@@ -121,6 +126,14 @@ def assert_allowed_model_tag(model_tag: object) -> str:
                 f"Chinese-origin or excluded model tag refused: {model_tag!r}",
             )
     return model_tag
+
+
+def assert_local_model_tag(model_tag: object) -> str:
+    """Provenance check plus refusal of tags that a local server forwards to the cloud."""
+    tag = assert_allowed_model_tag(model_tag)
+    if _CLOUD_MODEL_TAG_RE.search(tag):
+        raise EvalFenceError("cloud_model", f"cloud-hosted model tag refused: {tag!r}")
+    return tag
 
 
 def assert_localhost_url(url: object) -> str:

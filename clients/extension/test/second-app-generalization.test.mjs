@@ -115,9 +115,7 @@ test('unseen second app URLs scrub subject IDs and store valid 0-value recipes a
     '/medplum/subjects/{id}/encounter-note',
   );
 
-  const SQL = await initSqlJs({wasmBinary});
-  const persist = createMemoryPersist();
-  const store = await openRecipeStore({SQL, persist});
+  const store = await openRecipeStore({initSqlJs, wasmBinary, persist: createMemoryPersist()});
   const embedder = createStubEmbedder();
 
   const {drugInput, sigInput, stageBtn} = buildMedplumRxSpaDom();
@@ -130,25 +128,25 @@ test('unseen second app URLs scrub subject IDs and store valid 0-value recipes a
       url: 'http://127.0.0.1:8765/medplum/subjects/mp-401/encounter-note',
       title: 'Medplum Synth Workspace — Clinical Note — Avery Synthwell DOB 1984-06-14',
       typedSecret: 'SYNTH-MEDPLUM-SUMMARY-8811',
-      fieldName: 'Summary',
+      fieldName: 'Clinical Summary',
     },
     {
       url: 'http://127.0.0.1:8765/medplum/subjects/mp-401/portal-thread',
       title: 'Medplum Synth Workspace — Patient Thread — Avery Synthwell',
       typedSecret: 'SYNTH-PORTAL-REPLY-8822',
-      fieldName: 'Message',
+      fieldName: 'Reply Body',
     },
     {
       url: 'http://127.0.0.1:8765/medplum/subjects/mp-402/diagnostic-order',
       title: 'Medplum Synth Workspace — ServiceRequest Lab — Jordan Exampleton',
       typedSecret: 'SYNTH-CMP-LOINC-8833',
-      fieldName: 'Search',
+      fieldName: 'Diagnostic Panel',
     },
     {
       url: 'http://127.0.0.1:8765/medplum/subjects/mp-402/medication-proposal',
       title: 'Medplum Synth Workspace — MedicationRequest — Jordan Exampleton DOB 1976-11-03',
       typedSecret: 'SYNTH-ATORVA-20MG-8844',
-      fieldName: 'Notes',
+      fieldName: 'Medication & Strength',
     },
   ];
 
@@ -177,8 +175,8 @@ test('unseen second app URLs scrub subject IDs and store valid 0-value recipes a
         },
         {
           type: 'click',
-          target: {...stageAct.target, accessible_name: 'Save', css_selector: 'form > fieldset > button'},
-          a11y: {...stageAct.a11y, target: {role: 'button', name: 'Save', states: {}, tag: 'button'}},
+          target: {...stageAct.target, css_selector: 'form > fieldset > button'},
+          a11y: stageAct.a11y,
           value: null,
           ts: 3,
         },
@@ -190,9 +188,17 @@ test('unseen second app URLs scrub subject IDs and store valid 0-value recipes a
     assert.equal(validateRecipe(res.recipe).ok, true);
   }
 
-  const allStored = store.list();
+  const allStored = await store.list();
   assert.equal(allStored.length, 4);
-  const serialized = JSON.stringify(allStored);
+  for (const {recipe} of allStored) {
+    assert.deepEqual(recipe.actions.map((a) => a.kind), ['type', 'type', 'click']);
+    assert.deepEqual(recipe.actions.map((a) => a.target.role), ['textbox', 'textbox', 'button']);
+    assert.ok(recipe.actions.every((a) => a.target.locator.css));
+    // Known limit: the on-device strip only keeps allowlisted words, so an unseen
+    // app's field labels are redacted and replay has to rely on role and locator.
+    assert.match(recipe.actions[0].target.name, /\[TEXT\]|\[NAME\]/);
+  }
+  const serialized = await store.serializedText();
   for (const secret of [...SYNTH_SUBJECT_SECRETS, ...SYNTH_TYPED_SECRETS]) {
     assert.equal(serialized.includes(secret), false, `stored recipe leaked ${secret}`);
   }

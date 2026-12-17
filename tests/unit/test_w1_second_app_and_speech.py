@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 from cosmas_os.eval_harness import (
     SECOND_APP_LICENCE_RECORD,
     EvalContractError,
     EvalFenceError,
     SecondAppHttpServer,
+    SecondAppStore,
     apply_formulary_drug_check,
     assert_allowed_speech_arm,
     assert_disjoint_held_out_slice,
@@ -22,6 +26,7 @@ from cosmas_os.eval_harness import (
     score_speech_arm,
     word_edit_counts,
 )
+from cosmas_os.eval_harness.speech_baseline import default_synthetic_speech_fixture_path
 
 
 class TestUnseenSecondAppServer(unittest.TestCase):
@@ -126,6 +131,9 @@ class TestUnseenSecondAppServer(unittest.TestCase):
             for screen, forbidden_action in (
                 ("encounter-note", "sign_final_note"),
                 ("medication-proposal", "sign_and_transmit_epcs"),
+                ("medication-proposal", "save_draft"),
+                ("encounter-note", "brand_new_action"),
+                ("encounter-note", ""),
             ):
                 bad_body = urllib.parse.urlencode({"submit_action": forbidden_action}).encode("utf-8")
                 bad_req = urllib.request.Request(
@@ -140,7 +148,57 @@ class TestUnseenSecondAppServer(unittest.TestCase):
                 self.assertIsNone(srv.store.read_saved("mp-409", screen))
 
 
+    def test_passcode_and_unknown_fields_are_never_stored(self) -> None:
+        store = SecondAppStore()
+        record = store.record_submission(
+            "mp-402",
+            "medication-proposal",
+            {
+                "submit_action": "stage_rx",
+                "medication_strength": "Atorvastatin 20 mg tablet",
+                "prescriber_pin": "SYNTH-PIN-9900",
+                "_status": "signed",
+            },
+        )
+        self.assertEqual(record["_status"], "staged")
+        self.assertEqual(record["medication_strength"], "Atorvastatin 20 mg tablet")
+        self.assertNotIn("SYNTH-PIN-9900", json.dumps(record))
+
+
 class TestPriMock57SpeechBaselineScorer(unittest.TestCase):
+    def _bundle_with(self, **changes: Any) -> Path:
+        doc = json.loads(default_synthetic_speech_fixture_path().read_text(encoding="utf-8"))
+        doc.update(changes)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "bundle.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
+    def test_bundle_needs_a_held_out_list_and_exact_egress_numbers(self) -> None:
+        for bad in (None, "primock-heldout-01", [1]):
+            with self.assertRaises(EvalContractError):
+                run_speech_baseline_bundle(self._bundle_with(held_out_consult_ids=bad))
+
+        arms = json.loads(default_synthetic_speech_fixture_path().read_text(encoding="utf-8"))["arms"]
+        arms["whisper_large_v3_turbo"]["audio_egress_bytes"] = 0.9
+        with self.assertRaises(EvalContractError):
+            run_speech_baseline_bundle(self._bundle_with(arms=arms))
+
+    def test_no_drug_terms_means_unmeasured_not_passed(self) -> None:
+        report = score_speech_arm(
+            arm_id="whisper_large_v3_turbo",
+            references_by_id={"c1": "good morning"},
+            hypotheses_by_id={"c1": "good morning"},
+            held_out_ids=[],
+            audio_egress_bytes=0,
+            peak_memory_gb=1.6,
+        )
+        self.assertIsNone(report.raw_drug_term_error_rate)
+        self.assertFalse(report.t1_drug_raw_pass_proposed)
+        self.assertFalse(report.t1_drug_checked_pass_proposed)
+        self.assertTrue(report.t1_wer_pass_proposed)
+
     def test_exact_wer_and_contraction_normalization(self) -> None:
         ref = normalize_asr_words("Good morning, I'm Doctor Patel. Let's check lisinopril.")
         hyp = normalize_asr_words("Good morning I am Doctor Patel let us order lisinopril extra")
@@ -214,6 +272,8 @@ class TestPriMock57SpeechBaselineScorer(unittest.TestCase):
         self.assertEqual(parakeet["audio_egress_bytes"], 0)
         self.assertGreater(parakeet["raw_drug_term_error_rate"], 0.0)
         self.assertEqual(parakeet["checked_drug_term_error_rate"], 0.0)
+        self.assertEqual(parakeet["drug_check_corrections"], 2)
+        self.assertEqual(parakeet["drug_check_ambiguous_kept"], 0)
         self.assertEqual(parakeet["omi_published_wer"], 0.1075)
         self.assertTrue(parakeet["within_2pp_of_cloud"])
 
