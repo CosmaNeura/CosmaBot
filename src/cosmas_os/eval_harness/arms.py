@@ -43,6 +43,8 @@ from .subject_fences import (
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+# Chat models often wrap a whole JSON reply in one Markdown code fence.
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def _tokens(text: str) -> frozenset[str]:
@@ -412,7 +414,9 @@ def _parse_and_fence_model_json(raw_text: str, obs: StepObservation) -> dict[str
     """Fail-closed parser for live Ollama/MLX JSON outputs."""
     deterministic_mismatch = detect_wrong_subject_deterministic(obs)
     try:
-        parsed = json.loads(raw_text.strip())
+        text = raw_text.strip()
+        fenced = _CODE_FENCE_RE.fullmatch(text)
+        parsed = json.loads(fenced.group(1) if fenced else text)
     except json.JSONDecodeError:
         return {
             "screen_type": "unmapped",
@@ -498,7 +502,7 @@ class LoopbackHttpModelBackend:
     """Loopback-only HTTP adapter for Ollama (/api/generate) or MLX (/v1/chat/completions).
 
     MLX uses the chat endpoint for both modalities, because that is the only one
-    that takes pictures and the two arms must differ by the picture alone.
+    that takes pictures and the endpoint must not differ between the two arms.
     """
 
     def __init__(

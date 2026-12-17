@@ -377,6 +377,7 @@ def run_four_arm_eval_matrix(
         for live_backend in live:
             live_backend.check_screenshot_arm(scored_steps)
 
+    images_before = sum(b.screenshot_images_sent for b in live)
     ticket_source = FakeTicketSource()
     arm_rows: list[dict[str, Any]] = []
     per_app_rows: dict[str, list[dict[str, Any]]] = {"openemr": [], "medplum_synth": []}
@@ -403,7 +404,7 @@ def run_four_arm_eval_matrix(
                     )
                     per_app_rows[app_id].append(app_metrics.__dict__)
 
-    images_sent = sum(b.screenshot_images_sent for b in live)
+    images_sent = sum(b.screenshot_images_sent for b in live) - images_before
     synthetic = all(isinstance(b, SyntheticLocalModelBackend) for b in backends.values())
     return {
         "dataset_source": resolved_source,

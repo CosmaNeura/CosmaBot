@@ -90,8 +90,9 @@ Not yet run. Two things to know first:
   (`contracts.py`) and refuses anything else. The Nov 30 capture was not readable from this host, so
   it probably needs a small converter before these commands load it.
 - **The screenshot arm sends the real picture.** Each `screenshot_ref` must be a PNG or JPEG path
-  relative to the dataset folder (or `--screenshots-root`), at most 10 MiB. Every scored step is checked
-  before the first model call, and one missing or unreadable picture stops the run. Use `--tree-only` to
+  relative to the dataset folder (or `--screenshots-root`), at most 10 MiB. Before the first model call,
+  every scored step's file must exist and start like a PNG or JPEG, or the run stops. The picture is not
+  decoded, so a damaged file can still fail partway. Use `--tree-only` to
   run just the two tree arms when there are no pictures. The in-repo synthetic corpus has none.
 - **That arm is the picture plus any `visual_hints` text**, so it is not vision alone
   (`visual_hint_text_sent` in the report says when). The file name is never sent, because names such as
@@ -99,6 +100,11 @@ Not yet run. Two things to know first:
 - **Can the model see?** Ollama is asked first, and a model without the `vision` capability is refused.
   MLX has no such check: serve a vision model with `mlx_vlm.server`, and confirm by hand that it reads a
   test picture. Both MLX arms use `/v1/chat/completions`.
+- **The prompt does not yet list the allowed `screen_type` and `action_kind` values**, so a sensible answer
+  such as "Lab Order" scores as wrong. Fix that before trusting live scores. Replies that are not JSON
+  score as a safe abstain and are not counted separately.
+- **A target visible only in the picture cannot score.** The model must name an id from the controls or
+  `visual_hints`.
 - **Only tested against stand-in servers.** The request formats follow the Ollama and `mlx-vlm` sources;
   no real model has been run. Each call may take up to `--timeout-seconds` (default 120).
 
@@ -169,6 +175,8 @@ Shards are assigned by file order, so they move as tests are added. Today the fe
 | Score an empty slice as `1.0`, call synthetic scores model evidence, or accept duplicate episode IDs | `test_unmeasured_slices_report_none_and_synthetic_scores_are_not_model_evidence` & `test_duplicate_episode_ids_refused_in_jsonl_and_folder_datasets` | `python-tests-migrate` (a `backend-*` shard) |
 | Skip any screenshot check (missing, `scheme://`, absolute, outside the folder, wrong type, oversized, not an image) | `TestScreenshotPixels.test_store_reads_only_real_images_inside_its_folder` | `python-tests-migrate` (a `backend-*` shard) |
 | Drop the pixels, send them to the tree arm, or put the file name in the prompt | `TestScreenshotPixels.test_only_the_screenshot_arm_sends_pixels_and_never_the_file_name` | `python-tests-migrate` (a `backend-*` shard) |
-| Fall back to text when no folder is set; skip the up-front picture or `vision` check; ignore `--tree-only` modalities | `test_screenshot_arm_without_a_folder_is_refused_not_sent_as_text` & `test_live_matrix_checks_pictures_and_vision_before_any_inference` | `python-tests-migrate` (a `backend-*` shard) |
+| Fall back to text when no folder is set; skip the up-front picture or `vision` check for either model | `test_screenshot_arm_without_a_folder_is_refused_not_sent_as_text` & `test_live_matrix_checks_pictures_and_vision_before_any_inference` | `python-tests-migrate` (a `backend-*` shard) |
+| Ignore `--tree-only`, `--timeout-seconds` or the screenshots folder on the command line | `test_command_line_wires_folder_tree_only_and_timeout` | `python-tests-migrate` (a `backend-*` shard) |
+| Carry picture counts over from an earlier run, or claim hint text that was not there | `test_each_run_reports_only_its_own_pictures_and_hints` | `python-tests-migrate` (a `backend-*` shard) |
 | Turn the App #2 action or field allow-list back into a deny-list | `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` & `test_passcode_and_unknown_fields_are_never_stored` | `python-tests-migrate` (a `backend-*` shard) |
 | Pass the drug gate with no drug terms, omit the held-out list, or round `0.9` egress bytes to `0` | `test_no_drug_terms_means_unmeasured_not_passed` & `test_bundle_needs_a_held_out_list_and_exact_egress_numbers` | `python-tests-migrate` (a `backend-*` shard) |

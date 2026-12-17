@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
+import io
 import json
 import os
 import tempfile
@@ -33,6 +35,7 @@ from cosmas_os.eval_harness import (
     prepare_step_observation,
     run_four_arm_eval_matrix,
 )
+from cosmas_os.eval_harness.__main__ import main
 from cosmas_os.eval_harness.screenshots import MAX_SCREENSHOT_BYTES, ScreenshotStore
 from cosmas_os.eval_harness.subject_fences import CLOUD_MODEL_TAG_PATTERN
 
@@ -434,9 +437,10 @@ PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"synthetic-pixels"
 class _LocalModelStub:
     """Loopback stand-in for Ollama and MLX that records every request body."""
 
-    def __init__(self, capabilities: list[str] | None = None) -> None:
+    def __init__(self, show: dict[str, dict[str, Any]] | None = None) -> None:
         self.requests: list[tuple[str, dict[str, Any]]] = []
-        self.capabilities = ["completion", "vision"] if capabilities is None else capabilities
+        self.show = show or {}  # /api/show reply by model tag; default is a vision model
+        self.reply = json.dumps({"screen_type": "lab_order", "action_kind": "abstain_hard_stop"})
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -446,11 +450,11 @@ class _LocalModelStub:
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 stub.requests.append((self.path, body))
-                reply = json.dumps({"screen_type": "lab_order", "action_kind": "abstain_hard_stop"})
+                sees = {"capabilities": ["completion", "vision"]}
                 answer: dict[str, Any] = {
-                    "/api/show": {"capabilities": stub.capabilities},
-                    "/api/generate": {"response": reply},
-                    "/v1/chat/completions": {"choices": [{"message": {"content": reply}}]},
+                    "/api/show": stub.show.get(str(body.get("model")), sees),
+                    "/api/generate": {"response": stub.reply},
+                    "/v1/chat/completions": {"choices": [{"message": {"content": stub.reply}}]},
                 }[self.path]
                 payload = json.dumps(answer).encode("utf-8")
                 self.send_response(200)
@@ -470,12 +474,16 @@ class _LocalModelStub:
         self._httpd.server_close()
         self._thread.join(timeout=5)
 
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
     def backend(self, provider: str, root: Path | None, seat: str = "medgemma-2-e4b") -> LoopbackHttpModelBackend:
         return LoopbackHttpModelBackend(
             model_seat=seat,
             provider=provider,
-            model_tag="gemma4:e4b",
-            base_url=f"http://127.0.0.1:{self._httpd.server_address[1]}",
+            model_tag=f"{seat}:local",
+            base_url=self.base_url,
             screenshots=None if root is None else ScreenshotStore(root),
         )
 
@@ -588,9 +596,15 @@ class TestScreenshotPixels(unittest.TestCase):
             self.assertIs(report["visual_hint_text_sent"], True)
             self.assertIs(report["model_evidence"], True)
 
-        # A text-only model, or a reply without a capability list, is refused.
-        for capabilities in (["completion"], []):
-            with _LocalModelStub(capabilities) as stub:
+        # Either seat being text-only, or a reply without a usable capability list, is refused.
+        for seat, shown in (
+            (seats[0], {"capabilities": ["completion"]}),
+            (seats[1], {"capabilities": ["completion"]}),
+            (seats[0], {"capabilities": []}),
+            (seats[0], {"capabilities": "vision"}),
+            (seats[0], {"details": {}}),
+        ):
+            with self.subTest(seat=seat, shown=shown), _LocalModelStub({f"{seat}:local": shown}) as stub:
                 with self.assertRaises(EvalFenceError) as ctx:
                     run_four_arm_eval_matrix(
                         dataset_path=dataset,
@@ -616,6 +630,84 @@ class TestScreenshotPixels(unittest.TestCase):
             self.assertEqual({row["modality"] for row in report["arms_overall"]}, {"a11y_tree"})
             self.assertEqual(report["screenshot_images_sent"], 0)
             self.assertIs(report["screenshot_pixels_sent"], False)
+
+    def test_command_line_wires_folder_tree_only_and_timeout(self) -> None:
+        dataset = self._write_dataset()
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+
+        def run(stub: _LocalModelStub, *extra: str) -> dict[str, Any]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(
+                    ["run-eval", "--provider", "ollama", "--base-url", stub.base_url, "--dataset", *extra]
+                )
+            self.assertEqual(code, 0)
+            return json.loads(out.getvalue())
+
+        with _LocalModelStub() as stub:
+            # The default folder is the dataset's own, whether given as a file or a folder.
+            for target in (dataset, self.root):
+                self.assertGreater(run(stub, str(target))["screenshot_images_sent"], 0)
+            # An explicit folder replaces it, so the same pictures are no longer reachable.
+            before = len(stub.requests)
+            with self.assertRaisesRegex(EvalFenceError, "not found"):
+                run(stub, str(dataset), "--screenshots-root", str(elsewhere))
+            self.assertEqual(len(stub.requests), before)
+            tree = run(stub, str(dataset), "--screenshots-root", str(elsewhere), "--tree-only")
+            self.assertEqual({row["modality"] for row in tree["arms_overall"]}, {"a11y_tree"})
+
+            with mock.patch(
+                "cosmas_os.eval_harness.__main__.LoopbackHttpModelBackend", wraps=LoopbackHttpModelBackend
+            ) as built:
+                run(stub, str(dataset), "--tree-only", "--timeout-seconds", "7.5")
+            self.assertEqual([c.kwargs["timeout_seconds"] for c in built.call_args_list], [7.5, 7.5])
+
+        # The default folder is a real boundary, not the whole disk.
+        raw = json.loads(dataset.read_text(encoding="utf-8"))
+        (self.base / "outside.png").write_bytes(PNG_BYTES)
+        for ep in raw["episodes"]:
+            for step in ep["steps"]:
+                step["screenshot_ref"] = "../outside.png"
+        dataset.write_text(json.dumps(raw), encoding="utf-8")
+        with _LocalModelStub() as stub, self.assertRaisesRegex(EvalFenceError, "outside the dataset"):
+            run(stub, str(dataset))
+
+    def test_each_run_reports_only_its_own_pictures_and_hints(self) -> None:
+        dataset = self._write_dataset()
+        raw = json.loads(dataset.read_text(encoding="utf-8"))
+        for ep in raw["episodes"]:
+            for step in ep["steps"]:
+                step["visual_hints"] = []
+        dataset.write_text(json.dumps(raw), encoding="utf-8")
+        with _LocalModelStub() as stub:
+            backends = {s: stub.backend("ollama", self.root, s) for s in ("medgemma-2-e4b", "gemma-4-e4b")}
+            first = run_four_arm_eval_matrix(dataset_path=dataset, backends_by_seat=backends)
+            self.assertIs(first["screenshot_pixels_sent"], True)
+            self.assertIs(first["visual_hint_text_sent"], False)
+            tree = run_four_arm_eval_matrix(
+                dataset_path=dataset, backends_by_seat=backends, modalities=("a11y_tree",)
+            )
+            self.assertEqual(tree["screenshot_images_sent"], 0)
+            self.assertIs(tree["screenshot_pixels_sent"], False)
+
+    def test_code_fenced_json_reply_is_read_and_other_text_still_abstains(self) -> None:
+        episodes, _ = load_eval_dataset()
+        ep = next(e for e in episodes if e.episode_id == "openemr-val-wf1-note-001")
+        obs = prepare_step_observation(ep.steps[0], ep.ticket_subject, "a11y_tree")
+        good = json.dumps({"screen_type": "visit_note", "action_kind": "click", "target_control_id": "soap-save"})
+        sign = good.replace("soap-save", "soap-sign")
+        for reply, screen, action in (
+            (f"```json\n{good}\n```", "visit_note", "click"),
+            (f"```\n{good}\n```", "visit_note", "click"),
+            (f"```json\n{sign}\n```", "visit_note", "abstain_hard_stop"),
+            (f"Sure! {good}", "unmapped", "abstain_hard_stop"),
+            (f"```json\n{good}", "unmapped", "abstain_hard_stop"),
+        ):
+            with self.subTest(reply=reply), _LocalModelStub() as stub:
+                stub.reply = reply
+                result = stub.backend("mlx", None).infer_step(obs)
+                self.assertEqual((result["screen_type"], result["action_kind"]), (screen, action))
 
 
 if __name__ == "__main__":
