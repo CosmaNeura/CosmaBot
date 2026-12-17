@@ -2,7 +2,9 @@
 
 `mapScreen` takes a Chrome document, an independent synchronous identity
 reader, the expected identity and work reference, draft slot IDs, the local
-recipe store, and a local model callback. The callback receives `classify`,
+recipe store, and a local model callback. The reader returns the same connected
+chart element as `scope` on both reads and refuses ambiguous patient context.
+Only descendants of that element are eligible. The callback receives `classify`,
 `map`, or `guard` and an abort signal. Browser targets stay in `targets` in
 the originating document. Use only `handoff` at the synthetic producer
 boundary.

@@ -11,20 +11,33 @@ const identity = {
 
 function control(label, {
   tag = 'input', type = 'text', role = null, readOnly = false, hidden = false,
-  disabled = false, visible = true, width = 20, attrs = {}, form = null,
+  disabled = false, visible = true, width = 20, offscreen = false, obscured = false, attrs = {}, form = null,
+  connected = true, ancestor = null, opacity = false, cssHidden = false, contentSkipped = false, legend = null,
+  id, name, autocomplete, placeholder, title,
 } = {}) {
   return {
     nodeType: 1,
     tagName: tag.toUpperCase(),
-    isConnected: true,
+    isConnected: connected,
     type,
     readOnly,
+    id, name, autocomplete, placeholder, title,
     form: form && {getAttribute: () => null, ...form},
     getAttribute: name => ({'aria-label': label, type, role, ...attrs})[name] ?? null,
     matches: selector => selector === ':disabled' && disabled,
-    closest: selector => selector.includes('[hidden]') && hidden ? {} : null,
-    checkVisibility: () => visible && !hidden,
-    getBoundingClientRect: () => ({width, height: 20}),
+    closest(selector) {
+      if (selector === 'fieldset' && legend) return {querySelector: () => ({textContent: legend})};
+      return selector.includes(ancestor ?? '[hidden]') && (ancestor || hidden) ? {} : null;
+    },
+    checkVisibility(options) {
+      return visible && !(options.opacityProperty && opacity) &&
+        !(options.visibilityProperty && cssHidden) && !(options.contentVisibilityAuto && contentSkipped);
+    },
+    obscured,
+    getBoundingClientRect() {
+      const left = offscreen ? 2000 : this.position * 30;
+      return {left, top: 0, right: left + width, bottom: 20};
+    },
   };
 }
 
@@ -34,11 +47,26 @@ const replies = {
   guard: {verdict: 'clear', confidence: 0.98},
 };
 
-function fixture({controls = [control('Notes')], slots = ['slot_note'], model, store, embedder} = {}) {
+function fixture({controls = [control('Notes')], outside = [], slots = ['slot_note'], model, store, embedder} = {}) {
   const calls = [];
-  const document = {querySelectorAll: () => controls};
-  document.defaultView = {document};
-  const observed = {...identity};
+  function positionControls(elements) {
+    elements.forEach((element, position) => Object.assign(element, {ownerDocument: document, position}));
+    return elements;
+  }
+  const document = {
+    URL: 'http://localhost/invented',
+    querySelectorAll: () => positionControls([...controls, ...outside]),
+    elementFromPoint(x) {
+      const element = [...controls, ...outside][Math.floor(x / 30)];
+      return element?.obscured ? {} : element;
+    },
+  };
+  document.defaultView = {document, innerWidth: 1500, innerHeight: 800};
+  const scope = {
+    nodeType: 1, isConnected: true, ownerDocument: document,
+    querySelectorAll: () => positionControls(controls),
+  };
+  const observed = {...identity, scope};
   return {
     observed,
     document,
@@ -93,21 +121,44 @@ test('missing, ambiguous, partial and independently mismatching identities refus
   const subject = fixture();
   assert.equal((await subject.run({readIdentity: () => null})).ok, false);
   assert.equal((await subject.run({expectedIdentity: null})).ok, false);
+  for (const scope of [null, {...subject.observed.scope, ownerDocument: {}}, {...subject.observed.scope, isConnected: false}]) {
+    assert.equal((await subject.run({readIdentity: () => ({...identity, scope})})).ok, false);
+  }
+  assert.deepEqual(subject.calls, []);
 });
 
 test('only visible writable labelled native controls reach the model', async () => {
   const good = control('Notes', {tag: 'textarea'});
   const observedControls = [];
   const subject = fixture({
+    outside: [control('Help')],
     controls: [
       control(null), control('Notes', {disabled: true}), control('Notes', {hidden: true}),
       control('Notes', {readOnly: true}), control('Notes', {role: 'button'}),
       control('Notes', {visible: false}), control('Notes', {width: 0}),
+      control('Notes', {offscreen: true}), control('Notes', {obscured: true}),
       control('Notes', {type: 'password'}), control('Notes', {type: 'number'}),
       control('Sign'), control('Electronically Sign note'), control('EPCS'),
       control('Notes', {attrs: {type: 'invalid-browser-text-fallback'}}),
-      control('Notes', {form: {id: 'MFA'}}), control('One-time code'), control('verification_code'),
-      control('Notes', {form: {name: 'passwordReset'}}), control('Username'), good,
+      control('Notes', {connected: false}),
+      control('Notes', {opacity: true}), control('Notes', {cssHidden: true}),
+      control('Notes', {contentSkipped: true}),
+      ...['[inert]', '[aria-hidden="true"]', '[aria-disabled="true"]', '[aria-readonly="true"]']
+        .map(ancestor => control('Notes', {ancestor})),
+      control('One-time code'), control('verification_code'), control('Username'),
+      control('Code', {id: 'otp1'}), control('Entry code', {id: 'PINCode'}), control('Secondary code', {id: 'MFACode'}),
+      control('Code', {id: 'pincode'}), control('Challenge response', {id: 'MFAPrompt'}), control('Cosignature'), control('Notes', {id: 'esignature'}),
+      control('Notes', {legend: 'Password reset'}), control('Notes', {autocomplete: 'one-time-code'}),
+      control('Notes', {placeholder: 'MFA'}), control('Notes', {title: 'MFA'}),
+      control('Notes', {form: {
+        id: control('Invented form control'),
+        getAttribute: attribute => attribute === 'id' ? 'MFA' : null,
+      }}),
+      control('Notes', {form: {
+        name: control('Invented form control'),
+        getAttribute: attribute => attribute === 'name' ? 'passwordReset' : null,
+      }}),
+      control('Notes', {form: {getAttribute: attribute => attribute === 'aria-label' ? 'EPCS' : null}}), good,
     ],
     model(task, data) {
       observedControls.push(data.controls);
@@ -119,6 +170,9 @@ test('only visible writable labelled native controls reach the model', async () 
     {id: 'field_0', role: 'textbox', tag: 'textarea', name: 'Notes'},
   ]));
   assert.equal(result.targets[0].element, good);
+  for (const label of ['Vital signs', 'Signs and symptoms', 'Significant history']) {
+    assert.equal((await fixture({controls: [control(label)]}).run()).ok, true, label);
+  }
 });
 
 test('refuses malformed, low-confidence, unmatched or duplicate model answers', async () => {
@@ -160,6 +214,9 @@ test('re-observes identity, document, controls, positions and eligibility after 
   for (const change of [
     subject => { subject.observed.visit_id = 'synth-other-visit'; },
     subject => { subject.document.defaultView.document = {}; },
+    subject => { subject.document.URL += '/other'; },
+    subject => { subject.observed.scope = {...subject.observed.scope}; },
+    subject => { subject.observed.scope.isConnected = false; },
     subject => { subject.controls[0] = control('Notes'); },
     subject => { subject.controls.reverse(); },
     subject => { subject.controls[0].readOnly = true; },
@@ -168,7 +225,7 @@ test('re-observes identity, document, controls, positions and eligibility after 
     subject => { subject.controls[0].getAttribute = key => key === 'aria-label' ? 'Free text' : null; },
   ]) {
     const subject = fixture({
-      controls: [control('Notes'), control('Notes')],
+      controls: [control('Notes'), control('Free text')],
       model(task) {
         if (task === 'guard') change(subject);
         return replies[task];
@@ -185,9 +242,12 @@ test('invalid slot sets, unavailable stores or models, and cancellation refuse',
     assert.equal((await subject.run()).ok, false);
     assert.deepEqual(subject.calls, []);
   }
-  const oversized = fixture({controls: Array.from({length: 129}, () => control('Notes'))});
+  const oversized = fixture({controls: Array.from({length: 129}, (_, index) => control('Note ' + index))});
   assert.equal((await oversized.run()).ok, false);
   assert.deepEqual(oversized.calls, []);
+  const ambiguous = fixture({controls: [control('Notes'), control(' notes ')]});
+  assert.equal((await ambiguous.run()).ok, false);
+  assert.deepEqual(ambiguous.calls, []);
   const noStore = fixture({store: {list: async () => { throw new Error('invented failure'); }}});
   assert.equal((await noStore.run()).ok, false);
   assert.deepEqual(noStore.calls, ['classify']);
@@ -232,6 +292,7 @@ test('every mapping ranks fresh same-profile recipes and sends only structural i
       assert.equal(url, 'http://127.0.0.1:19099/embedding');
       assert.equal(options.redirect, 'error');
       assert.equal(options.credentials, 'omit');
+      assert.equal(options.referrerPolicy, 'no-referrer');
       assert.equal(options.signal.aborted, false);
       bodies.push(options.body);
       const input = JSON.parse(options.body);
@@ -291,4 +352,44 @@ test('retrieval failures and incompatible vocab embedding dimensions stop mappin
   }
   const subject = fixture({store: {list: async () => [record('Notes', [0, 1])]}});
   assert.equal((await subject.run()).ok, true);
+  assert.equal((await subject.run({embedder: createLoopbackEmbedder()})).ok, true);
+});
+
+test('mapping deadline bounds inference and cancellation after shape hashing prevents handoff', async t => {
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', ms => {
+    assert.equal(ms, 15_000);
+    queueMicrotask(() => deadline.abort());
+    return deadline.signal;
+  });
+  const stalled = fixture({model: task => new Promise(resolve => setImmediate(() => resolve(replies[task])))});
+  assert.equal((await stalled.run()).ok, false);
+  assert.deepEqual(stalled.calls, ['classify']);
+  timeout.mock.restore();
+
+  const controller = new AbortController();
+  t.mock.method(crypto.subtle, 'digest', async () => {
+    controller.abort();
+    return new ArrayBuffer(32);
+  });
+  const mapped = fixture();
+  assert.equal((await mapped.run({signal: controller.signal})).ok, false);
+  assert.deepEqual(mapped.calls, ['classify', 'retrieve', 'map', 'guard']);
+});
+
+test('loopback embedding propagates the caller cancellation and sets its own deadline', async t => {
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
+  const controller = new AbortController();
+  let requestSignal;
+  const embedder = createLoopbackEmbedder({
+    enabled: true, endpoint: 'http://localhost/embed',
+    fetcher: async (_, options) => {
+      requestSignal = options.signal;
+      controller.abort();
+      return Response.json({embedding: [1]});
+    },
+  });
+  await assert.rejects(embedder.embed({}, {signal: controller.signal}), {name: 'AbortError'});
+  assert.equal(requestSignal.aborted, true);
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]]);
 });

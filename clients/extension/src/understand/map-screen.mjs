@@ -59,13 +59,13 @@ async function shapeHash(kind, descriptions) {
 
 /**
  * Synthetic pipeline entry point. readIdentity must be an independent, synchronous DOM
- * observation, returning null for ambiguous or unavailable banners/visits. model(task, data,
- * {signal}) is the injected on-device classification/mapping/veto port. Only handoff is
+ * observation, returning a verified patient/visit and the owning chart element as scope,
+ * or null for ambiguous or unavailable charts. model(task, data, {signal}) is the injected on-device classification/mapping/veto port. Only handoff is
  * serializable for the producer. The DOM targets belong to this document and stay local.
  */
 export async function mapScreen({
   document, readIdentity, expectedIdentity, workRef, slots, store, model,
-  embedder = createStubEmbedder(), signal,
+  embedder, signal,
 }) {
   try {
     const deadline = AbortSignal.timeout(15_000);
@@ -76,12 +76,14 @@ export async function mapScreen({
     const identity = readIdentity(document);
     if (!expected || patientBinding(identity) !== expected) return REFUSED;
     // Take the independently observed IDs by value before the model starts.
-    const {patient_id, visit_id} = identity;
+    const {patient_id, visit_id, scope} = identity;
+    if (scope?.nodeType !== 1 || scope.ownerDocument !== document || !scope.isConnected) return REFUSED;
     if (!Array.isArray(slots) || !slots.length || slots.length > MAX_PAGE_SLOTS) return REFUSED;
     const draftSlots = Array.from(slots);
     if (new Set(draftSlots).size !== draftSlots.length ||
         !draftSlots.every(slot => typeof slot === 'string' && SLOT.test(slot))) return REFUSED;
-    const controls = observeControls(document);
+    const url = document.URL;
+    const controls = observeControls(scope);
     if (!controls?.length || !document.defaultView || document.defaultView.document !== document) return REFUSED;
     const descriptions = controls.map(({description}, index) => ({id: `field_${index}`, ...description}));
     const infer = (task, input) => beforeDeadline(() => model(task, structuredClone(input), {signal: abort}), abort);
@@ -91,7 +93,7 @@ export async function mapScreen({
         !KINDS.has(classification.kind) || !confident(classification)) return REFUSED;
     const kind = classification.kind;
     const recipes = await beforeDeadline(() => retrieveRecipes({
-      store, embedder, kind, controls: descriptions, signal: abort,
+      store, embedder: embedder ?? createStubEmbedder(), kind, controls: descriptions, signal: abort,
     }), abort);
     const reply = await infer('map', {kind, controls: descriptions, slots: draftSlots, recipes});
     const targets = validateAssignments(reply, draftSlots, controls);
@@ -103,9 +105,11 @@ export async function mapScreen({
 
     const tree_shape_hash = await shapeHash(kind, descriptions);
     abort.throwIfAborted();
-    if (document.defaultView?.document !== document ||
-        patientBinding(readIdentity(document)) !== expected ||
-        !sameControls(controls, observeControls(document))) return REFUSED;
+    if (document.defaultView?.document !== document || document.URL !== url) return REFUSED;
+    const current = readIdentity(document);
+    if (current?.scope !== scope || !scope.isConnected ||
+        patientBinding(current) !== expected ||
+        !sameControls(controls, observeControls(scope))) return REFUSED;
     return {
       ok: true,
       handoff: {

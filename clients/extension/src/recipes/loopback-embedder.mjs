@@ -15,13 +15,16 @@ export function createLoopbackEmbedder({enabled = false, endpoint, fetcher = fet
       const body = JSON.stringify(input);
       if (new TextEncoder().encode(body).byteLength > MAX_BYTES) throw new Error('Embedding request too large');
       const timeout = AbortSignal.timeout(5_000);
+      const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      requestSignal.throwIfAborted();
       const response = await fetcher(url.href, {
         method: 'POST',
         headers: {'content-type': 'application/json'},
         body,
         credentials: 'omit',
+        referrerPolicy: 'no-referrer',
         redirect: 'error',
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        signal: requestSignal,
       });
       if (!response.ok || response.redirected || !response.body) throw new Error('Embedding request failed');
       const reader = response.body.getReader();
@@ -40,6 +43,7 @@ export function createLoopbackEmbedder({enabled = false, endpoint, fetcher = fet
       } finally {
         void reader.cancel().catch(() => {});
       }
+      requestSignal.throwIfAborted();
       const {embedding} = JSON.parse(text);
       if (!Array.isArray(embedding) || !embedding.length || embedding.length > 4096 ||
           !embedding.every(Number.isFinite) || !embedding.some(value => value !== 0)) {
