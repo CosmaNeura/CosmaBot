@@ -227,3 +227,28 @@ test('host refuses an invalid model provider at creation', () => {
 test('host passes its poll interval to the watchdog', () => {
   assert.throws(() => createRuntimeHost({pollIntervalMs: 0}), {code: 'bad_config'});
 });
+
+test('every provider but the stub is behind the recipe filter', async () => {
+  for (const id of ['ollama', 'mlx', 'unknown', 'STUB']) {
+    const prompts = [];
+    const provider = {
+      id,
+      async complete({prompt}) {
+        prompts.push(prompt);
+        return {text: 'ok'};
+      },
+    };
+    const host = createRuntimeHost({...quiet, provider});
+    const free = await host.handle(request({kind: 'model.infer', payload: {prompt: 'INVENTED-FREE-TEXT'}}));
+    assert.equal(free.error.code, 'bad_request', id);
+    assert.equal((await host.handle(request(infer))).ok, true, id);
+    assert.deepEqual(prompts, ['{"actions":["click"]}'], id);
+  }
+});
+
+test('host applies its message size limit', async () => {
+  const host = createRuntimeHost({maxMessageBytes: 120});
+  assert.equal((await host.handle(request({}))).ok, true);
+  const large = await host.handle(request({kind: 'model.infer', payload: {prompt: 'x'.repeat(120)}}));
+  assert.equal(large.error.code, 'oversize');
+});

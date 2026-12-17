@@ -261,10 +261,14 @@ test('an environment proxy never sees the prompt', async (t) => {
 });
 
 test('a protocol-switch reply is refused instead of hanging', {timeout: 5_000}, async (t) => {
+  const dropped = Promise.withResolvers();
   const baseUrl = await listen(t, (req) => {
-    req.socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n');
+    req.socket.on('close', dropped.resolve);
+    // Left open, so only the client can end it.
+    req.socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n');
   });
   await assert.rejects(createOllamaProvider({baseUrl}).complete({prompt: 'p'}), {code: 'http'});
+  await dropped.promise;
 });
 
 test('an error reply with an unfinished body drops the connection', {timeout: 5_000}, async (t) => {
@@ -297,4 +301,14 @@ test('ollama requests turn streaming and thinking off', async () => {
   };
   await createOllamaProvider({transport}).complete({prompt: 'p'});
   assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', stream: false, think: false});
+});
+
+test('mlx requests turn streaming off and bound the reply length', async () => {
+  let sent;
+  const transport = async ({body}) => {
+    sent = body;
+    return {text: 'ok'};
+  };
+  await createMlxProvider({transport}).complete({prompt: 'p'});
+  assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', max_tokens: 256, stream: false});
 });

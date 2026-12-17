@@ -40,7 +40,8 @@ export function createRuntimeHost(options = {}) {
   const watchdog = createMemoryWatchdog({
     maxRssBytes: options.maxRssBytes,
     maxSwapGrowthBytes: options.maxSwapGrowthBytes,
-    readMemory: options.readMemory,
+    // The stub runs no model, so it needs no swap reading; every other provider does.
+    readMemory: options.readMemory ?? (provider.id === 'stub' ? readStubMemory : undefined),
     pollIntervalMs: options.pollIntervalMs,
   });
 
@@ -155,6 +156,10 @@ export function createRuntimeHost(options = {}) {
       return handleRaw(JSON.stringify(requestObject));
     },
   };
+}
+
+function readStubMemory() {
+  return {rssBytes: process.memoryUsage.rss(), swapUsedBytes: 0};
 }
 
 function failureResponse(id, error) {

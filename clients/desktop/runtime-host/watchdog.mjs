@@ -172,6 +172,8 @@ export function parseLinuxSwapUsed(text) {
   if (!total || !free) {
     throw new WatchdogError('bad_snapshot', 'swap totals missing from /proc/meminfo');
   }
+  // No swap means growth can never show, so the fence would be blind.
+  if (Number(total[1]) === 0) throw new WatchdogError('bad_snapshot', 'swap is turned off');
   return (Number(total[1]) - Number(free[1])) * 1024;
 }
 
@@ -187,26 +189,27 @@ export function parseDarwinSwapUsed(text) {
 /**
  * Default reader: this process's RSS plus system-wide swap. Swap is the fence that
  * sees the model, which runs in a separate Ollama/MLX process. Platforms without
- * a swap reader (Windows today) refuse model work instead of reporting zero.
- * Limit: with swap disabled, growth is always zero and the model's own RSS is not
- * measured, so a memory reader for the model process is needed before wiring.
+ * a swap reader (Windows today), and Linux with swap off, refuse model work
+ * instead of reporting zero. macOS makes swap on demand, so zero is normal there.
+ * Limit: the model's own RSS is not measured, and growth between two samples can
+ * be missed, so a memory reader for the model process is needed before wiring.
  */
 export function createPlatformMemoryReader({
   platform = process.platform,
   readMeminfo = () => readFile('/proc/meminfo', 'utf8'),
-  readSwapusage = async () => {
-    const {stdout} = await promisify(execFile)('/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {
-      timeout: 2_000,
-      env: {LC_ALL: 'C'},
-    });
-    return stdout;
-  },
+  run = promisify(execFile),
 } = {}) {
   return async () => {
     let swapUsedBytes;
     try {
       if (platform === 'linux') swapUsedBytes = parseLinuxSwapUsed(await readMeminfo());
-      if (platform === 'darwin') swapUsedBytes = parseDarwinSwapUsed(await readSwapusage());
+      if (platform === 'darwin') {
+        const {stdout} = await run('/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {
+          timeout: 2_000,
+          env: {LC_ALL: 'C'},
+        });
+        swapUsedBytes = parseDarwinSwapUsed(stdout);
+      }
     } catch (error) {
       if (error instanceof WatchdogError) throw error;
       throw new WatchdogError('bad_snapshot', 'unable to read swap usage');
@@ -218,4 +221,5 @@ export function createPlatformMemoryReader({
   };
 }
 
-export const defaultReadMemory = createPlatformMemoryReader();
+/** Platform is looked up per sample, so a test can stand in for another system. */
+export const defaultReadMemory = () => createPlatformMemoryReader()();

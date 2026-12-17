@@ -10,6 +10,7 @@ import {
 import {createRuntimeHost} from './host.mjs';
 import {PROTOCOL_VERSION} from './constants.mjs';
 import {createStubModelProvider} from './providers/stub.mjs';
+import {RECIPE_PROMPT} from './test-fixtures/recipe-prompt.mjs';
 
 test('watchdog aborts when simulated swap growth exceeds the injectable limit', async () => {
   let samples = 0;
@@ -188,15 +189,23 @@ test('swap parsers read used swap and refuse text without it', () => {
 });
 
 test('platform reader uses the matching source and fails closed without one', async () => {
+  const ran = [];
   const sources = {
     readMeminfo: async () => 'SwapTotal: 10 kB\nSwapFree: 4 kB\n',
-    readSwapusage: async () => 'total = 8.00K  used = 2.00K  free = 6.00K',
+    run: async (...args) => {
+      ran.push(args);
+      return {stdout: 'total = 8.00K  used = 2.00K  free = 6.00K'};
+    },
   };
   const linux = await createPlatformMemoryReader({platform: 'linux', ...sources})();
   assert.equal(linux.swapUsedBytes, 6 * 1024);
-  assert.ok(linux.rssBytes > 0);
+  assert.ok(linux.rssBytes > 1024 * 1024);
   const darwin = await createPlatformMemoryReader({platform: 'darwin', ...sources})();
   assert.equal(darwin.swapUsedBytes, 2 * 1024);
+  // The timeout matters: a stuck sysctl would hold the request's slot.
+  assert.deepEqual(ran, [
+    ['/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {timeout: 2_000, env: {LC_ALL: 'C'}}],
+  ]);
   await assert.rejects(createPlatformMemoryReader({platform: 'win32', ...sources})(), {
     code: 'bad_snapshot',
   });
@@ -211,10 +220,46 @@ test('platform reader uses the matching source and fails closed without one', as
   );
 });
 
-test('default reader works on this machine when it has a swap source', async (t) => {
-  if (!['linux', 'darwin'].includes(process.platform)) return t.skip('no swap reader here');
-  const snapshot = await createPlatformMemoryReader()();
-  assert.ok(Number.isFinite(snapshot.swapUsedBytes) && snapshot.swapUsedBytes >= 0);
+test('Linux with swap off is refused, macOS with no swap yet is not', async () => {
+  assert.throws(() => parseLinuxSwapUsed('SwapTotal: 0 kB\nSwapFree: 0 kB\n'), {code: 'bad_snapshot'});
+  assert.equal(parseDarwinSwapUsed('total = 0.00M  used = 0.00M  free = 0.00M'), 0);
+});
+
+test('default reader on this machine reads swap, or refuses when there is none', async () => {
+  let snapshot;
+  try {
+    snapshot = await createPlatformMemoryReader()();
+  } catch (error) {
+    assert.equal(error.code, 'bad_snapshot');
+    return;
+  }
+  assert.ok(snapshot.swapUsedBytes >= 0);
+});
+
+test('by default a real provider needs a platform swap reading and the stub does not', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', original));
+  Object.defineProperty(process, 'platform', {...original, value: 'win32'});
+  let calls = 0;
+  const provider = {
+    id: 'mlx',
+    async complete() {
+      calls += 1;
+      return {text: 'ok'};
+    },
+  };
+  const ask = (options) =>
+    createRuntimeHost({pairingEnabled: true, ...options}).handle({
+      version: PROTOCOL_VERSION,
+      id: 'default-reader',
+      kind: 'model.infer',
+      payload: {prompt: RECIPE_PROMPT},
+    });
+  assert.equal((await ask({provider})).error.code, 'bad_snapshot');
+  assert.equal(calls, 0);
+  assert.equal((await ask()).ok, true);
+  assert.equal((await ask({maxRssBytes: 1})).error.code, 'rss_limit');
+  await assert.rejects(createMemoryWatchdog().run(async () => 'ran'), {code: 'bad_snapshot'});
 });
 
 test('watchdog refuses bad limits, readers and work', async () => {
