@@ -35,7 +35,7 @@ if (matches()) {
   window.addEventListener('pagehide', executor.kill);
   port.onDisconnect.addListener(executor.kill);
   port.onMessage.addListener(message => {
-    if (!matches()) return;
+    if (!matches() && !['pause', 'kill'].includes(message.command)) return;
     const response = protocol.handle(message);
     if (message.id === undefined) return;
     const reply = result => {

@@ -75,7 +75,10 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       return {state};
     }
     const saved = await storage.get(['syntheticFillKilled', pendingKey]);
-    if (stopped || saved.syntheticFillKilled) return {state: 'killed'};
+    if (stopped || saved.syntheticFillKilled) {
+      if (action === 'probe' && !busy && saved[pendingKey]) await recover(saved[pendingKey]);
+      return {state: 'killed'};
+    }
     if (action === 'pause' || action === 'takeover') {
       generation++;
       draft = null;
