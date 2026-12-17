@@ -10,6 +10,8 @@ import {
   buildChartFieldPayload,
   previewChartFieldPayload,
   buildChartFieldAuditRecord,
+  sectionLooksEmpty,
+  sectionRootFrom,
 } from '../src/chart/index.mjs';
 
 const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'charts');
@@ -165,4 +167,121 @@ test('payload with no quoted vitals sends an empty vitals array', () => {
   assert.deepEqual(payload.meds, []);
   assert.deepEqual(payload.allergies, []);
   assert.equal(payload.problems.length, 1);
+});
+
+test('buildChartFieldPayload excludes meds with null, empty, or whitespace-only doses', () => {
+  const snapshot = {
+    meds: {
+      state: 'found',
+      items: [
+        {name: 'Lisinopril', dose: '10 mg', route: 'PO', frequency: 'daily', status: 'Active'},
+        {name: 'MysteryMed', dose: null, route: 'PO', frequency: 'daily', status: 'Active'},
+        {name: 'BlankDose', dose: '', route: 'PO', frequency: 'daily', status: 'Active'},
+        {name: 'SpacesOnly', dose: '   ', route: 'PO', frequency: 'daily', status: 'Active'},
+        {name: 'Metformin', dose: '500 mg', route: 'PO', frequency: 'twice daily', status: 'Active'},
+      ],
+    },
+    allergies: {state: 'empty', items: []},
+    problems: {state: 'empty', items: []},
+    lastNote: {state: 'empty', note: null},
+    vitals: {state: 'empty', items: []},
+  };
+  const payload = buildChartFieldPayload(snapshot);
+  assert.deepEqual(payload.meds.map((m) => m.name), ['Lisinopril', 'Metformin']);
+  assert.ok(payload.meds.every((m) => String(m.dose).trim().length > 0));
+  assert.equal(payload.meds.length, 2);
+
+  const allMissing = structuredClone(snapshot);
+  allMissing.meds.items = [
+    {name: 'A', dose: null, route: null, frequency: null, status: null},
+    {name: 'B', dose: '  ', route: null, frequency: null, status: null},
+  ];
+  assert.deepEqual(buildChartFieldPayload(allMissing).meds, []);
+});
+
+test('populated section mentioning empty-phrase substring is not empty', () => {
+  const noteSection = createElement('section', {'aria-label': 'Clinical Notes', class: 'card'}, [
+    createElement('h2', {class: 'card-title'}, ['Clinical Notes']),
+    createElement('div', {'data-note-body': '1', class: 'note-body'}, [
+      'Patient reports no medications changed this visit. Continues lisinopril 10 mg.',
+    ]),
+  ]);
+  assert.equal(sectionLooksEmpty(noteSection, 'lastNote'), false);
+
+  const medSection = createElement('section', {'aria-label': 'Medications', class: 'card'}, [
+    createElement('h2', {class: 'card-title'}, ['Medications']),
+    createElement('p', {}, ['Discussed none recorded previously; current list below.']),
+    createElement('table', {class: 'table'}, [
+      createElement('thead', {}, [
+        createElement('tr', {}, [
+          createElement('th', {}, ['Medication']),
+          createElement('th', {}, ['Dose']),
+          createElement('th', {}, ['Route']),
+          createElement('th', {}, ['Frequency']),
+          createElement('th', {}, ['Status']),
+        ]),
+      ]),
+      createElement('tbody', {}, [
+        createElement('tr', {}, [
+          createElement('td', {}, ['Lisinopril']),
+          createElement('td', {}, ['10 mg']),
+          createElement('td', {}, ['PO']),
+          createElement('td', {}, ['daily']),
+          createElement('td', {}, ['Active']),
+        ]),
+      ]),
+    ]),
+  ]);
+  assert.equal(sectionLooksEmpty(medSection, 'meds'), false);
+});
+
+test('sectionRootFrom returns nested section rather than outer wrapper', () => {
+  const inner = createElement('section', {'aria-label': 'Medications', class: 'card', id: 'inner-meds'}, [
+    createElement('h2', {}, ['Medications']),
+  ]);
+  const outer = createElement('section', {class: 'panel', id: 'outer-panel'}, [inner]);
+  mountDocument(createElement('body', {}, [outer]));
+  assert.equal(sectionRootFrom(inner), inner);
+  assert.notEqual(sectionRootFrom(inner), outer);
+
+  const heading = createElement('h2', {class: 'card-title'}, ['Allergies']);
+  const card = createElement('section', {class: 'card', 'aria-label': 'Allergies'}, [heading]);
+  mountDocument(createElement('body', {}, [card]));
+  assert.equal(sectionRootFrom(heading), card);
+});
+
+test('blank matched header cell does not fall back to a positional column', () => {
+  // Columns reordered: Dose is column 0 (blank), Medication is column 1.
+  const html = `<!doctype html><html><body>
+    <header role="banner" data-pid="ZZTEST-55101">
+      <span data-patient-name="1" class="patient-name">Casey Columnpatient</span>
+      <span>DOB 05/05/1995</span>
+      <span data-patient-pid="1">PID ZZTEST-55101</span>
+    </header>
+    <main>
+      <section class="card" aria-label="Medications">
+        <h2 class="card-title">Medications</h2>
+        <table>
+          <thead><tr><th>Dose</th><th>Medication</th><th>Route</th><th>Frequency</th><th>Status</th></tr></thead>
+          <tbody><tr><td></td><td>Lisinopril</td><td>PO</td><td>daily</td><td>Active</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Allergies"><h2>Allergies</h2><p>No known allergies</p></section>
+      <section class="card" aria-label="Medical Problems"><h2>Medical Problems</h2><p>No known problems</p></section>
+      <section class="card" aria-label="Clinical Notes">
+        <h2>Clinical Notes</h2>
+        <div data-note-body="1">Synthetic note.</div>
+      </section>
+      <section class="card" aria-label="Vitals"><h2>Vitals</h2><p>No vitals</p></section>
+    </main>
+  </body></html>`;
+  const doc = parseHtml(html);
+  const result = readChart(doc);
+  assert.equal(result.ok, true);
+  assert.equal(result.snapshot.meds.state, 'found');
+  assert.equal(result.snapshot.meds.items.length, 1);
+  assert.equal(result.snapshot.meds.items[0].name, 'Lisinopril');
+  // Blank Dose header cell must stay blank — not pull "Lisinopril" from col 1.
+  assert.equal(result.snapshot.meds.items[0].dose, '');
+  assert.equal(result.snapshot.meds.items[0].route, 'PO');
 });

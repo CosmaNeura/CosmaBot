@@ -57,7 +57,8 @@ export function captureClinicianEdit(input) {
   return record;
 }
 
-function inferCategory(input) {
+/** Infer edit category from draft vs approved word sets (exported for tests). */
+export function inferCategory(input) {
   if (input.outcome === 'accepted') return null;
   if (input.outcome === 'rejected') return 'hallucination_removed';
   const draft = String(input.draftText || '');

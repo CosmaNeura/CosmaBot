@@ -57,23 +57,48 @@ export function findSectionRoots(doc, key, pin = null) {
 export function sectionLooksEmpty(root, key) {
   if (!root) return true;
   const phrases = EMPTY_PHRASES[key] || [];
-  const text = String(root.innerText || root.textContent || '');
-  if (textLooksEmpty(text, phrases)) return true;
 
+  // Structured content first — a populated table/list/note must not be
+  // overridden by an empty-phrase substring elsewhere in the section text.
   const table = root.querySelector?.('table');
+  if (table) {
+    const bodyRows = tableRows(table).filter((row) => !rowIsHeader(row));
+    if (bodyRows.length > 0) return false;
+  }
+
+  const listItems = [...(root.querySelectorAll?.('li') || [])].filter((li) => (
+    String(li.innerText || li.textContent || '').trim().length > 0
+  ));
+  if (listItems.length > 0) return false;
+
+  const noteBody = root.querySelector?.('[data-note-body], .note-body');
+  if (noteBody) {
+    const noteText = String(noteBody.innerText || noteBody.textContent || '').trim();
+    // Exact empty-state only; longer clinical text that mentions a phrase stays found.
+    if (noteText && !phrases.some((phrase) => normalizeLabel(noteText) === phrase)) {
+      return false;
+    }
+  }
+
+  const paragraphs = [...(root.querySelectorAll?.('p') || [])];
+  if (paragraphs.some((p) => textLooksEmpty(p.innerText || p.textContent || '', phrases))) {
+    return true;
+  }
+
   if (table) {
     const bodyRows = tableRows(table).filter((row) => !rowIsHeader(row));
     if (bodyRows.length === 0) return true;
   }
 
-  const listItems = root.querySelectorAll?.('li') || [];
-  if (listItems.length === 0 && !table) {
-    // Card with only a heading and an empty-state paragraph.
-    const paragraphs = [...(root.querySelectorAll?.('p') || [])];
-    if (paragraphs.some((p) => textLooksEmpty(p.innerText || p.textContent || '', phrases))) {
+  if (noteBody) {
+    const noteText = String(noteBody.innerText || noteBody.textContent || '').trim();
+    if (!noteText || phrases.some((phrase) => normalizeLabel(noteText) === phrase)) {
       return true;
     }
   }
+
+  const text = String(root.innerText || root.textContent || '');
+  if (textLooksEmpty(text, phrases)) return true;
   return false;
 }
 
@@ -110,24 +135,41 @@ function collectSignals(el) {
   return out.filter(Boolean);
 }
 
-function sectionRootFrom(el) {
+function isSectionContainer(el) {
+  if (!el || el.nodeType !== 1) return false;
+  // Exact class tokens only — do not treat card-title / card-header as containers.
+  const classes = new Set(String(el.className || el.getAttribute?.('class') || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean));
+  return el.tagName === 'SECTION'
+    || el.tagName === 'ARTICLE'
+    || el.getAttribute?.('role') === 'region'
+    || classes.has('card')
+    || classes.has('panel')
+    || classes.has('widget')
+    || classes.has('section')
+    || classes.has('demographics');
+}
+
+/**
+ * Resolve the logical section root for a matched heading/landmark.
+ * If `el` is already a section/container, return it — do not climb to an
+ * outer wrapper (nested section inside section/article/panel).
+ */
+export function sectionRootFrom(el) {
+  if (!el) return null;
+  if (isSectionContainer(el)) return el;
+
   let current = el;
-  // Prefer the card / section / article / table wrapper above a heading.
+  // Prefer the card / section / article wrapper above a heading.
   while (current && current.parentElement) {
     const parent = current.parentElement;
-    const cls = parent.getAttribute?.('class') || '';
-    if (
-      parent.tagName === 'SECTION'
-      || parent.tagName === 'ARTICLE'
-      || parent.getAttribute?.('role') === 'region'
-      || /\b(card|panel|widget|section|demographics)\b/i.test(cls)
-    ) {
-      return parent;
-    }
+    if (isSectionContainer(parent)) return parent;
     current = parent;
     if (current.tagName === 'MAIN' || current.tagName === 'BODY' || current.tagName === 'HTML') break;
   }
-  // Heading's next sibling container, else the heading's parent.
+  // Heading's parent, else the element itself.
   if (/^H[1-6]$/.test(el.tagName || '') || roleOf(el) === 'heading') {
     const parent = el.parentElement;
     if (parent) return parent;

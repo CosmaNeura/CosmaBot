@@ -5,4 +5,5 @@ export {
   verifyAfter,
   findTarget,
   readFieldValue,
+  selectOptionMatches,
 } from './checks.mjs';

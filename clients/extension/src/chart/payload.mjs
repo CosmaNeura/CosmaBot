@@ -19,14 +19,17 @@ export function buildChartFieldPayload(snapshot, options = {}) {
     (options.quotedVitalKinds || []).map((k) => String(k).toLowerCase()),
   );
 
+  // Decision 22 A: only meds with a non-empty dose may leave the laptop.
   const meds = snapshot?.meds?.state === 'found'
-    ? (snapshot.meds.items || []).map((m) => ({
-      name: m.name,
-      dose: m.dose,
-      route: m.route,
-      frequency: m.frequency,
-      status: m.status,
-    }))
+    ? (snapshot.meds.items || [])
+      .filter((m) => hasNonEmptyDose(m?.dose))
+      .map((m) => ({
+        name: m.name,
+        dose: String(m.dose).trim(),
+        route: m.route,
+        frequency: m.frequency,
+        status: m.status,
+      }))
     : [];
 
   const allergies = snapshot?.allergies?.state === 'found'
@@ -114,4 +117,9 @@ export function buildChartFieldAuditRecord(snapshot, options = {}) {
 
 export function allowedPayloadKeys() {
   return ALLOWED_PAYLOAD_KEYS.slice();
+}
+
+function hasNonEmptyDose(dose) {
+  if (dose == null) return false;
+  return String(dose).trim().length > 0;
 }

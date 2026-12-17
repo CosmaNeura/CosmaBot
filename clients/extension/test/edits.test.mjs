@@ -4,6 +4,7 @@ import {
   captureClinicianEdit,
   createMemoryEditPairSink,
   recipeFieldMeta,
+  inferCategory,
   uneditedRate,
   omissionsAdded,
   hallucinationsRemoved,
@@ -139,4 +140,46 @@ test('memory EditPairSink only — no cloud methods on the interface', () => {
   assert.equal(sink.upload, undefined);
   assert.equal(sink.fetch, undefined);
   assert.equal(sink.sync, undefined);
+});
+
+test('inferCategory classifies omission, hallucination, wording, accept, and reject', () => {
+  assert.equal(inferCategory({
+    outcome: 'accepted',
+    draftText: 'same',
+    approvedText: 'same',
+  }), null);
+
+  assert.equal(inferCategory({
+    outcome: 'rejected',
+    draftText: 'Invented fever claim.',
+  }), 'hallucination_removed');
+
+  assert.equal(inferCategory({
+    outcome: 'edited',
+    draftText: 'Continue lisinopril.',
+    approvedText: 'Continue lisinopril. Add home BP log.',
+  }), 'omission_added');
+
+  assert.equal(inferCategory({
+    outcome: 'edited',
+    draftText: 'Patient has fever and cough.',
+    approvedText: 'Patient has cough.',
+  }), 'hallucination_removed');
+
+  assert.equal(inferCategory({
+    outcome: 'edited',
+    draftText: 'Continue lisinopril daily.',
+    approvedText: 'Continue lisinopril daily!',
+  }), 'wording_only');
+
+  const inferred = captureClinicianEdit({
+    fieldLabel: 'Plan',
+    fieldKind: 'note_section',
+    draftText: 'Start statin.',
+    approvedText: 'Start statin. Recheck lipids in 12 weeks.',
+    outcome: 'edited',
+    presentedAtMs: 1,
+    decidedAtMs: 2,
+  });
+  assert.equal(inferred.category, 'omission_added');
 });

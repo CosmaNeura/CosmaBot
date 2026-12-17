@@ -156,14 +156,14 @@ function parseMedTable(root) {
     const cells = rowCells(row);
     if (!cells.length) continue;
     const name = cellByHeaders(cells, headerMap, MED_HEADERS)
-      || String(cells[0].innerText || cells[0].textContent || '').replace(/\s+/g, ' ').trim();
+      ?? String(cells[0].innerText || cells[0].textContent || '').replace(/\s+/g, ' ').trim();
     if (!name) continue;
     items.push({
       name,
-      dose: cellByHeaders(cells, headerMap, DOSE_HEADERS) || (cells[1] ? cellText(cells[1]) : null),
-      route: cellByHeaders(cells, headerMap, ROUTE_HEADERS) || (cells[2] ? cellText(cells[2]) : null),
-      frequency: cellByHeaders(cells, headerMap, FREQ_HEADERS) || (cells[3] ? cellText(cells[3]) : null),
-      status: cellByHeaders(cells, headerMap, STATUS_HEADERS) || (cells[4] ? cellText(cells[4]) : null),
+      dose: cellByHeaders(cells, headerMap, DOSE_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null),
+      route: cellByHeaders(cells, headerMap, ROUTE_HEADERS) ?? (cells[2] ? cellText(cells[2]) : null),
+      frequency: cellByHeaders(cells, headerMap, FREQ_HEADERS) ?? (cells[3] ? cellText(cells[3]) : null),
+      status: cellByHeaders(cells, headerMap, STATUS_HEADERS) ?? (cells[4] ? cellText(cells[4]) : null),
     });
   }
   return items;
@@ -194,11 +194,11 @@ function parseAllergyTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const substance = cellByHeaders(cells, headerMap, SUBSTANCE_HEADERS) || cellText(cells[0]);
+    const substance = cellByHeaders(cells, headerMap, SUBSTANCE_HEADERS) ?? cellText(cells[0]);
     if (!substance) continue;
     items.push({
       substance,
-      reaction: cellByHeaders(cells, headerMap, REACTION_HEADERS) || (cells[1] ? cellText(cells[1]) : null),
+      reaction: cellByHeaders(cells, headerMap, REACTION_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null),
     });
   }
   return items;
@@ -219,11 +219,11 @@ function parseProblemTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const name = cellByHeaders(cells, headerMap, PROBLEM_HEADERS) || cellText(cells[0]);
+    const name = cellByHeaders(cells, headerMap, PROBLEM_HEADERS) ?? cellText(cells[0]);
     if (!name) continue;
     items.push({
       name,
-      status: cellByHeaders(cells, headerMap, STATUS_HEADERS) || (cells[1] ? cellText(cells[1]) : null),
+      status: cellByHeaders(cells, headerMap, STATUS_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null),
     });
   }
   return items;
@@ -283,14 +283,14 @@ function parseVitalsTable(root) {
     if (rowIsHeader(row)) continue;
     const cells = rowCells(row);
     if (!cells.length) continue;
-    const kind = cellByHeaders(cells, headerMap, VITAL_KIND_HEADERS) || cellText(cells[0]);
-    const value = cellByHeaders(cells, headerMap, VITAL_VALUE_HEADERS) || (cells[1] ? cellText(cells[1]) : null);
+    const kind = cellByHeaders(cells, headerMap, VITAL_KIND_HEADERS) ?? cellText(cells[0]);
+    const value = cellByHeaders(cells, headerMap, VITAL_VALUE_HEADERS) ?? (cells[1] ? cellText(cells[1]) : null);
     if (!kind || !value) continue;
     items.push({
       kind,
       value,
-      unit: cellByHeaders(cells, headerMap, VITAL_UNIT_HEADERS) || (cells[2] ? cellText(cells[2]) : null),
-      date: cellByHeaders(cells, headerMap, VITAL_DATE_HEADERS) || (cells[3] ? cellText(cells[3]) : null),
+      unit: cellByHeaders(cells, headerMap, VITAL_UNIT_HEADERS) ?? (cells[2] ? cellText(cells[2]) : null),
+      date: cellByHeaders(cells, headerMap, VITAL_DATE_HEADERS) ?? (cells[3] ? cellText(cells[3]) : null),
     });
   }
   return items;

@@ -235,8 +235,9 @@ function checkAfter(doc, request, attempt) {
 
   if (request.stepKind === 'select') {
     const field = findTarget(doc, request.target);
-    const current = readFieldValue(field);
-    if (current !== String(request.selectedOption ?? request.approvedValue ?? '')) {
+    const wanted = request.selectedOption ?? request.approvedValue ?? '';
+    // Match value or visible label, same as before(select) / optionInList.
+    if (!selectOptionMatches(field, wanted)) {
       const receipt = buildReceipt({
         stepKind: request.stepKind,
         phase: 'after',
@@ -296,12 +297,31 @@ export function findTarget(doc, target) {
 export function readFieldValue(el) {
   if (!el) return '';
   if (el.tagName === 'SELECT') {
-    const options = [...(el.children || [])].filter((c) => c.tagName === 'OPTION');
-    const selected = options.find((o) => o.selected) || options[el.selectedIndex] || options[0];
-    return String(selected?.value ?? selected?.innerText ?? selected?.textContent ?? '').trim();
+    const selected = selectedOption(el);
+    if (!selected) return '';
+    const value = String(selected.value ?? '').trim();
+    if (value) return value;
+    return String(selected.innerText || selected.textContent || '').trim();
   }
   if (el.value != null) return String(el.value);
   return String(el.innerText || el.textContent || '').trim();
+}
+
+function selectedOption(el) {
+  if (!el || el.tagName !== 'SELECT') return null;
+  const options = [...(el.children || [])].filter((c) => c.tagName === 'OPTION');
+  return options.find((o) => o.selected) || options[el.selectedIndex] || options[0] || null;
+}
+
+/** True when `wanted` equals the option's value or its visible label. */
+export function selectOptionMatches(el, wanted) {
+  if (!el || el.tagName !== 'SELECT') return false;
+  const want = String(wanted);
+  const selected = selectedOption(el);
+  if (!selected) return false;
+  const value = String(selected.value ?? '').trim();
+  const label = String(selected.innerText || selected.textContent || '').trim();
+  return want === value || want === label;
 }
 
 function optionInList(el, option) {
@@ -309,8 +329,9 @@ function optionInList(el, option) {
   const want = String(option);
   return [...(el.children || [])].some((c) => {
     if (c.tagName !== 'OPTION') return false;
-    const label = String(c.innerText || c.textContent || c.value || '').trim();
-    return label === want || String(c.value || '') === want;
+    const value = String(c.value ?? '').trim();
+    const label = String(c.innerText || c.textContent || '').trim();
+    return want === value || want === label;
   });
 }
 

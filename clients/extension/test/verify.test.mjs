@@ -226,3 +226,46 @@ test('before(select): option must be in the field list', () => {
   });
   assert.equal(fail.reason, 'option-not-in-list');
 });
+
+test('select value≠label: before and after agree on value or visible label', () => {
+  const banner = createElement('header', {
+    role: 'banner',
+    'data-pid': 'ZZTEST-10041',
+    class: 'patient-banner',
+  }, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Jane Testpatient']),
+    createElement('span', {}, ['DOB 03/15/1988']),
+    createElement('span', {'data-patient-pid': '1', class: 'patient-pid'}, ['PID ZZTEST-10041']),
+  ]);
+  const select = createElement('select', {id: 'visit-code', name: 'visit-code'}, [
+    createElement('option', {value: 'new_visit'}, ['New visit']),
+    createElement('option', {value: 'follow_up', selected: true}, ['Follow-up']),
+  ]);
+  for (const opt of select.children) {
+    opt.selected = opt.value === 'follow_up';
+  }
+  const doc = mountDocument(createElement('body', {}, [banner, createElement('main', {}, [select])]));
+  const guard = computePatientGuardToken(doc);
+  const shape = pageShapeHash(doc);
+
+  for (const selectedOption of ['follow_up', 'Follow-up']) {
+    const before = verifyBefore(doc, {
+      stepKind: 'select',
+      expectedPageShapeHash: shape,
+      expectedPatientGuardToken: guard.token,
+      target: {id: 'visit-code'},
+      selectedOption,
+    });
+    assert.equal(before.ok, true, `before should accept ${selectedOption}`);
+
+    const after = verifyAfter(doc, {
+      stepKind: 'select',
+      expectedPageShapeHash: shape,
+      expectedPatientGuardToken: guard.token,
+      target: {id: 'visit-code'},
+      selectedOption,
+    });
+    assert.equal(after.ok, true, `after should accept ${selectedOption}`);
+    assert.notEqual(after.reason, 'select-readback-mismatch');
+  }
+});
