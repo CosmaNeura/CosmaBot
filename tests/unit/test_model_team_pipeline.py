@@ -209,3 +209,60 @@ def test_frontier_receives_only_released_payload_and_answer_reenters_guards(answ
     row, = run.telemetry(frozenset({"s-01"}))
     assert row["provider_edited"] is True
     assert "Synthorin" not in str(row)
+
+
+@pytest.mark.parametrize("kind", ["order", "text"])
+def test_nonmedication_schema_refuses_dose_fields(kind):
+    draft = replace(DRAFT, items=(Item("s-01", kind),))
+    wrong = replace(MED, kind=kind)
+    assert run_team(draft, seats=make_seats(wrong), rules=RULES).results[0].reason == "invalid_extraction"
+    correct = Candidate(kind, "Invented request", (1,))
+    assert run_team(draft, seats=make_seats(correct), rules=RULES).results[0].decision == "accepted"
+
+
+def test_duplicates_conflict_and_do_not_hide_discussed_drug():
+    med = ChartMedication("Synthorin", Dose(2, "units"))
+    draft = replace(DRAFT, chart=Chart(meds=(med, med, ChartMedication("Unmentioned", Dose(1, "units")))))
+    run = run_team(draft, seats=make_seats(), rules=RULES)
+    assert run.results[0].reason == "chart_conflict"
+    assert run.not_discussed == ("Unmentioned",)
+    conflict = run_team(replace(draft, chart=Chart(meds=(med,))), seats=make_seats(), rules=RULES)
+    assert conflict.results[0].chart_dose == Dose(2, "units")
+    assert conflict.results[0].draft_dose == Dose(3, "units")
+    assert conflict.not_discussed == ()
+
+
+@pytest.mark.parametrize("missing", ["item", "line", "chart", "line_id", "item_kind", "item_cites"])
+def test_unreleased_frontier_payload_fails_closed(missing):
+    frontier = Frontier(
+        {} if missing == "item" else {MED: {
+            "item_kind": replace(MED, kind="text"), "item_cites": replace(MED, cites=(2,)),
+        }.get(missing, MED)},
+        {} if missing == "line" else {
+            DRAFT.lines[0]: replace(DRAFT.lines[0], line_id=2) if missing == "line_id" else DRAFT.lines[0],
+        },
+        {} if missing == "chart" else {DRAFT.chart: DRAFT.chart}, lambda _: True,
+        lambda _: pytest.fail("unreleased material reached stub"),
+    )
+    run = run_team(DRAFT, seats=make_seats(lead=lambda *_: [Sample(MED, 0.1)] * 3),
+                   rules=RULES, frontier=frontier)
+    assert run.blocked_escalations == 1
+    assert run.holds == {"s-01"}
+
+
+def test_escalation_rate_excludes_items_stopped_before_drafting():
+    draft = replace(DRAFT, items=(*DRAFT.items, Item("stopped", "med")))
+    calls = []
+
+    def deliver(payload):
+        calls.append(payload)
+        return None
+
+    frontier = Frontier({MED: MED}, {DRAFT.lines[0]: DRAFT.lines[0]}, {draft.chart: draft.chart},
+                        lambda _: True, deliver)
+    seats = make_seats(lead=lambda *_: [Sample(MED, 0.1)] * 3,
+                       ethics_clear=lambda source, _: source.item.item_id != "stopped")
+    run = run_team(draft, seats=seats, rules=RULES, frontier=frontier)
+    assert run.holds == {"stopped"}
+    assert run.clinical_count == len(calls) == 1
+    assert run.escalation_rate == 1

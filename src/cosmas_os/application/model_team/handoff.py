@@ -16,6 +16,7 @@ from cosmas_os.application.fill_ticket import (
     FillEffectReceipt,
     FillLedgerError,
     FillTicket,
+    FillTicketBindingError,
     ScreenReadIdentity,
     approve_fill_revision,
     produce_fill_ticket,
@@ -25,11 +26,11 @@ from cosmas_os.domain.hashing import payload_hash
 from cosmas_os.models import ActionRevision, AuditEvent, Decision, Operation, Principal, Ticket
 from cosmas_os.ports.ehr_reads import PrivateItem
 
-from .pipeline import DraftVersions, Run, candidate_binding
+from .pipeline import Dose, DraftVersions, Run, candidate_binding
 
 FORBIDDEN_LABEL = re.compile(
-    r"\b(sign|signature|signing|epcs|password|passcode|mfa|otp|save|submit|send)\b"
-    r"|one[ -]time|multi[ -]factor|two[ -]factor",
+    r"\b(sign|signature|esignature|cosign|signing|epcs|password|passcode|pin|mfa|2fa|otp|save|submit|send)\b"
+    r"|one[ -]time|multi[ -]factor|two[ -]factor|authenticator|verification code",
     re.IGNORECASE,
 )
 FILL_ROLES = frozenset({"textbox", "textarea"})
@@ -57,10 +58,24 @@ class Screen:
 
 
 @dataclass(frozen=True)
+class DoseChange:
+    slot: str
+    chart: Dose
+    draft: Dose
+
+
+@dataclass(frozen=True)
+class StagedFill:
+    ticket: FillTicket
+    dose_changes: tuple[DoseChange, ...]
+
+
+@dataclass(frozen=True)
 class ApprovalPanel:
     revision_id: str
     payload_hash: str
     fields: tuple[tuple[str, str], ...]
+    dose_changes: tuple[DoseChange, ...]
 
 
 def _controls(
@@ -76,7 +91,7 @@ def _controls(
         and control.control_id.strip()
         and control.role in FILL_ROLES
         and control.label.strip()
-        and not FORBIDDEN_LABEL.search(control.label)
+        and not FORBIDDEN_LABEL.search(" ".join(control.label.replace("_", " ").split()))
         and control.action == "fill"
         and allowed.get(control.slot) == control
     }
@@ -89,13 +104,14 @@ def stage_fields(
     versions: DraftVersions, run: Run, *, item_slots: Mapping[str, str],
     encounter: EncounterIdentity, screen: Screen, allowed: Mapping[str, Control], verified_visit: PrivateItem,
     item_handle: str,
-) -> FillTicket | None:
+) -> StagedFill | None:
     draft = versions.get(run.draft_version)
     if run.draft_hash != draft.digest:
         raise FillLedgerError("draft version content changed")
     counts = Counter(result.item_id for result in run.results)
     item_ids = {item.item_id: item.kind for item in draft.items}
     fields: dict[str, str] = {}
+    dose_changes: list[DoseChange] = []
     for result in run.results:
         slot = item_slots.get(result.item_id)
         if (
@@ -112,30 +128,39 @@ def stage_fields(
         ):
             raise FillLedgerError("accepted item binding changed")
         fields[slot] = candidate.value
+        if result.chart_dose is not None and result.draft_dose is not None and result.chart_dose != result.draft_dose:
+            dose_changes.append(DoseChange(slot, result.chart_dose, result.draft_dose))
     if not fields:
         return None
     _controls(screen, set(fields), allowed)
-    return produce_fill_ticket(
+    ticket = produce_fill_ticket(
         transcript_version=draft.version, encounter=encounter, screen_read=screen.identity(),
         verified_visit=verified_visit, item_handle=item_handle, fields=fields,
     )
+    return StagedFill(ticket, tuple(sorted(dose_changes, key=lambda change: change.slot)))
 
 
-def review_panel(session: Session, revision_id: str) -> ApprovalPanel:
+def review_panel(session: Session, revision_id: str, staged: StagedFill) -> ApprovalPanel:
     revision = session.get(ActionRevision, revision_id, populate_existing=True)
-    if revision is None or revision.action_type != ACTION or payload_hash(revision.payload) != revision.payload_hash:
+    if (
+        revision is None or revision.action_type != ACTION
+        or payload_hash(revision.payload) != revision.payload_hash
+        or revision.payload.get("fill_ticket") != staged.ticket.as_dict()
+    ):
         raise FillLedgerError("invalid synthetic panel revision")
     return ApprovalPanel(
-        revision.id, revision.payload_hash, tuple(sorted(revision.payload["fill_ticket"]["fields"].items())),
+        revision.id, revision.payload_hash, tuple(sorted(staged.ticket.fields.items())), staged.dose_changes,
     )
 
 
-def approve_panel(session: Session, panel: ApprovalPanel, *, box_id: str, human_id: str) -> Operation:
+def approve_panel(
+    session: Session, panel: ApprovalPanel, staged: StagedFill, *, box_id: str, human_id: str,
+) -> Operation:
     revision = session.get(ActionRevision, panel.revision_id)
     if revision is None:
         raise FillLedgerError("synthetic panel revision missing")
     ticket = session.get(Ticket, revision.ticket_id, with_for_update=True, populate_existing=True)
-    if ticket is None or review_panel(session, panel.revision_id) != panel:
+    if ticket is None or review_panel(session, panel.revision_id, staged) != panel:
         raise FillLedgerError("synthetic panel payload changed")
     return approve_fill_revision(
         session, box_id=box_id, actor_id=human_id, revision_id=panel.revision_id,
@@ -172,7 +197,7 @@ class SyntheticFill:
 
         try:
             write = self._validated_write(operation_id, request_hash)
-        except FillLedgerError:
+        except (FillLedgerError, FillTicketBindingError):
             refusal = FillEffectReceipt(operation_id, request_hash, "failed")
             self._receipts[operation_id] = refusal
             return refusal

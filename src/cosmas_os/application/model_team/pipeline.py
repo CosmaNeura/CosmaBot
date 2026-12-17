@@ -166,6 +166,8 @@ class Result:
     elapsed_seconds: float
     chart_dose: Dose | None = None
     draft_dose: Dose | None = None
+    drafted: bool = False
+    mentioned_drugs: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -229,7 +231,11 @@ def _validate(
     item = source.item
     if candidate.kind != item.kind or seats.route(source, candidate) != item.kind:
         return "type_mismatch", None, None
-    if seats.extract(source, candidate) != candidate or not candidate.value.strip():
+    medication_fields = (candidate.drug, candidate.dose_text, candidate.route, candidate.frequency)
+    if (
+        seats.extract(source, candidate) != candidate or not candidate.value.strip()
+        or (item.kind not in MEDICATION and any(medication_fields))
+    ):
         return "invalid_extraction", None, None
     if not candidate.cites or len(set(candidate.cites)) != len(candidate.cites) or not set(candidate.cites) <= lines.keys():
         return "invalid_evidence", None, None
@@ -287,16 +293,13 @@ def run_team(
 ) -> Run:
     DraftVersions().store(draft)
     results = tuple(_resolve(draft, item, seats, rules, frontier) for item in draft.items)
-    discussed = {
-        result.candidate.drug.casefold().strip()
-        for result in results if result.candidate is not None and result.candidate.drug
-    }
+    discussed = {drug for result in results for drug in result.mentioned_drugs}
     return Run(
         draft.version, draft.digest, results,
         frozenset(result.item_id for result in results if result.decision == "held"),
         draft.chart.meds,
         tuple(med.drug for med in draft.chart.meds if med.drug.casefold().strip() not in discussed),
-        sum(item.kind in CLINICAL for item in draft.items),
+        sum(item.kind in CLINICAL and result.drafted for item, result in zip(draft.items, results, strict=True)),
     )
 
 
@@ -307,6 +310,10 @@ def _resolve(
     source = ItemInput(item, draft.lines, draft.chart)
     tier: Literal["team", "frontier"] = "team"
     reason = "disagreement"
+    mentioned: set[str] = set()
+    drafted = False
+    checked_chart_dose = None
+    checked_draft_dose = None
 
     def finish(
         decision: Decision, trigger: str, candidate: Candidate | None = None,
@@ -316,7 +323,7 @@ def _resolve(
         return Result(
             item.item_id, draft.version, decision, candidate, digest,
             candidate_binding(item.item_id, draft.version, digest) if digest is not None else None,
-            trigger, tier, monotonic() - start, chart_dose, draft_dose,
+            trigger, tier, monotonic() - start, chart_dose, draft_dose, drafted, frozenset(mentioned),
         )
 
     if not _clear(seats, source, None):
@@ -326,6 +333,14 @@ def _resolve(
     fallback = None
     for revision in (False, True):
         samples = tuple(seats.lead(source, reason if revision else None))
+        drafted |= bool(samples)
+        for sample in samples:
+            drug = sample.candidate.drug.casefold().strip()
+            if drug and any(
+                line.line_id in sample.candidate.cites and drug in line.text.casefold()
+                for line in source.lines
+            ):
+                mentioned.add(drug)
         if any(not _clear(seats, source, sample.candidate) for sample in samples):
             return finish("held", "output_guard")
         candidate, confidence = _winner(samples, item.kind)
@@ -336,6 +351,7 @@ def _resolve(
         reason, chart_dose, draft_dose = _validate(
             source, candidate, confidence, seats, rules, no_med_changes=draft.no_med_changes,
         )
+        checked_chart_dose, checked_draft_dose = chart_dose, draft_dose
         if reason == "accepted":
             return finish("accepted", reason, candidate, chart_dose, draft_dose)
         if reason in {"speaker_hold", "type_mismatch", "invalid_evidence", "invalid_extraction"}:
@@ -343,7 +359,7 @@ def _resolve(
 
     candidate = candidate or fallback
     if frontier is None or item.kind not in CLINICAL or candidate is None:
-        return finish("unresolved", reason)
+        return finish("unresolved", reason, chart_dose=checked_chart_dose, draft_dose=checked_draft_dose)
     if reason == "disagreement":
         readiness, _, _ = _validate(source, candidate, None, seats, rules, no_med_changes=draft.no_med_changes)
         if readiness != "low_confidence":
@@ -354,7 +370,7 @@ def _resolve(
     answer = frontier.deliver(canonical_json(asdict(payload)).encode("utf-8"))
     tier = "frontier"
     if answer is None:
-        return finish("unresolved", reason)
+        return finish("unresolved", reason, chart_dose=checked_chart_dose, draft_dose=checked_draft_dose)
     if not _clear(seats, source, answer.candidate):
         return finish("held", reason)
     state, chart_dose, draft_dose = _validate(
@@ -362,7 +378,7 @@ def _resolve(
     )
     if state != "accepted":
         return finish("held" if state in {"speaker_hold", "type_mismatch", "invalid_evidence", "invalid_extraction"}
-                      else "unresolved", reason)
+                      else "unresolved", reason, chart_dose=chart_dose, draft_dose=draft_dose)
     return finish("accepted", reason, answer.candidate, chart_dose, draft_dose)
 
 
