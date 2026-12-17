@@ -1,12 +1,11 @@
-"""Ethics check ledger: record BEFORE the outbound call; crash reconciles to HOLD.
+"""Ethics check ledger: durable record BEFORE the outbound call; crash → HOLD.
 
-Writes ``AuditEvent`` rows on the existing F-8 approval ledger when a session is
-provided. Does not import ``services._audit`` (private / not exported). Uses
-``payload_hash`` and the ``AuditEvent`` model directly.
+Requires a SQLAlchemy ``Session`` (no silent no-op). Persists check state in
+``AuditEvent`` rows on the F-8 ledger and commits before returning from
+``begin_check`` / ``mark_calling``. Does not import ``services._audit``.
 
-Also keeps a synthetic in-memory check store (test/synthetic DB only — no
-production migration) with a uniqueness key so concurrent duplicates do not
-create duplicate records or raise unhandled errors.
+HOLD is terminal. PASSED is only reachable from CALLING. Duplicate uniqueness
+keys return the existing record; IntegrityError rolls back and reloads.
 """
 
 from __future__ import annotations
@@ -14,12 +13,15 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from cosmas_os.domain.hashing import payload_hash
+from cosmas_os.domain.rules import DomainError
 from cosmas_os.models import AuditEvent
 
 from .constants import (
@@ -34,6 +36,13 @@ from .constants import (
     OUTCOME_PASSED,
     POLICY_VERSION,
 )
+
+_OPEN_STATES = frozenset({CHECK_STATE_PENDING, CHECK_STATE_CALLING})
+_TERMINAL_STATES = frozenset({CHECK_STATE_PASSED, CHECK_STATE_HELD})
+
+
+class EthicsLedgerError(DomainError):
+    """Ledger refusal (missing session, illegal state transition, …)."""
 
 
 @dataclass
@@ -62,15 +71,62 @@ class EthicsCheckRecord:
     def uniqueness_key(self) -> str:
         return f"{self.box_id}:{self.item_ref}:{self.door}:{self.abstract_key}"
 
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "box_id": self.box_id,
+            "request_id": self.request_id,
+            "item_ref": self.item_ref,
+            "door": self.door,
+            "topic_code": self.topic_code,
+            "abstract_key": self.abstract_key,
+            "state": self.state,
+            "outcome": self.outcome,
+            "hold_reason": self.hold_reason,
+            "verdict": self.verdict,
+            "conditions": list(self.conditions),
+            "citations": list(self.citations),
+            "tools_called": list(self.tools_called),
+            "cache_hit": self.cache_hit,
+            "pattern_class": self.pattern_class,
+            "latency_ms": self.latency_ms,
+            "uniqueness_key": self.uniqueness_key,
+        }
+
+
+def _record_from_detail(detail: dict[str, Any]) -> EthicsCheckRecord:
+    return EthicsCheckRecord(
+        check_id=str(detail["check_id"]),
+        box_id=str(detail["box_id"]),
+        request_id=str(detail["request_id"]),
+        item_ref=str(detail["item_ref"]),
+        door=str(detail["door"]),
+        topic_code=str(detail["topic_code"]),
+        abstract_key=str(detail["abstract_key"]),
+        state=str(detail["state"]),
+        outcome=detail.get("outcome"),
+        hold_reason=detail.get("hold_reason"),
+        verdict=detail.get("verdict"),
+        conditions=list(detail.get("conditions") or []),
+        citations=list(detail.get("citations") or []),
+        tools_called=list(detail.get("tools_called") or []),
+        cache_hit=bool(detail.get("cache_hit") or False),
+        pattern_class=detail.get("pattern_class"),
+        latency_ms=detail.get("latency_ms"),
+    )
+
 
 class EthicsLedger:
-    """Synthetic ethics check store + optional AuditEvent writes."""
+    """Durable ethics check store backed by committed AuditEvent rows."""
 
-    def __init__(self, session: Session | None = None) -> None:
+    def __init__(self, session: Session) -> None:
+        if session is None:
+            raise EthicsLedgerError("ethics_ledger_session_required")
         self._session = session
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._by_id: dict[str, EthicsCheckRecord] = {}
-        self._by_key: dict[str, str] = {}  # uniqueness_key -> check_id
+        self._by_key: dict[str, str] = {}
+        self._terminal_events: dict[str, threading.Event] = {}
 
     def begin_check(
         self,
@@ -83,44 +139,74 @@ class EthicsLedger:
         abstract_key: str,
         actor_principal_id: str | None = None,
     ) -> EthicsCheckRecord:
-        """Record the check as PENDING before any outbound call.
-
-        Concurrent duplicates with the same uniqueness key return the existing
-        record and do not raise.
-        """
-        candidate = EthicsCheckRecord(
-            check_id=str(uuid4()),
-            box_id=box_id,
-            request_id=request_id,
-            item_ref=item_ref,
-            door=door,
-            topic_code=topic_code,
-            abstract_key=abstract_key,
-            state=CHECK_STATE_PENDING,
-        )
+        """Record the check as PENDING and commit before any outbound call."""
+        uniqueness = f"{box_id}:{item_ref}:{door}:{abstract_key}"
         with self._lock:
-            existing_id = self._by_key.get(candidate.uniqueness_key)
-            if existing_id is not None:
-                return self._by_id[existing_id]
-            self._by_id[candidate.check_id] = candidate
-            self._by_key[candidate.uniqueness_key] = candidate.check_id
-            self._write_audit(
-                candidate,
-                event_type="ethics.check.pending",
-                outcome=CHECK_STATE_PENDING,
-                actor_principal_id=actor_principal_id,
+            existing = self._find_by_uniqueness(uniqueness)
+            if existing is not None:
+                return existing
+            candidate = EthicsCheckRecord(
+                check_id=str(uuid4()),
+                box_id=box_id,
+                request_id=request_id,
+                item_ref=item_ref,
+                door=door,
+                topic_code=topic_code,
+                abstract_key=abstract_key,
+                state=CHECK_STATE_PENDING,
             )
+            self._by_id[candidate.check_id] = candidate
+            self._by_key[uniqueness] = candidate.check_id
+            self._terminal_events.setdefault(candidate.check_id, threading.Event())
+            try:
+                self._write_audit(
+                    candidate,
+                    event_type="ethics.check.pending",
+                    outcome=CHECK_STATE_PENDING,
+                    actor_principal_id=actor_principal_id,
+                )
+                self._session.commit()
+            except IntegrityError:
+                self._session.rollback()
+                self._by_id.pop(candidate.check_id, None)
+                self._by_key.pop(uniqueness, None)
+                reloaded = self._load_from_db_by_uniqueness(uniqueness)
+                if reloaded is None:
+                    raise EthicsLedgerError("ethics_check_integrity_unresolved") from None
+                self._remember(reloaded)
+                return reloaded
             return candidate
 
-    def mark_calling(self, check_id: str) -> EthicsCheckRecord:
+    def mark_calling(self, check_id: str) -> tuple[EthicsCheckRecord, bool]:
+        """Transition PENDING → CALLING. Returns (record, claimed).
+
+        ``claimed`` is True only when this caller owns the outbound slot.
+        HOLD/PASSED are unchanged; already-CALLING returns claimed=False so
+        duplicates do not issue a second outbound call.
+        """
         with self._lock:
             record = self._require(check_id)
-            if record.state in {CHECK_STATE_PASSED, CHECK_STATE_HELD}:
-                return record
+            if record.state in _TERMINAL_STATES:
+                return record, False
+            if record.state == CHECK_STATE_CALLING:
+                return record, False
+            if record.state != CHECK_STATE_PENDING:
+                raise EthicsLedgerError(f"illegal_transition:{record.state}->calling")
             record.state = CHECK_STATE_CALLING
             record.updated_at = datetime.now(UTC)
-            self._write_audit(record, event_type="ethics.check.calling", outcome=CHECK_STATE_CALLING)
-            return record
+            try:
+                self._write_audit(
+                    record, event_type="ethics.check.calling", outcome=CHECK_STATE_CALLING
+                )
+                self._session.commit()
+            except IntegrityError:
+                self._session.rollback()
+                reloaded = self._load_from_db(check_id)
+                if reloaded is None:
+                    raise EthicsLedgerError("ethics_check_integrity_unresolved") from None
+                self._remember(reloaded)
+                return reloaded, False
+            return record, True
 
     def complete_passed(
         self,
@@ -135,6 +221,18 @@ class EthicsLedger:
     ) -> EthicsCheckRecord:
         with self._lock:
             record = self._require(check_id)
+            if record.state == CHECK_STATE_HELD:
+                # HOLD is terminal — never overwrite with PASS.
+                return record
+            if record.state == CHECK_STATE_PASSED:
+                return record
+            # CALLING → PASSED, or PENDING → PASSED on a cache hit (no outbound).
+            if record.state == CHECK_STATE_CALLING:
+                pass
+            elif cache_hit and record.state == CHECK_STATE_PENDING:
+                pass
+            else:
+                raise EthicsLedgerError(f"illegal_transition:{record.state}->passed")
             record.state = CHECK_STATE_PASSED
             record.outcome = OUTCOME_PASSED
             record.verdict = verdict
@@ -146,6 +244,8 @@ class EthicsLedger:
             record.hold_reason = None
             record.updated_at = datetime.now(UTC)
             self._write_audit(record, event_type="ethics.check.passed", outcome=OUTCOME_PASSED)
+            self._session.commit()
+            self._signal_terminal(check_id)
             return record
 
     def complete_held(
@@ -163,6 +263,12 @@ class EthicsLedger:
     ) -> EthicsCheckRecord:
         with self._lock:
             record = self._require(check_id)
+            if record.state == CHECK_STATE_HELD:
+                return record
+            # HOLD may be reached from PENDING (scan block) or CALLING (fault).
+            # Never from PASSED (pass is terminal success).
+            if record.state == CHECK_STATE_PASSED:
+                raise EthicsLedgerError("illegal_transition:passed->held")
             record.state = CHECK_STATE_HELD
             record.outcome = OUTCOME_HELD
             record.hold_reason = hold_reason
@@ -177,42 +283,146 @@ class EthicsLedger:
                 record.conditions = list(conditions)
             record.updated_at = datetime.now(UTC)
             self._write_audit(record, event_type="ethics.check.held", outcome=OUTCOME_HELD)
+            self._session.commit()
+            self._signal_terminal(check_id)
             return record
 
     def reconcile_open_to_hold(self, check_id: str) -> EthicsCheckRecord:
         """Crash safety: PENDING/CALLING reconciles to HOLD, never pass."""
         with self._lock:
             record = self._require(check_id)
-            if record.state in {CHECK_STATE_PASSED, CHECK_STATE_HELD}:
+            if record.state in _TERMINAL_STATES:
                 return record
             record.state = CHECK_STATE_HELD
             record.outcome = OUTCOME_HELD
             record.hold_reason = "crash_reconcile"
             record.updated_at = datetime.now(UTC)
             self._write_audit(record, event_type="ethics.check.held", outcome=OUTCOME_HELD)
+            self._session.commit()
+            self._signal_terminal(check_id)
             return record
+
+    def wait_until_terminal(self, check_id: str, *, timeout: float = 5.0) -> EthicsCheckRecord:
+        event = self._terminal_events.setdefault(check_id, threading.Event())
+        record = self.get(check_id)
+        if record is not None and record.state in _TERMINAL_STATES:
+            return record
+        event.wait(timeout=timeout)
+        loaded = self.get(check_id) or self._load_from_db(check_id)
+        if loaded is None:
+            raise EthicsLedgerError("ethics_check_missing")
+        self._remember(loaded)
+        if loaded.state not in _TERMINAL_STATES:
+            # Still open after wait — fail closed.
+            return self.reconcile_open_to_hold(check_id)
+        return loaded
 
     def get(self, check_id: str) -> EthicsCheckRecord | None:
         with self._lock:
-            return self._by_id.get(check_id)
+            cached = self._by_id.get(check_id)
+            if cached is not None:
+                return cached
+            loaded = self._load_from_db(check_id)
+            if loaded is not None:
+                self._remember(loaded)
+            return loaded
 
     def get_by_uniqueness(
         self, *, box_id: str, item_ref: str, door: str, abstract_key: str
     ) -> EthicsCheckRecord | None:
         key = f"{box_id}:{item_ref}:{door}:{abstract_key}"
         with self._lock:
-            check_id = self._by_key.get(key)
-            return self._by_id.get(check_id) if check_id else None
+            return self._find_by_uniqueness(key)
 
     def list_for_item(self, item_ref: str) -> list[EthicsCheckRecord]:
         with self._lock:
+            # Refresh from DB so a fresh ledger sees committed rows.
+            self._hydrate_item(item_ref)
             return [r for r in self._by_id.values() if r.item_ref == item_ref]
 
+    def list_open(self, *, box_id: str | None = None) -> list[EthicsCheckRecord]:
+        with self._lock:
+            rows = self._session.scalars(
+                select(AuditEvent)
+                .where(AuditEvent.aggregate_type == AGGREGATE_TYPE)
+                .order_by(AuditEvent.created_at.asc())
+            ).all()
+            latest: dict[str, AuditEvent] = {}
+            for row in rows:
+                if box_id is not None and row.box_id != box_id:
+                    continue
+                latest[row.aggregate_id] = row
+            out: list[EthicsCheckRecord] = []
+            for event in latest.values():
+                detail = dict(event.detail or {})
+                if detail.get("state") in _OPEN_STATES:
+                    record = _record_from_detail(detail)
+                    self._remember(record)
+                    out.append(record)
+            return out
+
+    def _find_by_uniqueness(self, uniqueness: str) -> EthicsCheckRecord | None:
+        check_id = self._by_key.get(uniqueness)
+        if check_id is not None:
+            return self._by_id.get(check_id)
+        return self._load_from_db_by_uniqueness(uniqueness)
+
+    def _remember(self, record: EthicsCheckRecord) -> None:
+        self._by_id[record.check_id] = record
+        self._by_key[record.uniqueness_key] = record.check_id
+        self._terminal_events.setdefault(record.check_id, threading.Event())
+        if record.state in _TERMINAL_STATES:
+            self._terminal_events[record.check_id].set()
+
+    def _signal_terminal(self, check_id: str) -> None:
+        self._terminal_events.setdefault(check_id, threading.Event()).set()
+
     def _require(self, check_id: str) -> EthicsCheckRecord:
-        record = self._by_id.get(check_id)
+        record = self._by_id.get(check_id) or self._load_from_db(check_id)
         if record is None:
             raise KeyError("ethics_check_missing")
+        self._remember(record)
         return record
+
+    def _load_from_db(self, check_id: str) -> EthicsCheckRecord | None:
+        rows = self._session.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.aggregate_type == AGGREGATE_TYPE,
+                AuditEvent.aggregate_id == check_id,
+            )
+            .order_by(AuditEvent.created_at.asc())
+        ).all()
+        if not rows:
+            return None
+        return _record_from_detail(dict(rows[-1].detail or {}))
+
+    def _load_from_db_by_uniqueness(self, uniqueness: str) -> EthicsCheckRecord | None:
+        rows = self._session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.aggregate_type == AGGREGATE_TYPE)
+            .order_by(AuditEvent.created_at.asc())
+        ).all()
+        latest: EthicsCheckRecord | None = None
+        for row in rows:
+            detail = dict(row.detail or {})
+            if detail.get("uniqueness_key") == uniqueness:
+                latest = _record_from_detail(detail)
+        return latest
+
+    def _hydrate_item(self, item_ref: str) -> None:
+        rows = self._session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.aggregate_type == AGGREGATE_TYPE)
+            .order_by(AuditEvent.created_at.asc())
+        ).all()
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            detail = dict(row.detail or {})
+            if detail.get("item_ref") == item_ref:
+                latest[str(detail.get("check_id"))] = detail
+        for detail in latest.values():
+            self._remember(_record_from_detail(detail))
 
     def _write_audit(
         self,
@@ -222,25 +432,7 @@ class EthicsLedger:
         outcome: str,
         actor_principal_id: str | None = None,
     ) -> None:
-        if self._session is None:
-            return
-        detail = {
-            "request_id": record.request_id,
-            "item_ref": record.item_ref,
-            "topic_code": record.topic_code,
-            "door": record.door,
-            "tools_called": list(record.tools_called),
-            "cache_hit": record.cache_hit,
-            "citation_sources": [c.get("source_id") for c in record.citations],
-            "verdict": record.verdict,
-            "conditions": list(record.conditions),
-            "latency_ms": record.latency_ms,
-            "hold_reason": record.hold_reason,
-            "pattern_class": record.pattern_class,
-            "check_id": record.check_id,
-            "abstract_key": record.abstract_key,
-            # Never store raw note text or the abstract question free text beyond key.
-        }
+        detail = record.snapshot()
         digest = payload_hash(
             {
                 "check_id": record.check_id,
@@ -264,10 +456,5 @@ class EthicsLedger:
             detail=detail,
             created_at=datetime.now(UTC),
         )
-        try:
-            self._session.add(event)
-            self._session.flush()
-        except IntegrityError:
-            # Uniqueness is enforced in the in-memory store first; a rare DB
-            # conflict must not surface as an unhandled error to callers.
-            return
+        self._session.add(event)
+        self._session.flush()

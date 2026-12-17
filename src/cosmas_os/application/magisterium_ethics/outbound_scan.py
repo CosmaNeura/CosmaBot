@@ -112,7 +112,12 @@ def scan_closed_vocabulary(
 
 
 def scan_deny_list(query: str, deny: VisitDenyList) -> ScanHit:
-    """Exact and fuzzy match of per-visit deny tokens."""
+    """Exact and fuzzy match of per-visit deny tokens.
+
+    Short needles (≤3) require a non-alphanumeric boundary so MRN letter-run
+    variants like ``syn`` do not false-hit ordinary prose (``synthetic``).
+    Longer needles keep substring / compact matching for spaced obfuscations.
+    """
     hay = _normalize(query)
     hay_compact = re.sub(r"\s+", "", hay)
     for token in deny.all_tokens():
@@ -120,16 +125,34 @@ def scan_deny_list(query: str, deny: VisitDenyList) -> ScanHit:
             needle = _normalize(variant)
             if not needle:
                 continue
-            if needle in hay or re.sub(r"\s+", "", needle) in hay_compact:
+            compact = re.sub(r"\s+", "", needle)
+            if len(compact) <= 3:
+                # Whole-token only: avoid ``syn`` ⊂ ``synthetic``.
+                if re.search(
+                    rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", hay
+                ) or (
+                    compact
+                    and re.search(
+                        rf"(?<![a-z0-9]){re.escape(compact)}(?![a-z0-9])",
+                        hay_compact,
+                    )
+                ):
+                    return ScanHit(True, "deny_list", "visit_token")
+                continue
+            if needle in hay or compact in hay_compact:
                 return ScanHit(True, "deny_list", "visit_token")
     return ScanHit(False)
 
 
 def scan_patterns(query: str) -> ScanHit:
-    """Pattern detectors via exported scrub_text plus shape checks on the query."""
+    """Pattern detectors via exported scrub_text plus shape checks on the query.
+
+    Capitalized clinical words are not treated as identifiers here: the closed
+    vocabulary check already rejects any out-of-vocab token on outbound
+    queries. Reply scanning uses ``reply_text_has_identifier`` instead.
+    """
     scrubbed = scrub_text(query)
     if scrubbed != query or REDACTED in scrubbed:
-        # Classify roughly without importing private regexes: scrub changed it.
         if _EMAIL_SHAPE.search(query):
             return ScanHit(True, "email", None)
         if _PHONE_SHAPE.search(query):
@@ -143,11 +166,47 @@ def scan_patterns(query: str) -> ScanHit:
         return ScanHit(True, "phone", None)
     if _DIGIT_RUN.search(query):
         return ScanHit(True, "digit_run", None)
-    # Proper-noun-shaped token not in vocabulary.
-    for word in re.findall(r"\b[A-Z][a-z]{2,}\b", query):
-        if word.lower() not in QUESTION_VOCAB:
-            return ScanHit(True, "proper_noun", word)
     return ScanHit(False)
+
+
+def reply_text_has_identifier(
+    text: str, *, deny: VisitDenyList | None = None
+) -> bool:
+    """Fail-closed identifier check for every text field of a mock/vendor reply.
+
+    Uses exported ``scrub_text`` plus contact/ID shapes, and the per-visit deny
+    list when provided. Does not treat bare capitalized clinical words
+    (e.g. \"Sterilization\") or the word \"patient\" alone as identifiers —
+    that would false-HOLD ordinary ruling prose.
+    """
+    if not text:
+        return False
+    if scrub_text(text) != text or REDACTED in scrub_text(text):
+        return True
+    if _EMAIL_SHAPE.search(text) or _PHONE_SHAPE.search(text):
+        return True
+    if re.search(r"(?i)\b(mrn|dob|date of birth)\b\s*[:#]?", text):
+        return True
+    if re.search(r"(?i)\bsynth-[a-z0-9-]+\b", text):
+        return True
+    if re.search(r"(?i)\b555-\d{4}\b", text):
+        return True
+    if deny is not None and scan_deny_list(text, deny).blocked:
+        return True
+    return False
+
+
+def reply_payload_has_identifier(
+    value: Any, *, deny: VisitDenyList | None = None
+) -> bool:
+    """Recursively scan every text field of a reply before cache/ledger/caller."""
+    if isinstance(value, str):
+        return reply_text_has_identifier(value, deny=deny)
+    if isinstance(value, dict):
+        return any(reply_payload_has_identifier(v, deny=deny) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(reply_payload_has_identifier(v, deny=deny) for v in value)
+    return False
 
 
 def scan_payload_structure(payload: dict[str, Any]) -> ScanHit:

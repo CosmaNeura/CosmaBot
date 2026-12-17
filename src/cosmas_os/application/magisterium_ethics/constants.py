@@ -9,7 +9,7 @@ POLICY_VERSION = "ethics-cb10-v1"
 CHARTER_VERSION = "charter-synth-v1"
 CONFIG_VERSION = "config-synth-v1"
 
-# Real vendor host — never the default; client refuses it unless allow_real is set.
+# Real vendor hosts — always refused in this ticket (no allow_real gate).
 REAL_MAGISTERIUM_MCP_HOST = "mcp.magisterium.com"
 REAL_MAGISTERIUM_HOSTS = frozenset(
     {

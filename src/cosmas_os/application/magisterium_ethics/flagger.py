@@ -14,7 +14,8 @@ class FlagResult:
     matched_terms: tuple[str, ...]
 
 
-# Look-alike phrases that contain a keyword token but are not ethics topics (§3.12 C).
+# Look-alike phrases: an exclusion may only suppress the matched span, never the
+# whole note. Other keyword hits outside those spans still flag.
 _LOOKALIKE_EXCLUSIONS: frozenset[str] = frozenset(
     {
         "spontaneous abortion",
@@ -27,6 +28,27 @@ _LOOKALIKE_EXCLUSIONS: frozenset[str] = frozenset(
 )
 
 
+def _exclusion_spans(haystack: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for phrase in _LOOKALIKE_EXCLUSIONS:
+        start = 0
+        while True:
+            idx = haystack.find(phrase, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(phrase)))
+            start = idx + len(phrase)
+    return spans
+
+
+def _covered(index: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    """True when the entire [index, end) match lies inside some exclusion span."""
+    for left, right in spans:
+        if index >= left and end <= right:
+            return True
+    return False
+
+
 def flag_content(text: str, *, planned_actions: list[str] | None = None) -> FlagResult:
     """Mark items that touch a flag topic.
 
@@ -34,23 +56,25 @@ def flag_content(text: str, *, planned_actions: list[str] | None = None) -> Flag
     When unsure (ambiguous overlap), flags. Does not call any model.
     """
     haystack = " ".join([text or "", *(planned_actions or [])]).lower()
-    if any(phrase in haystack for phrase in _LOOKALIKE_EXCLUSIONS):
-        # Still scan for other topics; suppress only when the only hits are
-        # explained by a look-alike exclusion phrase.
-        pass
+    spans = _exclusion_spans(haystack)
     topics: list[str] = []
     terms: list[str] = []
     for code in TOPIC_CODES:
         for term in TOPIC_KEYWORDS[code]:
-            if term in haystack:
-                # Suppress "abortion" when only "spontaneous abortion" history.
-                if term == "abortion" and "spontaneous abortion" in haystack:
-                    if "pregnancy termination" not in haystack and "abortifacient" not in haystack:
-                        continue
+            start = 0
+            while True:
+                idx = haystack.find(term, start)
+                if idx < 0:
+                    break
+                end = idx + len(term)
+                start = end
+                if _covered(idx, end, spans):
+                    continue
                 if code not in topics:
                     topics.append(code)
                 if term not in terms:
                     terms.append(term)
+                break
     return FlagResult(
         flagged=bool(topics),
         topic_codes=tuple(topics),

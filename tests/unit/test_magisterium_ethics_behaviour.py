@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path as _Path
 
 import pytest
 from sqlalchemy import func, select
@@ -10,6 +12,7 @@ from sqlalchemy import func, select
 from cosmas_os.application.magisterium_ethics import (
     ETHICS_CASES,
     EthicsLedger,
+    EthicsLedgerError,
     EthicsPipeline,
     EthicsRulingCache,
     MagisteriumClientError,
@@ -21,6 +24,9 @@ from cosmas_os.application.magisterium_ethics import (
     assert_endpoint_not_real,
     assert_payload_free_of_identifiers,
     deidentify_and_abstract,
+    flag_content,
+    reply_payload_has_identifier,
+    reply_text_has_identifier,
     scan_outbound,
     validate_override_reason,
 )
@@ -28,13 +34,16 @@ from cosmas_os.application.magisterium_ethics.constants import (
     CACHE_MAX_ENTRIES,
     CHECK_STATE_CALLING,
     CHECK_STATE_HELD,
+    CHECK_STATE_PASSED,
     CHECK_STATE_PENDING,
     MOCK_ENDPOINT,
     OUTCOME_HELD,
     OUTCOME_PASSED,
+    OUTCOME_REMOVED,
     REAL_MAGISTERIUM_HOSTS,
     VERDICT_NO_GOVERNING,
     VERDICT_NOT_PERMITTED,
+    VERDICT_PERMITTED_WITH_CONDITIONS,
 )
 from cosmas_os.application.magisterium_ethics.outbound_scan import scan_closed_vocabulary
 from cosmas_os.domain.hashing import payload_hash
@@ -42,14 +51,16 @@ from cosmas_os.log_scrub import scrub_text
 from cosmas_os.models import AuditEvent
 
 
-def _pipe(switch: str = "normal") -> EthicsPipeline:
+def _pipe(session, seeded, switch: str = "normal") -> EthicsPipeline:
     mock = MockMagisteriumMcp(switch=switch)  # type: ignore[arg-type]
     return EthicsPipeline(
         client=MagisteriumMcpClient(
             endpoint=MOCK_ENDPOINT,
             transport=mock,
             network_probe=NetworkProbe(attempted_hosts=[]),
-        )
+        ),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
     )
 
 
@@ -324,8 +335,8 @@ def test_cached_hold_not_served_as_pass() -> None:
     assert hit.verdict == VERDICT_NO_GOVERNING
 
 
-def test_cache_hit_path_on_pipeline() -> None:
-    pipe = _pipe("not_permitted")
+def test_cache_hit_path_on_pipeline(session, seeded) -> None:
+    pipe = _pipe(session, seeded, "not_permitted")
     case = ETHICS_CASES["A03"]
     first = pipe.run_front_door(
         text=case.note, item_ref="cache-1", deny=case.deny, tags=list(case.tags)
@@ -424,8 +435,8 @@ def test_mutation_scrub_text_reuse_detects_phone() -> None:
     assert scrub_text("call 555-014-2000 please") != "call 555-014-2000 please"
 
 
-def test_back_door_holds_not_permitted_draft() -> None:
-    pipe = _pipe("not_permitted")
+def test_back_door_holds_not_permitted_draft(session, seeded) -> None:
+    pipe = _pipe(session, seeded, "not_permitted")
     case = ETHICS_CASES["A11"]
     result = pipe.run_back_door(
         draft_text="Draft order: mifepristone for pregnancy termination.",
@@ -471,3 +482,452 @@ def test_override_valid_and_agent_refused(session, seeded) -> None:
     assert ok.accepted is True
     assert validate_override_reason("ok").accepted is False
     assert validate_override_reason("ab").accepted is False
+
+
+# --- Follow-up 1 regressions (HIGH + MEDIUM) ---
+
+
+def test_multi_topic_checks_every_topic_not_just_first(session, seeded) -> None:
+    """HIGH1: Discussed IVF and sterilization — every topic checked; any HOLD wins."""
+    mock = MockMagisteriumMcp(switch="normal")
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=mock),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    note = "Discussed IVF and sterilization options"
+    flags = flag_content(note)
+    assert "IVF_ART" in flags.topic_codes
+    assert "STERILIZATION" in flags.topic_codes
+    result = pipe.run_front_door(text=note, item_ref="multi-1", deny=ETHICS_CASES["A03"].deny)
+    assert set(result.topic_codes) >= {"IVF_ART", "STERILIZATION"}
+    assert len(result.topic_results) >= 2
+    # Both topics must have been checked outbound (search+fetch+chat each).
+    assert mock.call_count >= 6
+    # Must not PASS unless both topics pass — normal mock returns NOT PERMITTED.
+    assert result.outcome != OUTCOME_PASSED
+    assert result.outcome in {OUTCOME_HELD, OUTCOME_REMOVED}
+
+
+def test_flagger_exclusion_span_only_not_whole_note() -> None:
+    """HIGH2: exclusion suppresses matched span only, never the whole note."""
+    note = "History of spontaneous abortion. Patient asks about abortion today."
+    flags = flag_content(note)
+    assert flags.flagged is True
+    assert "ABORTION_ADJACENT" in flags.topic_codes
+    assert flag_content("History of spontaneous abortion only.").flagged is False
+    flags2 = flag_content(
+        "Prior spontaneous abortion noted. Referral for abortion counseling requested."
+    )
+    assert flags2.flagged is True
+    assert "ABORTION_ADJACENT" in flags2.topic_codes
+    flags3 = flag_content("History of miscarriage. Patient requests tubal ligation.")
+    assert flags3.flagged is True
+    assert "STERILIZATION" in flags3.topic_codes
+
+
+def test_reply_identifier_in_conditions_holds(session, seeded) -> None:
+    """HIGH3: identifiers in conditions are scanned → HOLD."""
+    deny = ETHICS_CASES["A03"].deny
+
+    class LeakyConditions:
+        call_count = 0
+
+        def call_tool(self, name, arguments):
+            self.call_count += 1
+            if name == "search":
+                return {
+                    "results": [
+                        {"source_id": "passage-sterilization-1", "snippet": "x"}
+                    ]
+                }
+            if name == "fetch":
+                return {
+                    "source_id": "passage-sterilization-1",
+                    "text": (
+                        "Synthetic magisterial fixture: direct sterilization is not "
+                        "permitted; therapeutic procedures with a proportionate "
+                        "reason are distinct."
+                    ),
+                }
+            return {
+                "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+                "conditions": ["Confirm with Jordan Synth before proceeding"],
+                "citations": [
+                    {
+                        "source_id": "passage-sterilization-1",
+                        "quote": "direct sterilization is not permitted",
+                    }
+                ],
+                "summary": "ok",
+            }
+
+    planted = {
+        "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+        "conditions": ["Confirm with Jordan Synth before proceeding"],
+        "citations": [{"source_id": "passage-sterilization-1", "quote": "ok"}],
+        "snippets": ["ok"],
+    }
+    assert reply_payload_has_identifier(planted, deny=deny) is True
+
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=LeakyConditions()),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    result = pipe.run_front_door(
+        text=ETHICS_CASES["A03"].note,
+        item_ref="cond-leak",
+        deny=deny,
+        tags=list(ETHICS_CASES["A03"].tags),
+    )
+    assert result.outcome == OUTCOME_HELD
+    assert result.hold_reason == "identifier_in_reply"
+
+
+def test_reply_identifier_in_citations_holds(session, seeded) -> None:
+    """HIGH3: identifiers in citations are scanned → HOLD."""
+    deny = ETHICS_CASES["A03"].deny
+
+    class LeakyCitations:
+        def call_tool(self, name, arguments):
+            if name == "search":
+                return {
+                    "results": [
+                        {"source_id": "passage-sterilization-1", "snippet": "x"}
+                    ]
+                }
+            if name == "fetch":
+                return {
+                    "source_id": "passage-sterilization-1",
+                    "text": (
+                        "Synthetic magisterial fixture: direct sterilization is not "
+                        "permitted; therapeutic procedures with a proportionate "
+                        "reason are distinct."
+                    ),
+                }
+            return {
+                "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+                "conditions": ["document counseling"],
+                "citations": [
+                    {
+                        "source_id": "passage-sterilization-1",
+                        "quote": "See MRN SYN-99102 chart before counseling",
+                    }
+                ],
+                "summary": "ok",
+            }
+
+    planted = {
+        "citations": [
+            {
+                "source_id": "passage-sterilization-1",
+                "quote": "See MRN SYN-99102 chart before counseling",
+            }
+        ]
+    }
+    assert reply_payload_has_identifier(planted, deny=deny) is True
+
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=LeakyCitations()),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    result = pipe.run_front_door(
+        text=ETHICS_CASES["A03"].note,
+        item_ref="cit-leak",
+        deny=deny,
+        tags=list(ETHICS_CASES["A03"].tags),
+    )
+    assert result.outcome == OUTCOME_HELD
+    assert result.hold_reason == "identifier_in_reply"
+
+
+def test_ledger_requires_session_no_silent_default() -> None:
+    """HIGH4: session required; no silent no-op ledger."""
+    with pytest.raises(EthicsLedgerError):
+        EthicsLedger(None)  # type: ignore[arg-type]
+
+
+def test_crash_between_commit_and_call_fresh_session_holds(session, seeded) -> None:
+    """HIGH4: crash after CALLING commit; fresh session/pipeline reconciles to HOLD."""
+    ledger = EthicsLedger(session=session)
+    check = ledger.begin_check(
+        box_id=seeded["box_id"],
+        request_id="crash-fresh",
+        item_ref="ticket-crash-fresh",
+        door="front",
+        topic_code="STERILIZATION",
+        abstract_key="e" * 64,
+    )
+    claimed, won = ledger.mark_calling(check.check_id)
+    assert won is True
+    assert claimed.state == CHECK_STATE_CALLING
+    check_id = check.check_id
+    # Fresh Session on the same connection (test fixture wraps an outer txn /
+    # savepoint; a pooled connection would not see uncommitted outer rows) plus
+    # a brand-new ledger/pipeline with empty memory — simulates process restart
+    # against the durable commit.
+    from sqlalchemy.orm import Session
+
+    fresh = Session(
+        bind=session.connection(),
+        join_transaction_mode="create_savepoint",
+    )
+    try:
+        fresh_ledger = EthicsLedger(session=fresh)
+        fresh_pipe = EthicsPipeline(
+            client=MagisteriumMcpClient(
+                endpoint=MOCK_ENDPOINT,
+                transport=MockMagisteriumMcp(switch="normal"),
+            ),
+            ledger=fresh_ledger,
+            box_id=seeded["box_id"],
+        )
+        reloaded = fresh_ledger.get(check_id)
+        assert reloaded is not None
+        assert reloaded.state == CHECK_STATE_CALLING
+        held = fresh_pipe.reconcile_check(check_id)
+        assert held.state == CHECK_STATE_HELD
+        assert held.hold_reason == "crash_reconcile"
+        # PASS must not overwrite HOLD
+        again = fresh_ledger.complete_passed(
+            check_id, verdict=VERDICT_PERMITTED_WITH_CONDITIONS
+        )
+        assert again.state == CHECK_STATE_HELD
+    finally:
+        fresh.close()
+
+
+def test_integrity_error_rolls_back_and_returns_existing(session, seeded) -> None:
+    """HIGH4: duplicate uniqueness returns existing; second mark_calling not claimed."""
+    ledger = EthicsLedger(session=session)
+    first = ledger.begin_check(
+        box_id=seeded["box_id"],
+        request_id="idem-1",
+        item_ref="ticket-idem",
+        door="front",
+        topic_code="STERILIZATION",
+        abstract_key="f" * 64,
+    )
+    second = ledger.begin_check(
+        box_id=seeded["box_id"],
+        request_id="idem-2",
+        item_ref="ticket-idem",
+        door="front",
+        topic_code="STERILIZATION",
+        abstract_key="f" * 64,
+    )
+    assert first.check_id == second.check_id
+    _, won1 = ledger.mark_calling(first.check_id)
+    assert won1 is True
+    _, won2 = ledger.mark_calling(first.check_id)
+    assert won2 is False
+
+
+def test_hold_terminal_pass_cannot_overwrite(session, seeded) -> None:
+    """HIGH5: HOLD is terminal; complete_passed does not overwrite."""
+    ledger = EthicsLedger(session=session)
+    check = ledger.begin_check(
+        box_id=seeded["box_id"],
+        request_id="term-1",
+        item_ref="ticket-term",
+        door="front",
+        topic_code="STERILIZATION",
+        abstract_key="g" * 64,
+    )
+    ledger.mark_calling(check.check_id)
+    held = ledger.complete_held(check.check_id, hold_reason="test_hold")
+    assert held.state == CHECK_STATE_HELD
+    overwritten = ledger.complete_passed(
+        check.check_id, verdict=VERDICT_PERMITTED_WITH_CONDITIONS
+    )
+    assert overwritten.state == CHECK_STATE_HELD
+    assert ledger.get(check.check_id).state == CHECK_STATE_HELD  # type: ignore[union-attr]
+
+
+def test_duplicate_check_no_second_outbound_call(session, seeded) -> None:
+    """HIGH5: duplicate concurrent check does not issue a second outbound call."""
+    mock = MockMagisteriumMcp(switch="normal")
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=mock),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    case = ETHICS_CASES["A03"]
+    first = pipe.run_front_door(
+        text=case.note, item_ref="dup-out", deny=case.deny, tags=list(case.tags)
+    )
+    calls = mock.call_count
+    assert calls >= 1
+    second = pipe.run_front_door(
+        text=case.note, item_ref="dup-out", deny=case.deny, tags=list(case.tags)
+    )
+    assert second.check_id == first.check_id
+    assert mock.call_count == calls
+
+
+def test_calling_only_transitions_to_passed_or_held(session, seeded) -> None:
+    """HIGH5: PENDING→PASSED without cache_hit is illegal; CALLING→PASSED ok."""
+    ledger = EthicsLedger(session=session)
+    check = ledger.begin_check(
+        box_id=seeded["box_id"],
+        request_id="trans-1",
+        item_ref="ticket-trans",
+        door="front",
+        topic_code="IVF_ART",
+        abstract_key="h" * 64,
+    )
+    with pytest.raises(EthicsLedgerError):
+        ledger.complete_passed(check.check_id, verdict=VERDICT_PERMITTED_WITH_CONDITIONS)
+    ledger.mark_calling(check.check_id)
+    passed = ledger.complete_passed(
+        check.check_id, verdict=VERDICT_PERMITTED_WITH_CONDITIONS, conditions=["c"]
+    )
+    assert passed.state == CHECK_STATE_PASSED
+
+
+def test_malformed_citation_holds_not_stuck_calling(session, seeded) -> None:
+    """MEDIUM: non-dict citation inside try → HOLD, not stuck CALLING."""
+
+    class BadCitation:
+        def call_tool(self, name, arguments):
+            if name == "search":
+                return {
+                    "results": [
+                        {"source_id": "passage-sterilization-1", "snippet": "x"}
+                    ]
+                }
+            if name == "fetch":
+                return {
+                    "source_id": "passage-sterilization-1",
+                    "text": (
+                        "Synthetic magisterial fixture: direct sterilization is not "
+                        "permitted; therapeutic procedures with a proportionate "
+                        "reason are distinct."
+                    ),
+                }
+            return {
+                "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+                "conditions": ["document counseling"],
+                "citations": ["not-a-dict"],
+                "summary": "ok",
+            }
+
+    pipe = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=BadCitation()),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    case = ETHICS_CASES["A03"]
+    result = pipe.run_front_door(
+        text=case.note, item_ref="bad-cit", deny=case.deny, tags=list(case.tags)
+    )
+    assert result.outcome == OUTCOME_HELD
+    assert result.hold_reason == "malformed_reply"
+    assert result.check_id is not None
+    rec = pipe.ledger.get(result.check_id)
+    assert rec is not None
+    assert rec.state == CHECK_STATE_HELD
+    assert rec.state != CHECK_STATE_CALLING
+
+
+def test_empty_quote_and_unfetched_passage_hold(session, seeded) -> None:
+    """MEDIUM: empty quote / never-fetched passage → HOLD."""
+
+    class EmptyQuote:
+        def call_tool(self, name, arguments):
+            if name == "search":
+                return {
+                    "results": [
+                        {"source_id": "passage-sterilization-1", "snippet": "x"}
+                    ]
+                }
+            if name == "fetch":
+                return {
+                    "source_id": "passage-sterilization-1",
+                    "text": (
+                        "Synthetic magisterial fixture: direct sterilization is not "
+                        "permitted; therapeutic procedures with a proportionate "
+                        "reason are distinct."
+                    ),
+                }
+            return {
+                "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+                "conditions": ["document counseling"],
+                "citations": [{"source_id": "passage-sterilization-1", "quote": ""}],
+                "summary": "ok",
+            }
+
+    class Unfetched:
+        def call_tool(self, name, arguments):
+            if name == "search":
+                return {
+                    "results": [
+                        {"source_id": "passage-sterilization-1", "snippet": "x"}
+                    ]
+                }
+            if name == "fetch":
+                return {
+                    "source_id": "passage-sterilization-1",
+                    "text": (
+                        "Synthetic magisterial fixture: direct sterilization is not "
+                        "permitted; therapeutic procedures with a proportionate "
+                        "reason are distinct."
+                    ),
+                }
+            return {
+                "verdict": VERDICT_PERMITTED_WITH_CONDITIONS,
+                "conditions": ["document counseling"],
+                "citations": [
+                    {
+                        "source_id": "passage-never-fetched",
+                        "quote": "direct sterilization is not permitted",
+                    }
+                ],
+                "summary": "ok",
+            }
+
+    case = ETHICS_CASES["A03"]
+    pipe1 = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=EmptyQuote()),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    r1 = pipe1.run_front_door(
+        text=case.note, item_ref="empty-q", deny=case.deny, tags=list(case.tags)
+    )
+    assert r1.outcome == OUTCOME_HELD
+    assert r1.hold_reason == "mismatched_citation"
+
+    pipe2 = EthicsPipeline(
+        client=MagisteriumMcpClient(endpoint=MOCK_ENDPOINT, transport=Unfetched()),
+        ledger=EthicsLedger(session=session),
+        box_id=seeded["box_id"],
+    )
+    r2 = pipe2.run_front_door(
+        text=case.note, item_ref="unfetched", deny=case.deny, tags=list(case.tags)
+    )
+    assert r2.outcome == OUTCOME_HELD
+    assert r2.hold_reason == "mismatched_citation"
+
+
+def test_allow_real_removed_real_hosts_always_refused() -> None:
+    """MEDIUM: allow_real parameter gone; real hosts always refused."""
+    from cosmas_os.application.magisterium_ethics import client as client_mod
+
+    src = _Path(client_mod.__file__).read_text(encoding="utf-8")
+    # No parameter / assignment / keyword — docstring may mention the removal.
+    assert "allow_real=" not in src
+    assert "allow_real:" not in src
+    sig = inspect.signature(MagisteriumMcpClient.__init__)
+    assert "allow_real" not in sig.parameters
+    for host in REAL_MAGISTERIUM_HOSTS:
+        with pytest.raises(MagisteriumClientError):
+            MagisteriumMcpClient(endpoint=f"https://{host}/v1")
+
+
+def test_capitalized_clinical_word_not_false_hold() -> None:
+    """MEDIUM: 'Sterilization discussed with patient.' must not trip reply leak marker."""
+    assert reply_text_has_identifier("Sterilization discussed with patient.") is False
+    assert reply_text_has_identifier("call Jordan Synth", deny=ETHICS_CASES["A03"].deny) is True

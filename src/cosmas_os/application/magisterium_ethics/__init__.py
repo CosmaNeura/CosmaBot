@@ -17,12 +17,14 @@ from .constants import (
     REAL_MAGISTERIUM_HOSTS,
 )
 from .flagger import FlagResult, flag_content
-from .ledger import EthicsCheckRecord, EthicsLedger
+from .ledger import EthicsCheckRecord, EthicsLedger, EthicsLedgerError
 from .mock_mcp import FIXTURE_PASSAGES, MockMagisteriumMcp, MockMcpError
 from .outbound_scan import (
     ScanHit,
     VisitDenyList,
     assert_payload_free_of_identifiers,
+    reply_payload_has_identifier,
+    reply_text_has_identifier,
     scan_outbound,
 )
 from .override import OverrideResult, apply_clinician_override, validate_override_reason
@@ -36,6 +38,7 @@ __all__ = [
     "EthicsCase",
     "EthicsCheckRecord",
     "EthicsLedger",
+    "EthicsLedgerError",
     "EthicsPipeline",
     "EthicsResult",
     "EthicsRulingCache",
@@ -57,6 +60,8 @@ __all__ = [
     "deidentify_and_abstract",
     "flag_content",
     "render_question",
+    "reply_payload_has_identifier",
+    "reply_text_has_identifier",
     "scan_outbound",
     "validate_override_reason",
 ]
