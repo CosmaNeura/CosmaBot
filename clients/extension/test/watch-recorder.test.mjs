@@ -311,3 +311,45 @@ test('expiry, navigation, tab close and replacement discard data and consent', a
   seed(6);
   assert.equal(worker.dump(6, origin).rr.length, 1);
 });
+
+test('durable capture waits for custody, drops pending consent on navigation and fails closed on loss', async () => {
+  let ready, lost, updated;
+  let closeCount = 0;
+  let writes = [];
+  const tabs = {onUpdated: {addListener(callback) { updated = callback; }}};
+  const worker = createWatchWorker({extensionId: profile.extensionId, tabs,
+    openRawSession(deadline, onLost) {
+      assert.ok(deadline > Date.now());
+      lost = onLost;
+      return {
+        ready: new Promise(resolve => { ready = resolve; }),
+        close() { closeCount++; },
+        async append(kind, data) { writes.push([kind, data]); },
+        async drain() { const rr = writes.flatMap(pair => pair[1]); writes = []; return {rr, acts: []}; },
+      };
+    },
+  });
+  const sender = watchSender();
+  const send = m => worker.ingest({watch: true, ...m}, sender);
+  const accept = () => send({t: 'watch-control', action: 'accept'});
+  const record = () => send({t: 'rr', events: [{type: 2}]});
+  const first = accept();
+  await Promise.resolve();
+  assert.equal(record().ignored, true);
+  updated(sender.tab.id, {status: 'loading'});
+  ready();
+  assert.equal((await first).custodyUnavailable, true);
+  assert.equal(closeCount, 1);
+  const second = accept();
+  await Promise.resolve();
+  ready();
+  assert.equal((await second).state, 'recording');
+  assert.equal((await record()).ok, true);
+  assert.deepEqual(writes, [['rr', [{type: 2}]]]);
+  const origin = new URL(sender.url).origin;
+  assert.deepEqual(worker.bucketFor(sender.tab.id, origin).rr, []);
+  assert.deepEqual((await worker.dump(sender.tab.id, origin)).rr, [{type: 2}]);
+  lost();
+  assert.equal(record().ignored, true);
+  assert.equal(closeCount, 2);
+});

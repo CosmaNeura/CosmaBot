@@ -24,6 +24,7 @@ export function bootWatchContent({
 
   const session = createSession(STATES.NEEDS_CONSENT);
   let banner = null;
+  let custodyUnavailable = false;
 
   const send = (message, onReply) => {
     try {
@@ -48,10 +49,11 @@ export function bootWatchContent({
     const doc = win.document;
     if (!doc?.documentElement) return;
     const control = action => send({t: 'watch-control', action}, response => {
+      custodyUnavailable = response?.custodyUnavailable === true;
       if (response?.state) applyState(response.state);
     });
     banner = mountWatchBanner(doc, {
-      state: session.state,
+      state: session.state, custodyUnavailable,
       onAccept() { control('accept'); },
       onStop() { control('stop'); },
       onPause() { control('pause'); },
