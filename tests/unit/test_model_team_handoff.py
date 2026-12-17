@@ -71,6 +71,7 @@ def sample():
             Item("ok", "text"), Item("ethics", "text"), Item("speaker", "text", patient_reported=True),
             Item("unresolved", "text"), Item("missing", "text"), Item("rejected", "text"),
         ),
+        encounter=ENCOUNTER,
     )
     versions = DraftVersions()
     versions.store(draft)
@@ -96,10 +97,10 @@ def _run(versions, candidate=GOOD):
     ))
 
 
-def _stage(sample, run, *, screen=SCREEN, allowed=CONTROLS, slots=SLOTS):
+def _stage(sample, run, *, screen=SCREEN, allowed=CONTROLS, slots=SLOTS, encounter=ENCOUNTER):
     versions, visit, handle = sample
     return stage_fields(
-        versions, run, item_slots=slots, encounter=ENCOUNTER, screen=screen, allowed=allowed,
+        versions, run, item_slots=slots, encounter=encounter, screen=screen, allowed=allowed,
         verified_visit=visit, item_handle=handle,
     )
 
@@ -130,6 +131,7 @@ def test_mixed_pipeline_acceptance_flows_through_real_f8_and_exact_write(session
     panel = review_panel(session, proposed["revision_id"], proposed["staged"])
     assert panel.payload_hash == proposed["payload_hash"]
     assert panel.fields == (("slot_ok", GOOD.value),)
+    assert panel.encounter == ENCOUNTER
     effect = SyntheticFill(session, current_screen=lambda: SCREEN, allowed=CONTROLS)
     with pytest.raises(FillLedgerError, match="operation missing"):
         execute_fill_operation(session, operation_id=str(uuid4()), effect=effect)
@@ -180,6 +182,7 @@ def test_accepted_result_exact_binding(sample, change):
 
 @pytest.mark.parametrize("label", ["", "Sign", "EPCS", "MFA", "password", "Save", "Submit", "Send",
     "eSignature", "Cosign", "2FA code", "Authenticator code", "Verification code", "PIN", "mfa_code",
+    "eSign", "Signed by", "Cosigner", "Countersign", "Passphrase", "userPassword", "userPINCode",
 ])
 def test_forbidden_or_unlabelled_control_is_refused_even_if_mapped(sample, label):
     versions, _, _ = sample
@@ -317,6 +320,7 @@ def test_panel_shows_both_medication_doses_for_the_exact_revision(session, seede
         4, (Line(1, "clinician", "Change Exemplar to three units"),),
         (Item("ok", "med", dose_change_lines=(1,)),),
         Chart(meds=(ChartMedication("Exemplar", Dose(2, "units")),)),
+        encounter=ENCOUNTER,
     )
     versions = DraftVersions()
     versions.store(draft)
@@ -331,6 +335,11 @@ def test_panel_shows_both_medication_doses_for_the_exact_revision(session, seede
         ethics_clear=lambda *_: True,
     )
     run = run_team(draft, seats=seats, rules={"exemplar": DoseRule("units", 1, 4)})
+    result, = run.results
+    with pytest.raises(FillLedgerError, match="accepted item binding changed"):
+        _stage((versions, visit, handle), replace(run, results=(replace(result, chart_dose=None),)))
+    with pytest.raises(FillLedgerError, match="accepted item binding changed"):
+        _stage((versions, visit, handle), replace(run, results=(replace(result, draft_dose=None),)))
     staged = _stage((versions, visit, handle), run)
     assert staged is not None
     proposal = propose_approved_fill(
@@ -379,3 +388,45 @@ def test_effect_rechecks_exact_request_approval_and_ticket_hash(session, seeded,
                              request_hash="different" if change == "request" else request_hash)
     assert result.status == "failed"
     assert effect.writes == []
+
+
+@pytest.mark.parametrize("changed", ["encounter_id", "patient_id", "visit_id", "unbound"])
+def test_accepted_draft_cannot_be_staged_into_a_different_verified_visit(sample, monkeypatch, changed):
+    versions, visit, handle = sample
+    changes = {
+        "encounter_id": {"encounter_id": "other-synth-encounter"},
+        "patient_id": {"patient_id": "2202"},
+        "visit_id": {"visit_id": "1102"},
+        "unbound": {},
+    }
+    encounter = replace(ENCOUNTER, **changes[changed])
+    other_visit = PrivateItem.model_validate({
+        **visit.model_dump(),
+        "appointment": {
+            **visit.appointment.model_dump(),
+            "patient_id": encounter.patient_id,
+            "appointment_id": encounter.visit_id,
+        },
+        "patient": {**visit.patient.model_dump(), "patient_id": encounter.patient_id},
+    })
+    screen = replace(SCREEN, patient_id=encounter.patient_id, visit_id=encounter.visit_id)
+    if changed == "unbound":
+        unbound = DraftVersions()
+        unbound.store(replace(versions.get(2), encounter=None))
+        versions = unbound
+
+    def unexpected(**_):
+        pytest.fail("producer ran for a draft from a different encounter")
+
+    monkeypatch.setattr("cosmas_os.application.model_team.handoff.produce_fill_ticket", unexpected)
+    with pytest.raises(FillLedgerError, match="draft encounter binding changed"):
+        _stage((versions, other_visit, handle), _run(versions), screen=screen, encounter=encounter)
+
+
+@pytest.mark.parametrize("label", ["Assigned clinic", "Design notes"])
+def test_legitimate_mapped_labels_with_sign_substrings_are_accepted(sample, label):
+    versions, _, _ = sample
+    control = replace(CONTROLS["slot_ok"], label=label)
+    screen = replace(SCREEN, controls=(control, *SCREEN.controls[1:]))
+    staged = _stage(sample, _run(versions), screen=screen, allowed={**CONTROLS, "slot_ok": control})
+    assert staged is not None and staged.ticket.fields == {"slot_ok": GOOD.value}

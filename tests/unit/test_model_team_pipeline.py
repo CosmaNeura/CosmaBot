@@ -222,7 +222,7 @@ def test_nonmedication_schema_refuses_dose_fields(kind):
 
 def test_duplicates_conflict_and_do_not_hide_discussed_drug():
     med = ChartMedication("Synthorin", Dose(2, "units"))
-    draft = replace(DRAFT, chart=Chart(meds=(med, med, ChartMedication("Unmentioned", Dose(1, "units")))))
+    draft = replace(DRAFT, chart=Chart(meds=(replace(med, dose=Dose(3, "units")), med, ChartMedication("Unmentioned", Dose(1, "units")))))
     run = run_team(draft, seats=make_seats(), rules=RULES)
     assert run.results[0].reason == "chart_conflict"
     assert run.not_discussed == ("Unmentioned",)

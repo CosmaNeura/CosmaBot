@@ -1,6 +1,7 @@
 """Synthetic control mapping and receipt proof over the existing F-8 ledger."""
 
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
@@ -29,10 +30,13 @@ from cosmas_os.ports.ehr_reads import PrivateItem
 from .pipeline import Dose, DraftVersions, Run, candidate_binding
 
 FORBIDDEN_LABEL = re.compile(
-    r"\b(sign|signature|esignature|cosign|signing|epcs|password|passcode|pin|mfa|2fa|otp|save|submit|send)\b"
-    r"|one[ -]time|multi[ -]factor|two[ -]factor|authenticator|verification code",
+    r"\b(?:(?:e|co|counter)[ -]?)?sign(?:s|ed|er|ers|ing|off|ature|atures)?\b"
+    r"|\bpass[ -]?(?:word|code|phrase)s?\b"
+    r"|\b(?:epcs|pin|mfa|2[ -]?fa|otp|save|submit|send)\b"
+    r"|one[ -]time|multi[ -]factor|two[ -]factor|authenticator|verification[ -]code",
     re.IGNORECASE,
 )
+CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 FILL_ROLES = frozenset({"textbox", "textarea"})
 
 
@@ -76,6 +80,13 @@ class ApprovalPanel:
     payload_hash: str
     fields: tuple[tuple[str, str], ...]
     dose_changes: tuple[DoseChange, ...]
+    encounter: EncounterIdentity
+
+
+def _label_forbidden(label: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", label).replace("_", " ")
+    separated = " ".join(CAMEL_BOUNDARY.sub(" ", normalized).split())
+    return FORBIDDEN_LABEL.search(separated) is not None
 
 
 def _controls(
@@ -91,7 +102,7 @@ def _controls(
         and control.control_id.strip()
         and control.role in FILL_ROLES
         and control.label.strip()
-        and not FORBIDDEN_LABEL.search(" ".join(control.label.replace("_", " ").split()))
+        and not _label_forbidden(control.label)
         and control.action == "fill"
         and allowed.get(control.slot) == control
     }
@@ -106,6 +117,8 @@ def stage_fields(
     item_handle: str,
 ) -> StagedFill | None:
     draft = versions.get(run.draft_version)
+    if draft.encounter != encounter:
+        raise FillLedgerError("synthetic draft encounter binding changed")
     if run.draft_hash != draft.digest:
         raise FillLedgerError("draft version content changed")
     counts = Counter(result.item_id for result in run.results)
@@ -122,7 +135,9 @@ def stage_fields(
         candidate = result.candidate
         if (
             candidate is None or result.candidate_hash != candidate.digest
-            or result.binding_hash != candidate_binding(result.item_id, draft.version, candidate.digest)
+            or result.binding_hash != candidate_binding(
+                result.item_id, draft.version, candidate.digest, result.chart_dose, result.draft_dose,
+            )
             or result.draft_version != draft.version or candidate.kind != item_ids.get(result.item_id)
             or slot in fields
         ):
@@ -150,6 +165,7 @@ def review_panel(session: Session, revision_id: str, staged: StagedFill) -> Appr
         raise FillLedgerError("invalid synthetic panel revision")
     return ApprovalPanel(
         revision.id, revision.payload_hash, tuple(sorted(staged.ticket.fields.items())), staged.dose_changes,
+        EncounterIdentity(**staged.ticket.encounter),
     )
 
 

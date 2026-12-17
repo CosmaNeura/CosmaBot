@@ -7,6 +7,7 @@ from statistics import median
 from time import monotonic
 from typing import Literal
 
+from cosmas_os.application.fill_ticket import EncounterIdentity
 from cosmas_os.domain.hashing import canonical_json, payload_hash
 
 Kind = Literal["med", "dose", "order", "diagnosis", "allergy", "problem", "text"]
@@ -81,6 +82,7 @@ class Draft:
     items: tuple[Item, ...]
     chart: Chart = Chart()
     no_med_changes: bool = False
+    encounter: EncounterIdentity | None = None
 
     @property
     def digest(self) -> str:
@@ -199,8 +201,16 @@ class Run:
         } for result in self.results)
 
 
-def candidate_binding(item_id: str, version: int, candidate_hash: str) -> str:
-    return payload_hash({"item_id": item_id, "draft_version": version, "candidate_hash": candidate_hash})
+def candidate_binding(
+    item_id: str, version: int, candidate_hash: str, chart_dose: Dose | None, draft_dose: Dose | None,
+) -> str:
+    return payload_hash({
+        "item_id": item_id,
+        "draft_version": version,
+        "candidate_hash": candidate_hash,
+        "chart_dose": asdict(chart_dose) if chart_dose is not None else None,
+        "draft_dose": asdict(draft_dose) if draft_dose is not None else None,
+    })
 
 
 def _clear(seats: Seats, source: ItemInput, candidate: Candidate | None) -> bool:
@@ -322,7 +332,8 @@ def _resolve(
         digest = candidate.digest if candidate is not None else None
         return Result(
             item.item_id, draft.version, decision, candidate, digest,
-            candidate_binding(item.item_id, draft.version, digest) if digest is not None else None,
+            candidate_binding(item.item_id, draft.version, digest, chart_dose, draft_dose)
+            if digest is not None else None,
             trigger, tier, monotonic() - start, chart_dose, draft_dose, drafted, frozenset(mentioned),
         )
 
