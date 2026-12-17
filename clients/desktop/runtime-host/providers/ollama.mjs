@@ -3,7 +3,7 @@
  * Network is limited to localhost; tests inject a mocked transport.
  * Does not pull, download or pin any model weights.
  */
-import {ProviderError, assertLocalhostUrl} from './provider.mjs';
+import {ProviderError, assertLocalhostUrl, postLoopbackJson} from './provider.mjs';
 
 /**
  * @param {{
@@ -16,7 +16,7 @@ import {ProviderError, assertLocalhostUrl} from './provider.mjs';
 export function createOllamaProvider(options = {}) {
   const baseUrl = options.baseUrl ?? 'http://127.0.0.1:11434';
   const modelTag = options.modelTag ?? 'local-runtime';
-  const transport = options.transport ?? defaultOllamaTransport;
+  const transport = options.transport ?? postLoopbackJson;
 
   const parsed = assertLocalhostUrl(baseUrl);
   if (typeof modelTag !== 'string' || modelTag.length === 0 || modelTag.length > 128) {
@@ -46,6 +46,7 @@ export function createOllamaProvider(options = {}) {
         model: modelTag,
         prompt,
         stream: false,
+        think: false,
       };
       let response;
       try {
@@ -57,25 +58,11 @@ export function createOllamaProvider(options = {}) {
       if (
         response === null ||
         typeof response !== 'object' ||
-        typeof response.response !== 'string'
+        (typeof response.response !== 'string' || !response.response.trim())
       ) {
         throw new ProviderError('bad_response', 'ollama response missing text field');
       }
       return {text: response.response, provider: 'ollama'};
     },
   };
-}
-
-async function defaultOllamaTransport({url, body, signal}) {
-  assertLocalhostUrl(url);
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!response.ok) {
-    throw new ProviderError('http', `ollama HTTP ${response.status}`);
-  }
-  return response.json();
 }

@@ -270,3 +270,86 @@ test('rrweb is a runtime dependency from npm (MIT), not a committed bundle', () 
   const license = readFileSync(new URL('../node_modules/rrweb/package.json', import.meta.url));
   assert.match(license.toString(), /"license":\s*"MIT"/);
 });
+
+test('expiry, navigation, tab close and replacement discard data and consent', async t => {
+  const {WATCH_WINDOW_MS} = await import('../src/recorder/watch-worker.mjs');
+  assert.equal(WATCH_WINDOW_MS, 15 * 60 * 1000);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const handlers = {};
+  const tabs = Object.fromEntries(['onUpdated', 'onRemoved', 'onReplaced'].map(name =>
+    [name, {addListener(fn) { handlers[name] = fn; }}]));
+  let clock = 0;
+  const worker = createWatchWorker({extensionId: profile.extensionId, tabs, now: () => clock});
+  const origin = 'http://127.0.0.1:8765';
+  const send = (tabId, message) => worker.ingest({watch: true, ...message},
+    watchSender({tab: {id: tabId, url: origin}}));
+  const seed = id => {
+    send(id, {t: 'watch-control', action: 'accept'});
+    send(id, {t: 'rr', events: ['INVENTED']});
+    send(id, {t: 'act', a: {type: 'click'}});
+  };
+  for (const id of [1, 2, 3, 4, 5, 6]) seed(id);
+  handlers.onUpdated(1, {status: 'loading'});
+  handlers.onUpdated(2, {url: origin + '/new'});
+  handlers.onRemoved(3);
+  handlers.onReplaced(7, 4);
+  handlers.onUpdated(5, {status: 'complete'});
+  assert.equal(send(5, {t: 'act', a: {type: 'focus'}}).ok, true);
+  for (const id of [1, 2, 3, 4]) {
+    assert.deepEqual(worker.dump(id, origin), {state: 'needs_consent', rr: [], acts: []});
+    assert.equal(send(id, {t: 'act', a: {type: 'click'}}).ignored, true);
+  }
+  clock += WATCH_WINDOW_MS;
+  // The deadline is enforced even before a delayed timer fires.
+  assert.deepEqual(worker.dump(5, origin), {state: 'needs_consent', rr: [], acts: []});
+  t.mock.timers.tick(WATCH_WINDOW_MS);
+  assert.equal(worker.buckets.has('6\u0000' + origin), false);
+  seed(6);
+  send(6, {t: 'watch-control', action: 'pause'});
+  send(6, {t: 'watch-control', action: 'stop'});
+  assert.deepEqual(worker.dump(6, origin), {state: 'needs_consent', rr: [], acts: []});
+  seed(6);
+  assert.equal(worker.dump(6, origin).rr.length, 1);
+});
+
+test('durable capture waits for custody, drops pending consent on navigation and fails closed on loss', async () => {
+  let ready, lost, updated;
+  let closeCount = 0;
+  let writes = [];
+  const tabs = {onUpdated: {addListener(callback) { updated = callback; }}};
+  const worker = createWatchWorker({extensionId: profile.extensionId, tabs,
+    openRawSession(deadline, onLost) {
+      assert.ok(deadline > Date.now());
+      lost = onLost;
+      return {
+        ready: new Promise(resolve => { ready = resolve; }),
+        close() { closeCount++; },
+        async append(kind, data) { writes.push([kind, data]); },
+        async drain() { const rr = writes.flatMap(pair => pair[1]); writes = []; return {rr, acts: []}; },
+      };
+    },
+  });
+  const sender = watchSender();
+  const send = m => worker.ingest({watch: true, ...m}, sender);
+  const accept = () => send({t: 'watch-control', action: 'accept'});
+  const record = () => send({t: 'rr', events: [{type: 2}]});
+  const first = accept();
+  await Promise.resolve();
+  assert.equal(record().ignored, true);
+  updated(sender.tab.id, {status: 'loading'});
+  ready();
+  assert.equal((await first).custodyUnavailable, true);
+  assert.equal(closeCount, 1);
+  const second = accept();
+  await Promise.resolve();
+  ready();
+  assert.equal((await second).state, 'recording');
+  assert.equal((await record()).ok, true);
+  assert.deepEqual(writes, [['rr', [{type: 2}]]]);
+  const origin = new URL(sender.url).origin;
+  assert.deepEqual(worker.bucketFor(sender.tab.id, origin).rr, []);
+  assert.deepEqual((await worker.dump(sender.tab.id, origin)).rr, [{type: 2}]);
+  lost();
+  assert.equal(record().ignored, true);
+  assert.equal(closeCount, 2);
+});

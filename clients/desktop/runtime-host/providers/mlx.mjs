@@ -3,7 +3,7 @@
  * Network is limited to localhost; tests inject a mocked transport.
  * Does not pull, download or pin any model weights.
  */
-import {ProviderError, assertLocalhostUrl} from './provider.mjs';
+import {ProviderError, assertLocalhostUrl, postLoopbackJson} from './provider.mjs';
 
 /**
  * @param {{
@@ -16,7 +16,7 @@ import {ProviderError, assertLocalhostUrl} from './provider.mjs';
 export function createMlxProvider(options = {}) {
   const baseUrl = options.baseUrl ?? 'http://127.0.0.1:8080';
   const modelTag = options.modelTag ?? 'local-runtime';
-  const transport = options.transport ?? defaultMlxTransport;
+  const transport = options.transport ?? postLoopbackJson;
 
   const parsed = assertLocalhostUrl(baseUrl);
   if (typeof modelTag !== 'string' || modelTag.length === 0 || modelTag.length > 128) {
@@ -56,7 +56,7 @@ export function createMlxProvider(options = {}) {
         throw new ProviderError('transport', `mlx transport failed: ${error?.message ?? error}`);
       }
       const text = extractCompletionText(response);
-      if (typeof text !== 'string') {
+      if (typeof text !== 'string' || !text.trim()) {
         throw new ProviderError('bad_response', 'mlx response missing completion text');
       }
       return {text, provider: 'mlx'};
@@ -77,18 +77,4 @@ function extractCompletionText(response) {
     }
   }
   return null;
-}
-
-async function defaultMlxTransport({url, body, signal}) {
-  assertLocalhostUrl(url);
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!response.ok) {
-    throw new ProviderError('http', `mlx HTTP ${response.status}`);
-  }
-  return response.json();
 }

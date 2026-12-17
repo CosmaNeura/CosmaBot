@@ -55,22 +55,20 @@ test('bounded relay enforces max in-flight and releases slots after completion',
   assert.equal(relay.getInFlight(), 0);
 });
 
-test('bounded relay times out hanging work', async () => {
+test('deadline aborts work and keeps its slot until it settles', async () => {
   const relay = createBoundedRelay({maxInFlight: 1, requestTimeoutMs: 30});
-  await assert.rejects(
-    () =>
-      relay.run(
-        () =>
-          new Promise(() => {
-            /* never settles */
-          }),
-      ),
-    (error) => {
-      assert.equal(error.code, 'timeout');
-      return true;
-    },
-  );
-  assert.equal(relay.getInFlight(), 0);
+  let release;
+  let signal;
+  const pending = relay.run(deadline => {
+    signal = deadline;
+    return new Promise(resolve => { release = resolve; });
+  });
+  await assert.rejects(pending, {code: 'timeout'});
+  assert.equal(signal.aborted, true);
+  await assert.rejects(relay.run(async () => 'blocked'), {code: 'in_flight_limit'});
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await relay.run(async () => 'ok'), 'ok');
 });
 
 test('host surfaces in-flight limit through the response envelope', async () => {

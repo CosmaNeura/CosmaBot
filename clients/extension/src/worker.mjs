@@ -1,10 +1,19 @@
 import {createClerkClient} from '@clerk/chrome-extension/client';
 import profile from '../local-profile.json' with {type: 'json'};
 import {handleMessage} from './worker-core.mjs';
+import {openMacRawSession} from './recorder/raw-port.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
 
 const config = __CLERK_CONFIG__;
-const watch = createWatchWorker({extensionId: profile.extensionId, tabs: chrome.tabs});
+// Register tab listeners synchronously at worker startup. On macOS the host
+// must confirm custody before the worker broadcasts recording consent.
+let mac = true;
+const platform = chrome.runtime.getPlatformInfo().then(info => { mac = info.os === 'mac'; });
+const watch = createWatchWorker({
+  extensionId: profile.extensionId, tabs: chrome.tabs,
+  requiresRawSession: () => mac,
+  openRawSession: (expiresAt, lost) => openMacRawSession(chrome.runtime, expiresAt, lost),
+});
 
 async function getClerk() {
   if (!config.publishableKey || chrome.runtime.id !== profile.extensionId) return null;
@@ -21,8 +30,9 @@ async function readFixture() {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.watch === true) {
-    reply(watch.ingest(message, sender) ?? {state: 'request_refused'});
-    return false;
+    platform.then(() => watch.ingest(message, sender)).then(result => reply(result ?? {state: 'request_refused'}),
+      () => reply({state: 'needs_consent', custodyUnavailable: true}));
+    return true;
   }
   handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture}).then(reply, () => reply({state: 'request_refused'}));
   return true;

@@ -4,11 +4,12 @@
  * Pairing defaults OFF; only health/handshake reply when off
  * (docs/flight-plans/extension-and-desktop.md §4).
  */
+import {validateRecipe} from '../../extension/src/recipes/validate.mjs';
 import {PROTOCOL_VERSION, HOST_NAME} from './constants.mjs';
 import {createPairingState, PairingError} from './pairing.mjs';
 import {parseRequest, SchemaError} from './schema.mjs';
 import {createBoundedRelay, RelayError} from './relay.mjs';
-import {createMemoryWatchdog, WatchdogError} from './watchdog.mjs';
+import {createMemoryWatchdog, readMacModelMemory, WatchdogError} from './watchdog.mjs';
 import {assertModelProvider, ProviderError} from './providers/provider.mjs';
 import {createStubModelProvider} from './providers/stub.mjs';
 
@@ -39,8 +40,8 @@ export function createRuntimeHost(options = {}) {
   const watchdog = createMemoryWatchdog({
     maxRssBytes: options.maxRssBytes,
     maxSwapGrowthBytes: options.maxSwapGrowthBytes,
-    readMemory: options.readMemory,
-    pollIntervalMs: options.pollIntervalMs,
+    readMemory: options.readMemory ?? (provider.id === 'stub' ? undefined : readMacModelMemory),
+    pollIntervalMs: options.pollIntervalMs ?? (provider.id === 'stub' ? undefined : 500),
   });
 
   /**
@@ -63,13 +64,13 @@ export function createRuntimeHost(options = {}) {
     }
 
     try {
-      return await relay.run(() => dispatch(request));
+      return await relay.run(signal => dispatch(request, signal));
     } catch (error) {
       return failureResponse(request.id, error);
     }
   }
 
-  async function dispatch(request) {
+  async function dispatch(request, deadline) {
     if (request.kind === 'health') {
       return {
         version: PROTOCOL_VERSION,
@@ -98,8 +99,18 @@ export function createRuntimeHost(options = {}) {
       };
     }
     if (request.kind === 'model.infer') {
+      let prompt = request.payload.prompt;
+      if (provider.id !== 'stub') {
+        let recipe;
+        try { recipe = JSON.parse(prompt); } catch { /* refused below */ }
+        if (!validateRecipe(recipe).ok) {
+          throw new SchemaError('bad_request', 'expected a structured recipe');
+        }
+        // Only closed-enum action kinds cross into the optional model service.
+        prompt = JSON.stringify({actions: recipe.actions.map(action => action.kind)});
+      }
       const inference = await watchdog.run(async (signal) =>
-        provider.complete({prompt: request.payload.prompt, signal}),
+        provider.complete({prompt, signal: AbortSignal.any([signal, deadline])}),
       );
       return {
         version: PROTOCOL_VERSION,
