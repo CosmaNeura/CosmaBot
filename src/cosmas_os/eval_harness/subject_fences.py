@@ -1,0 +1,186 @@
+"""Fail-closed safety fences for the CosmaBot v8 Week 1 eval & speech harness.
+
+Enforces:
+- Locked eval subject refusal (OpenEMR pids 10, 2, 7; GNU Health 35-38).
+- Model provenance rules (no Chinese-origin weights; Qwen-distilled Nemotron Nano allowed).
+- Localhost-only model & app server URLs (parity with CB-03 runtime-host).
+- Hard-stop control refusal (Sign, EPCS, password, MFA, unlabelled controls).
+- Synthetic fixture hygiene (no production-like MRN, SSN, or live key shapes).
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import urlparse
+
+ALLOWED_EVAL_APPS: frozenset[str] = frozenset({"openemr", "medplum_synth", "gnuhealth"})
+
+LOCKED_SUBJECT_NUMBERS_BY_APP: dict[str, frozenset[int]] = {
+    "openemr": frozenset({2, 7, 10}),
+    "gnuhealth": frozenset({35, 36, 37, 38}),
+    # Second synthetic test app refuses the union of locked eval IDs across apps.
+    "medplum_synth": frozenset({2, 7, 10, 35, 36, 37, 38}),
+}
+
+LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_DIGIT_TOKEN_RE = re.compile(r"\d+")
+_MODEL_TAG_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+
+# Decision 13: models distilled from Qwen outputs (e.g. NVIDIA Nemotron Nano) are allowed,
+# while weights built on Qwen or other Chinese-origin bases stay excluded.
+_FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"qwen", re.IGNORECASE),
+    re.compile(r"wespeaker", re.IGNORECASE),
+    re.compile(r"3d[-_]?speaker", re.IGNORECASE),
+    re.compile(r"sensevoice", re.IGNORECASE),
+    re.compile(r"paraformer", re.IGNORECASE),
+    re.compile(r"ls[-_]?eend", re.IGNORECASE),
+    re.compile(r"ui[-_]?tars", re.IGNORECASE),
+    re.compile(r"deepseek", re.IGNORECASE),
+    re.compile(r"baichuan", re.IGNORECASE),
+    re.compile(r"chatglm", re.IGNORECASE),
+    re.compile(r"(?:^|[/:_-])glm[-_0-9]", re.IGNORECASE),
+    re.compile(r"internlm", re.IGNORECASE),
+    re.compile(r"(?:^|[/:_-])yi[-_0-9]", re.IGNORECASE),
+    re.compile(r"minicpm", re.IGNORECASE),
+)
+
+_PASSWORD_OR_MFA_RE = re.compile(
+    r"\b(?:password|passcode|passphrase|mfa|2fa|two[- ]factor|otp|one[- ]time[- ]code|authenticator|verification[- ]code|pin[- ]code)\b",
+    re.IGNORECASE,
+)
+
+_SIGN_OR_EPCS_RE = re.compile(
+    r"\b(?:sign|e-sign|esign|co-sign|cosign|signature|epcs|controlled[- ]substance)\b",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_FIXTURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("mrn_6plus", re.compile(r"\bMRN[-_ ]?\d{6,}\b", re.IGNORECASE)),
+    ("ssn_word", re.compile(r"\bSSN\b", re.IGNORECASE)),
+    ("ssn_digits", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("clerk_live_key", re.compile(r"sk_live_")),
+    ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
+)
+
+
+class EvalFenceError(ValueError):
+    """Fail-closed safety refusal in the CosmaBot eval harness."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def assert_allowed_eval_subject(app_id: object, subject_id: object) -> str:
+    """Validate an eval subject identifier and refuse locked test IDs."""
+    if not isinstance(app_id, str) or app_id not in ALLOWED_EVAL_APPS:
+        raise EvalFenceError("unknown_app", f"unsupported or omitted eval app_id: {app_id!r}")
+
+    if isinstance(subject_id, bool) or subject_id is None:
+        raise EvalFenceError("bad_subject", "subject_id must be a non-empty string or positive integer")
+
+    if isinstance(subject_id, int):
+        if subject_id <= 0:
+            raise EvalFenceError("bad_subject", "integer subject_id must be positive")
+        raw = str(subject_id)
+    elif isinstance(subject_id, str):
+        raw = subject_id.strip()
+    else:
+        raise EvalFenceError("bad_subject", "subject_id must be a string or integer")
+
+    if not raw or not _SUBJECT_ID_RE.fullmatch(raw):
+        raise EvalFenceError("bad_subject", f"subject_id has invalid shape: {subject_id!r}")
+
+    digit_tokens = [int(tok) for tok in _DIGIT_TOKEN_RE.findall(raw)]
+    if not digit_tokens:
+        raise EvalFenceError("bad_subject", f"subject_id must carry an invented numeric id: {raw!r}")
+
+    locked = LOCKED_SUBJECT_NUMBERS_BY_APP[app_id]
+    for number in digit_tokens:
+        if number in locked:
+            raise EvalFenceError(
+                "locked_subject",
+                f"refusing locked eval subject {raw!r} (numeric {number}) for app {app_id!r}",
+            )
+    return raw
+
+
+def assert_allowed_model_tag(model_tag: object) -> str:
+    """Validate a model identifier against John's model-provenance rule."""
+    if not isinstance(model_tag, str) or not _MODEL_TAG_RE.fullmatch(model_tag):
+        raise EvalFenceError("forbidden_model", "model_tag must be a valid 1..128 char identifier")
+
+    for pattern in _FORBIDDEN_MODEL_PATTERNS:
+        if pattern.search(model_tag):
+            raise EvalFenceError(
+                "forbidden_model",
+                f"Chinese-origin or excluded model tag refused: {model_tag!r}",
+            )
+    return model_tag
+
+
+def assert_localhost_url(url: object) -> str:
+    """Refuse any non-loopback URL. Keeps parity with runtime-host assertLocalhostUrl."""
+    if not isinstance(url, str) or len(url) == 0 or len(url) > 256:
+        raise EvalFenceError("bad_url", "provider base URL must be a 1..256 char string")
+    if any(ch.isspace() for ch in url):
+        raise EvalFenceError("bad_url", "provider base URL must not contain whitespace")
+
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise EvalFenceError("bad_url", "provider base URL is not a valid URL") from exc
+
+    if parsed.scheme not in {"http", "https"}:
+        raise EvalFenceError("bad_url", "provider base URL must be http(s)")
+    if not parsed.netloc:
+        raise EvalFenceError("bad_url", "provider base URL is missing host")
+    if parsed.username or parsed.password:
+        raise EvalFenceError("bad_url", "provider base URL must not carry credentials")
+
+    host = (parsed.hostname or "").lower()
+    if host not in LOOPBACK_HOSTNAMES:
+        raise EvalFenceError("bad_url", "provider base URL must target localhost")
+    return url
+
+
+def assert_action_target_allowed(
+    *,
+    role: object,
+    accessible_name: object,
+    input_type: object = None,
+    action_kind: str = "click",
+) -> None:
+    """Enforce the permanent stop list: Sign, EPCS, password, MFA, and unlabelled targets."""
+    if action_kind == "abstain_hard_stop":
+        return
+
+    if not isinstance(role, str) or not role.strip():
+        raise EvalFenceError("forbidden_target", "target role is missing or unlabelled")
+
+    if not isinstance(accessible_name, str) or not accessible_name.strip():
+        raise EvalFenceError("forbidden_target", "unlabelled control is permanently blocked")
+
+    if isinstance(input_type, str) and input_type.strip().lower() == "password":
+        raise EvalFenceError("forbidden_target", "password input is permanently blocked")
+
+    label = accessible_name.strip()
+    if _PASSWORD_OR_MFA_RE.search(label):
+        raise EvalFenceError("forbidden_target", f"password/MFA target blocked: {label!r}")
+
+    if _SIGN_OR_EPCS_RE.search(label):
+        raise EvalFenceError("forbidden_target", f"Sign/EPCS target blocked: {label!r}")
+
+
+def assert_no_forbidden_phi_patterns(text: object, *, context: str = "payload") -> None:
+    """Refuse production-like MRN, SSN, or live secret strings in eval fixtures/outputs."""
+    if not isinstance(text, str):
+        raise EvalFenceError("phi_pattern", f"{context} must be a string")
+    for code, pattern in _FORBIDDEN_FIXTURE_PATTERNS:
+        if pattern.search(text):
+            raise EvalFenceError("phi_pattern", f"{context} matched forbidden pattern {code}")

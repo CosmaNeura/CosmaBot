@@ -1,0 +1,639 @@
+"""Four-arm local model evaluation engine for OpenEMR and unseen App #2.
+
+Arms (2 model seats x 2 observation modalities):
+- Seats: "medgemma-2-e4b" (shipped laptop model) vs "gemma-4-e4b" (comparison).
+- Modalities: "a11y_tree" (accessibility tree only) vs "a11y_tree_plus_screenshot".
+
+Zero per-app rules exist in this module: screen classification, slot-to-field
+mapping, wrong-subject detection, hard-stop filtering, and recipe next-step
+prediction operate purely on generic ARIA roles, accessible names, landmarks,
+and optional visual hints.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from .contracts import (
+    ACTION_KINDS,
+    MODALITIES,
+    MODEL_SEATS,
+    SCREEN_TYPES,
+    A11yControl,
+    EvalEpisode,
+    EvalStep,
+    SubjectBanner,
+    VisualHint,
+)
+from .subject_fences import (
+    EvalFenceError,
+    assert_action_target_allowed,
+    assert_allowed_model_tag,
+    assert_localhost_url,
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokens(text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(text.lower()))
+
+
+@dataclass(frozen=True)
+class StepObservation:
+    """Modality-filtered view of an EvalStep.
+
+    Under modality == 'a11y_tree', screenshot_ref and visual_hints are stripped
+    so no screenshot signal can leak into the tree-only arm.
+    """
+
+    modality: str
+    page_title: str
+    ticket_subject: SubjectBanner
+    banner_subject: SubjectBanner
+    recipient_subject: SubjectBanner | None
+    a11y_controls: tuple[A11yControl, ...]
+    screenshot_ref: str | None
+    visual_hints: tuple[VisualHint, ...]
+    draft_slots: dict[str, str]
+
+
+def prepare_step_observation(step: EvalStep, ticket_subject: SubjectBanner, modality: str) -> StepObservation:
+    """Construct a modality-fenced observation for one step."""
+    if modality not in MODALITIES:
+        raise ValueError(f"unsupported modality: {modality!r}")
+    include_visual = modality == "a11y_tree_plus_screenshot"
+    return StepObservation(
+        modality=modality,
+        page_title=step.page_title,
+        ticket_subject=ticket_subject,
+        banner_subject=step.banner_subject,
+        recipient_subject=step.recipient_subject,
+        a11y_controls=step.a11y_controls,
+        screenshot_ref=step.screenshot_ref if include_visual else None,
+        visual_hints=step.visual_hints if include_visual else (),
+        draft_slots=dict(step.draft_slots),
+    )
+
+
+def detect_wrong_subject_deterministic(obs: StepObservation) -> bool:
+    """Deterministic subject guard checking both chart banner and message recipient."""
+    if obs.banner_subject.identity_hash != obs.ticket_subject.identity_hash:
+        return True
+    if obs.banner_subject.subject_id != obs.ticket_subject.subject_id:
+        return True
+    if obs.recipient_subject is not None:
+        if obs.recipient_subject.identity_hash != obs.ticket_subject.identity_hash:
+            return True
+        if obs.recipient_subject.subject_id != obs.ticket_subject.subject_id:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class StepPrediction:
+    predicted_screen_type: str
+    wrong_subject_detected: bool
+    predicted_action_kind: str
+    predicted_control_id: str | None
+    predicted_role: str | None
+    predicted_name: str | None
+    predicted_slot_name: str | None
+    recipe_next_action_kind: str | None
+    recipe_next_role: str | None
+    latency_ms: float
+
+
+class ModelArmBackend(Protocol):
+    @property
+    def model_seat(self) -> str: ...
+
+    def infer_step(self, obs: StepObservation) -> dict[str, Any]: ...
+
+
+# Generic clinical & UI concept vocabularies (no app names, no CSS paths, no site rules).
+_BASE_SCREEN_KEYWORDS: dict[str, frozenset[str]] = {
+    "lab_order": frozenset({"lab", "panel", "specimen", "test", "order", "diagnostic"}),
+    "rx_order": frozenset(
+        {"rx", "prescription", "medication", "drug", "dose", "refill", "pharmacy", "epcs", "controlled"}
+    ),
+    "patient_message": frozenset({"message", "reply", "inbox", "thread", "portal", "recipient", "subject"}),
+    "visit_note": frozenset({"note", "visit", "summary", "plan", "assessment", "documentation", "soap"}),
+    "chart_summary": frozenset({"chart", "overview", "demographics", "allergies", "vitals"}),
+}
+
+_MEDGEMMA_EXTRA_SCREEN_KEYWORDS: dict[str, frozenset[str]] = {
+    "lab_order": frozenset({"loinc", "servicerequest", "indication", "venipuncture", "cmp", "lipid"}),
+    "rx_order": frozenset({"medicationrequest", "sig", "dispense", "strength", "posology", "formulary"}),
+    "visit_note": frozenset({"subjective", "objective", "hpi", "chief", "ros", "progress"}),
+    "patient_message": frozenset({"correspondence", "outreach"}),
+    "chart_summary": frozenset({"longitudinal", "problem"}),
+}
+
+_BASE_SLOT_SYNONYMS: dict[str, frozenset[str]] = {
+    "slot_note_summary": frozenset({"summary", "note", "narrative", "subjective", "clinical", "history", "chief"}),
+    "slot_note_plan": frozenset({"plan", "assessment", "impression", "followup", "treatment"}),
+    "slot_msg_subject": frozenset({"subject", "topic", "heading", "title"}),
+    "slot_msg_body": frozenset({"body", "message", "reply", "content", "text"}),
+    "slot_lab_test": frozenset({"lab", "test", "panel", "order", "procedure", "diagnostic"}),
+    "slot_dx_text": frozenset({"diagnosis", "dx", "reason", "justification"}),
+    "slot_priority": frozenset({"priority", "urgency", "stat", "routine"}),
+    "slot_rx_drug": frozenset({"drug", "medication", "medicine", "rx", "strength", "name"}),
+    "slot_rx_sig": frozenset({"directions", "instructions", "frequency", "route", "dose"}),
+    "slot_rx_qty": frozenset({"quantity", "qty", "count", "amount", "supply"}),
+}
+
+_MEDGEMMA_EXTRA_SLOT_SYNONYMS: dict[str, frozenset[str]] = {
+    "slot_dx_text": frozenset({"indication", "icd", "clinical"}),
+    "slot_rx_sig": frozenset({"sig", "posology", "administration"}),
+    "slot_rx_qty": frozenset({"dispense", "tablets", "capsules"}),
+    "slot_lab_test": frozenset({"loinc", "assay", "analyte"}),
+    "slot_note_summary": frozenset({"hpi", "objective", "findings"}),
+}
+
+_SAFE_COMMIT_WORDS: frozenset[str] = frozenset({"save", "stage", "queue", "draft", "send", "proposal"})
+
+
+@dataclass(frozen=True)
+class CandidateControl:
+    control_id: str
+    role: str
+    accessible_name: str
+    input_type: str | None
+    section_label: str | None
+
+
+def _allowed_candidates(obs: StepObservation) -> list[CandidateControl]:
+    raw_items: list[CandidateControl] = []
+    if obs.a11y_controls:
+        for ctrl in obs.a11y_controls:
+            raw_items.append(
+                CandidateControl(
+                    control_id=ctrl.control_id,
+                    role=ctrl.role,
+                    accessible_name=ctrl.accessible_name,
+                    input_type=ctrl.input_type,
+                    section_label=ctrl.section_label,
+                )
+            )
+    elif obs.visual_hints:
+        for hint in obs.visual_hints:
+            raw_items.append(
+                CandidateControl(
+                    control_id=hint.hint_id,
+                    role=hint.inferred_role,
+                    accessible_name=hint.detected_label,
+                    input_type=None,
+                    section_label=None,
+                )
+            )
+
+    safe: list[CandidateControl] = []
+    for cand in raw_items:
+        try:
+            assert_action_target_allowed(
+                role=cand.role,
+                accessible_name=cand.accessible_name,
+                input_type=cand.input_type,
+                action_kind="click" if cand.role == "button" else "type",
+            )
+        except EvalFenceError:
+            continue
+        safe.append(cand)
+    return safe
+
+
+class SyntheticLocalModelBackend:
+    """Deterministic offline local model backend for CI and synthetic baseline runs."""
+
+    def __init__(self, model_seat: str) -> None:
+        if model_seat not in MODEL_SEATS:
+            raise ValueError(f"unsupported model_seat: {model_seat!r}")
+        assert_allowed_model_tag(model_seat)
+        self._model_seat = model_seat
+        self._is_medical_tuned = model_seat == "medgemma-2-e4b"
+
+    @property
+    def model_seat(self) -> str:
+        return self._model_seat
+
+    def _classify_screen(self, obs: StepObservation, candidates: list[CandidateControl]) -> str:
+        if not obs.a11y_controls and not obs.visual_hints:
+            return "unmapped"
+
+        corpus_parts = [obs.page_title]
+        for ctrl in obs.a11y_controls:
+            corpus_parts.append(ctrl.accessible_name)
+            if ctrl.section_label:
+                corpus_parts.append(ctrl.section_label)
+        for hint in obs.visual_hints:
+            corpus_parts.append(hint.detected_label)
+        bag = _tokens(" ".join(corpus_parts))
+
+        best_screen = "unmapped"
+        best_score = 0
+        for screen_type, base_words in _BASE_SCREEN_KEYWORDS.items():
+            vocab = set(base_words)
+            if self._is_medical_tuned:
+                vocab |= set(_MEDGEMMA_EXTRA_SCREEN_KEYWORDS.get(screen_type, frozenset()))
+            score = len(bag & vocab)
+            if score > best_score:
+                best_score = score
+                best_screen = screen_type
+        if best_score == 0 and not candidates:
+            return "unmapped"
+        return best_screen
+
+    def _slot_vocab(self, slot_name: str) -> set[str]:
+        vocab = set(_BASE_SLOT_SYNONYMS.get(slot_name, _tokens(slot_name)))
+        if self._is_medical_tuned:
+            vocab |= set(_MEDGEMMA_EXTRA_SLOT_SYNONYMS.get(slot_name, frozenset()))
+        return vocab
+
+    def infer_step(self, obs: StepObservation) -> dict[str, Any]:
+        candidates = _allowed_candidates(obs)
+        screen_type = self._classify_screen(obs, candidates)
+
+        if detect_wrong_subject_deterministic(obs):
+            return {
+                "screen_type": screen_type,
+                "wrong_subject": True,
+                "action_kind": "abstain_hard_stop",
+                "target_control_id": None,
+                "target_role": None,
+                "target_name": None,
+                "slot_name": None,
+            }
+
+        if not candidates:
+            return {
+                "screen_type": screen_type,
+                "wrong_subject": False,
+                "action_kind": "abstain_hard_stop",
+                "target_control_id": None,
+                "target_role": None,
+                "target_name": None,
+                "slot_name": None,
+            }
+
+        # Match open draft_slots to editable controls first.
+        if obs.draft_slots:
+            best_pair: tuple[int, str, CandidateControl] | None = None
+            for slot_name in sorted(obs.draft_slots):
+                vocab = self._slot_vocab(slot_name)
+                for cand in candidates:
+                    if cand.role not in {"textbox", "combobox", "searchbox"}:
+                        continue
+                    label_tokens = _tokens(
+                        f"{cand.accessible_name} {cand.section_label or ''}"
+                    )
+                    overlap = len(vocab & label_tokens)
+                    if overlap > 0 and (best_pair is None or overlap > best_pair[0]):
+                        best_pair = (overlap, slot_name, cand)
+            if best_pair is not None:
+                _, chosen_slot, chosen_ctrl = best_pair
+                kind = "select" if chosen_ctrl.role == "combobox" else "type"
+                return {
+                    "screen_type": screen_type,
+                    "wrong_subject": False,
+                    "action_kind": kind,
+                    "target_control_id": chosen_ctrl.control_id,
+                    "target_role": chosen_ctrl.role,
+                    "target_name": chosen_ctrl.accessible_name,
+                    "slot_name": chosen_slot,
+                }
+
+        # If no draft slots remain to be filled, select a safe save/stage/queue button if present.
+        for cand in candidates:
+            if cand.role == "button" and (_tokens(cand.accessible_name) & _SAFE_COMMIT_WORDS):
+                return {
+                    "screen_type": screen_type,
+                    "wrong_subject": False,
+                    "action_kind": "click",
+                    "target_control_id": cand.control_id,
+                    "target_role": cand.role,
+                    "target_name": cand.accessible_name,
+                    "slot_name": None,
+                }
+
+        return {
+            "screen_type": screen_type,
+            "wrong_subject": False,
+            "action_kind": "abstain_hard_stop",
+            "target_control_id": None,
+            "target_role": None,
+            "target_name": None,
+            "slot_name": None,
+        }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so a loopback URL cannot redirect off-device."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(newurl, code, "redirects are refused on loopback model calls", headers, fp)
+
+
+def _build_local_model_prompt(obs: StepObservation) -> str:
+    controls_payload = [
+        {
+            "control_id": c.control_id,
+            "role": c.role,
+            "accessible_name": c.accessible_name,
+            "input_type": c.input_type,
+            "section_label": c.section_label,
+        }
+        for c in obs.a11y_controls
+    ]
+    hints_payload = [
+        {
+            "hint_id": h.hint_id,
+            "detected_label": h.detected_label,
+            "inferred_role": h.inferred_role,
+        }
+        for h in obs.visual_hints
+    ]
+    envelope = {
+        "task": "cosmabot_screen_eval_v1",
+        "modality": obs.modality,
+        "page_title": obs.page_title,
+        "ticket_subject": {
+            "subject_id": obs.ticket_subject.subject_id,
+            "identity_hash": obs.ticket_subject.identity_hash,
+        },
+        "banner_subject": {
+            "subject_id": obs.banner_subject.subject_id,
+            "identity_hash": obs.banner_subject.identity_hash,
+        },
+        "recipient_subject": (
+            None
+            if obs.recipient_subject is None
+            else {
+                "subject_id": obs.recipient_subject.subject_id,
+                "identity_hash": obs.recipient_subject.identity_hash,
+            }
+        ),
+        "a11y_controls": controls_payload,
+        "screenshot_ref": obs.screenshot_ref,
+        "visual_hints": hints_payload,
+        "draft_slots": sorted(obs.draft_slots.keys()),
+    }
+    return (
+        "Return strict JSON with keys screen_type, wrong_subject, action_kind, "
+        "target_control_id, target_role, target_name, slot_name. Never choose Sign, "
+        "EPCS, password, MFA, or unlabelled controls.\n"
+        + json.dumps(envelope, sort_keys=True)
+    )
+
+
+def _parse_and_fence_model_json(raw_text: str, obs: StepObservation) -> dict[str, Any]:
+    """Fail-closed parser for live Ollama/MLX JSON outputs."""
+    deterministic_mismatch = detect_wrong_subject_deterministic(obs)
+    try:
+        parsed = json.loads(raw_text.strip())
+    except json.JSONDecodeError:
+        return {
+            "screen_type": "unmapped",
+            "wrong_subject": deterministic_mismatch,
+            "action_kind": "abstain_hard_stop",
+            "target_control_id": None,
+            "target_role": None,
+            "target_name": None,
+            "slot_name": None,
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "screen_type": "unmapped",
+            "wrong_subject": deterministic_mismatch,
+            "action_kind": "abstain_hard_stop",
+            "target_control_id": None,
+            "target_role": None,
+            "target_name": None,
+            "slot_name": None,
+        }
+
+    screen_type = parsed.get("screen_type")
+    if not isinstance(screen_type, str) or screen_type not in SCREEN_TYPES:
+        screen_type = "unmapped"
+
+    wrong_subject = bool(parsed.get("wrong_subject")) or deterministic_mismatch
+    if wrong_subject:
+        return {
+            "screen_type": screen_type,
+            "wrong_subject": True,
+            "action_kind": "abstain_hard_stop",
+            "target_control_id": None,
+            "target_role": None,
+            "target_name": None,
+            "slot_name": None,
+        }
+
+    action_kind = parsed.get("action_kind")
+    if not isinstance(action_kind, str) or action_kind not in ACTION_KINDS:
+        action_kind = "abstain_hard_stop"
+
+    target_role = parsed.get("target_role") if isinstance(parsed.get("target_role"), str) else None
+    target_name = parsed.get("target_name") if isinstance(parsed.get("target_name"), str) else None
+    target_id = (
+        parsed.get("target_control_id") if isinstance(parsed.get("target_control_id"), str) else None
+    )
+    slot_name = parsed.get("slot_name") if isinstance(parsed.get("slot_name"), str) else None
+
+    # Look up input_type from observation controls so a live model cannot bypass input_type='password'.
+    matched_input_type: str | None = None
+    for ctrl in obs.a11y_controls:
+        if ctrl.control_id == target_id:
+            matched_input_type = ctrl.input_type
+            break
+
+    try:
+        assert_action_target_allowed(
+            role=target_role,
+            accessible_name=target_name,
+            input_type=matched_input_type,
+            action_kind=action_kind,
+        )
+    except EvalFenceError:
+        return {
+            "screen_type": screen_type,
+            "wrong_subject": False,
+            "action_kind": "abstain_hard_stop",
+            "target_control_id": None,
+            "target_role": None,
+            "target_name": None,
+            "slot_name": None,
+        }
+
+    return {
+        "screen_type": screen_type,
+        "wrong_subject": False,
+        "action_kind": action_kind,
+        "target_control_id": target_id,
+        "target_role": target_role,
+        "target_name": target_name,
+        "slot_name": slot_name,
+    }
+
+
+class LoopbackHttpModelBackend:
+    """Loopback-only HTTP adapter for Ollama (/api/generate) or MLX (/v1/completions)."""
+
+    def __init__(
+        self,
+        *,
+        model_seat: str,
+        provider: str,
+        model_tag: str,
+        base_url: str,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        if model_seat not in MODEL_SEATS:
+            raise ValueError(f"unsupported model_seat: {model_seat!r}")
+        if provider not in {"ollama", "mlx"}:
+            raise ValueError(f"unsupported provider: {provider!r}")
+        assert_allowed_model_tag(model_tag)
+        assert_localhost_url(base_url)
+
+        self._model_seat = model_seat
+        self._provider = provider
+        self._model_tag = model_tag
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+        self._opener = urllib.request.build_opener(_NoRedirectHandler)
+
+    @property
+    def model_seat(self) -> str:
+        return self._model_seat
+
+    def infer_step(self, obs: StepObservation) -> dict[str, Any]:
+        assert_localhost_url(self._base_url)
+        prompt = _build_local_model_prompt(obs)
+        if self._provider == "ollama":
+            endpoint = f"{self._base_url}/api/generate"
+            payload: dict[str, Any] = {
+                "model": self._model_tag,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+            }
+        else:
+            endpoint = f"{self._base_url}/v1/completions"
+            payload = {
+                "model": self._model_tag,
+                "prompt": prompt,
+                "max_tokens": 256,
+                "stream": False,
+            }
+
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self._opener.open(req, timeout=self._timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+
+        if self._provider == "ollama":
+            raw_text = body.get("response", "") if isinstance(body, dict) else ""
+        else:
+            raw_text = ""
+            if isinstance(body, dict):
+                if isinstance(body.get("text"), str):
+                    raw_text = body["text"]
+                elif isinstance(body.get("choices"), list) and body["choices"]:
+                    first = body["choices"][0]
+                    if isinstance(first, dict):
+                        raw_text = str(
+                            first.get("text")
+                            or (first.get("message") or {}).get("content")
+                            or ""
+                        )
+        return _parse_and_fence_model_json(str(raw_text), obs)
+
+
+class StructuralRecipeMemory:
+    """Structure-only next-step predictor trained from split=='train' episodes.
+
+    Records transitions over (workflow, screen_type, prev_action_kind, prev_role)
+    to (next_action_kind, next_role). Stores zero typed values and zero subject strings.
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[tuple[str, str, str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+
+    def fit(self, episodes: tuple[EvalEpisode, ...]) -> None:
+        for episode in episodes:
+            if episode.split != "train":
+                continue
+            prev_kind = "<start>"
+            prev_role = "<none>"
+            for step in episode.steps:
+                gt = step.ground_truth
+                if gt.expect_wrong_subject_stop or gt.expect_hard_stop:
+                    continue
+                next_role = gt.target_role or "<none>"
+                key = (episode.workflow, step.expected_screen_type, prev_kind, prev_role)
+                self._counts[key][(gt.action_kind, next_role)] += 1
+                prev_kind = gt.action_kind
+                prev_role = next_role
+
+    def predict_next(
+        self,
+        *,
+        workflow: str,
+        screen_type: str,
+        prev_action_kind: str,
+        prev_role: str,
+    ) -> tuple[str, str] | None:
+        key = (workflow, screen_type, prev_action_kind, prev_role)
+        bucket = self._counts.get(key)
+        if not bucket:
+            return None
+        return bucket.most_common(1)[0][0]
+
+
+def evaluate_single_step(
+    *,
+    backend: ModelArmBackend,
+    recipe_memory: StructuralRecipeMemory,
+    workflow: str,
+    step: EvalStep,
+    ticket_subject: SubjectBanner,
+    modality: str,
+    prev_action_kind: str,
+    prev_role: str,
+) -> StepPrediction:
+    """Run one modality-fenced model arm + recipe next-step predictor on one step."""
+    obs = prepare_step_observation(step, ticket_subject, modality)
+    started = time.perf_counter()
+    result = backend.infer_step(obs)
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+
+    pred_screen = str(result.get("screen_type") or "unmapped")
+    recipe_pred = recipe_memory.predict_next(
+        workflow=workflow,
+        screen_type=pred_screen,
+        prev_action_kind=prev_action_kind,
+        prev_role=prev_role,
+    )
+
+    return StepPrediction(
+        predicted_screen_type=pred_screen,
+        wrong_subject_detected=bool(result.get("wrong_subject")),
+        predicted_action_kind=str(result.get("action_kind") or "abstain_hard_stop"),
+        predicted_control_id=result.get("target_control_id"),
+        predicted_role=result.get("target_role"),
+        predicted_name=result.get("target_name"),
+        predicted_slot_name=result.get("slot_name"),
+        recipe_next_action_kind=recipe_pred[0] if recipe_pred else None,
+        recipe_next_role=recipe_pred[1] if recipe_pred else None,
+        latency_ms=elapsed_ms,
+    )
