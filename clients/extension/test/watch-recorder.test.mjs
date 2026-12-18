@@ -306,10 +306,35 @@ test('expiry, navigation, tab close and replacement discard data and consent', a
   assert.equal(worker.buckets.has('6\u0000' + origin), false);
   seed(6);
   send(6, {t: 'watch-control', action: 'pause'});
-  send(6, {t: 'watch-control', action: 'stop'});
+  await send(6, {t: 'watch-control', action: 'stop'});
   assert.deepEqual(worker.dump(6, origin), {state: 'needs_consent', rr: [], acts: []});
   seed(6);
   assert.equal(worker.dump(6, origin).rr.length, 1);
+});
+
+test('explicit stop persists via finishSession then discards buffers', async () => {
+  const dumps = [];
+  const worker = createWatchWorker({
+    extensionId: profile.extensionId,
+    async finishSession(dump) {
+      dumps.push({
+        rr: dump.rr.length,
+        acts: dump.acts.length,
+        typed: JSON.stringify(dump).includes('INVENTED-TYPED'),
+      });
+      return {stored: true, recipeCount: 1, recipes: [{id: 'recipe-synth-1', created_at: 1}]};
+    },
+  });
+  const sender = watchSender();
+  worker.ingest({watch: true, t: 'watch-control', action: 'accept'}, sender);
+  worker.ingest({watch: true, t: 'act', a: {type: 'type', value: {masked: true, length: 8}}}, sender);
+  worker.ingest({watch: true, t: 'rr', events: [{type: 2}]}, sender);
+  const stopped = await worker.ingest({watch: true, t: 'watch-control', action: 'stop'}, sender);
+  assert.equal(stopped.state, STATES.NEEDS_CONSENT);
+  assert.equal(stopped.recipe.stored, true);
+  assert.equal(stopped.recipe.recipeCount, 1);
+  assert.deepEqual(dumps, [{rr: 1, acts: 1, typed: false}]);
+  assert.deepEqual(worker.dump(7, 'http://127.0.0.1:8765'), {state: 'needs_consent', rr: [], acts: []});
 });
 
 test('durable capture waits for custody, drops pending consent on navigation and fails closed on loss', async () => {

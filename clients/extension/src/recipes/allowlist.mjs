@@ -71,7 +71,8 @@ const NORMALIZED = new Set(
 
 const WORD_VOCAB = new Set();
 for (const label of STATIC_LABEL_ALLOWLIST) {
-  for (const word of String(label).toLowerCase().match(/[a-z0-9]+/g) || []) {
+  // Letter-only tokens — digit-bearing tokens never enter the allowlist vocab.
+  for (const word of String(label).toLowerCase().match(/[a-z]+/g) || []) {
     WORD_VOCAB.add(word);
   }
 }

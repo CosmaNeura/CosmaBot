@@ -1,5 +1,6 @@
 /** Record what the clinician did with each draft item (v8 §9.3). */
 
+import {sha256Hex} from '../chart/sha256.mjs';
 import {EDIT_CATEGORIES, isEditCategory, isEditOutcome} from './categories.mjs';
 import {editShare, wordEditCount} from './diff.mjs';
 
@@ -29,9 +30,12 @@ export function captureClinicianEdit(input) {
   const approvedText = input.outcome === 'rejected'
     ? ''
     : String(input.approvedText ?? draftText);
+  // Diff/category metrics use raw strings locally, then discard them.
   const edits = input.outcome === 'accepted' ? 0 : wordEditCount(draftText, approvedText);
   const share = input.outcome === 'accepted' ? 0 : editShare(draftText, approvedText);
   const timeToApproveMs = Math.max(0, Number(input.decidedAtMs) - Number(input.presentedAtMs));
+  const draftHash = sha256Hex(draftText);
+  const approvedHash = sha256Hex(approvedText);
 
   const record = Object.freeze({
     fieldLabel: String(input.fieldLabel),
@@ -44,11 +48,12 @@ export function captureClinicianEdit(input) {
   });
 
   if (input.sink && input.outcome !== 'rejected') {
+    // Never pass raw draft/approved text to any sink — hashes only.
     input.sink.put({
       fieldLabel: record.fieldLabel,
       fieldKind: record.fieldKind,
-      draftText,
-      approvedText,
+      draftHash,
+      approvedHash,
       outcome: record.outcome,
       category: record.category,
     });

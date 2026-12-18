@@ -1,6 +1,6 @@
 /** Shared chart-reader types (JSDoc). No runtime exports beyond constants. */
 
-/** @typedef {'found' | 'empty' | 'not-found' | 'ambiguous'} SectionState */
+/** @typedef {'found' | 'empty' | 'not-found' | 'ambiguous' | 'unreadable'} SectionState */
 
 /**
  * @typedef {{
@@ -47,6 +47,7 @@
  *   state: SectionState,
  *   items?: Medication[],
  *   listUpdatedAt?: string | null,
+ *   reason?: string | null,
  * }} MedsSection
  */
 
@@ -55,6 +56,7 @@
  *   state: SectionState,
  *   items?: Allergy[],
  *   listUpdatedAt?: string | null,
+ *   reason?: string | null,
  * }} AllergiesSection
  */
 
@@ -63,6 +65,7 @@
  *   state: SectionState,
  *   items?: Problem[],
  *   listUpdatedAt?: string | null,
+ *   reason?: string | null,
  * }} ProblemsSection
  */
 
@@ -70,6 +73,7 @@
  * @typedef {{
  *   state: SectionState,
  *   note?: ChartNote | null,
+ *   reason?: string | null,
  * }} LastNoteSection
  */
 
@@ -78,6 +82,7 @@
  *   state: SectionState,
  *   items?: Vital[],
  *   listUpdatedAt?: string | null,
+ *   reason?: string | null,
  * }} VitalsSection
  */
 
@@ -112,7 +117,8 @@
  * }} ChartSectionPins
  */
 
-export const SECTION_STATES = Object.freeze(['found', 'empty', 'not-found', 'ambiguous']);
+export const SECTION_STATES = Object.freeze(['found', 'empty', 'not-found', 'ambiguous', 'unreadable']);
+export const UNREADABLE_REASON = Object.freeze({UNRECOGNISED_HEADERS: 'unrecognised-headers'});
 
 /** OpenEMR / GNU Health locked test patient ids — always refuse. */
 export const REFUSED_PIDS = Object.freeze(new Set(['2', '7', '10', '35', '36', '37', '38']));

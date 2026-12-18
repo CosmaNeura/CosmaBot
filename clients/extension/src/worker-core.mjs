@@ -17,7 +17,7 @@ export async function boxCall(getClerk, fetcher, path, body) {
     return {state: 'connected', result: await response.json()};
   } catch { return {state: 'box_unavailable'}; }
 }
-export async function handleMessage(message, sender, {getClerk, fetcher, readFixture}) {
+export async function handleMessage(message, sender, {getClerk, fetcher, readFixture, recipesStatus}) {
   if (!panelSender(sender)) return denied();
   try {
     switch (message?.type) {
@@ -26,6 +26,21 @@ export async function handleMessage(message, sender, {getClerk, fetcher, readFix
         const screen = await readFixture();
         if (screen?.state !== 'recognised') return {state: 'screen_not_recognised'};
         return boxCall(getClerk, fetcher, '/workspace/screen-observations', {rows: screen.rows});
+      }
+      case 'recipes-status': {
+        // Local metadata only (count + id/created_at). No recipe JSON, PHI, or typed values.
+        if (typeof recipesStatus !== 'function') return {state: 'ok', recipeCount: 0, recipes: []};
+        const status = await recipesStatus();
+        return {
+          state: 'ok',
+          recipeCount: Number(status?.recipeCount) || 0,
+          recipes: Array.isArray(status?.recipes)
+            ? status.recipes.map((row) => ({
+              id: String(row?.id || ''),
+              created_at: Number(row?.created_at) || 0,
+            })).filter((row) => row.id)
+            : [],
+        };
       }
       case 'sign-in': {
         if (typeof message.identifier !== 'string' || typeof message.password !== 'string'

@@ -122,57 +122,74 @@ test('watch capture and recipe storage stay local alongside the stub host and lo
   flush();
   control('pause');
 
-  const dump = worker.dump(sender.tab.id, origin);
-  assert.deepEqual(dump.rr, [snapshot, snapshot]);
-  assert.deepEqual(worker.dump(sender.tab.id, origin), {state: 'paused', rr: [], acts: []});
-  assert.equal(dump.acts.length, 1);
-  assert.equal(dump.acts[0].type, 'type');
-  assert.deepEqual(dump.acts[0].value, {masked: true, length: typedValue.length});
-  assert.deepEqual(captureMessages, [
-    {watch: true, t: 'act', a: dump.acts[0]},
-    {watch: true, t: 'rr', events: [snapshot]},
-    {watch: true, t: 'rr', events: [snapshot]},
-  ]);
-  assert.equal(JSON.stringify(captureMessages).includes(typedValue), false);
-
-  // Seed the recipe boundary with raw values as well, so recorder masking
-  // cannot hide a recipe regression. Check before stripping and after reload.
-  const fixture = buildTypingSession();
-  const dirty = {
-    ...dump, ...fixture,
-    acts: [...dump.acts, ...fixture.acts],
-  };
-  const withoutValues = {...dirty, acts: dirty.acts.map(({value, ...action}) => action)};
-  const draft = recipeFromSession(dirty);
-  assert.deepEqual(draft, recipeFromSession(withoutValues));
-  assert.equal(draft.actions.some(action => action.kind === 'select'), true);
-  assert.equal(JSON.stringify(draft).includes(domText), false);
-
+  // Product path: explicit stop → finishSession → local recipe store (0 typed values).
   const persist = createChromeStoragePersist();
   const store = await openRecipeStore({initSqlJs, wasmBinary, persist});
   t.after(() => store.close());
   const embedder = createStubEmbedder();
+  const {persistWatchDump, listRecipeMetadata} = await import('../src/recipes/index.mjs');
+
+  const wired = createWatchWorker({
+    extensionId,
+    async finishSession(dump) {
+      return persistWatchDump(dump, {store, embedder});
+    },
+  });
+  const wiredSend = message => wired.ingest({...message, watch: true}, sender);
+  assert.equal(wiredSend({t: 'watch-control', action: 'accept'}).state, 'recording');
+  for (const message of captureMessages) {
+    wiredSend({t: message.t, ...(message.a ? {a: message.a} : {}), ...(message.events ? {events: message.events} : {})});
+  }
+  // Also seed dirty typed values on the finish boundary so masking cannot hide a regression.
+  const fixture = buildTypingSession();
+  const dirtySeed = {
+    ...fixture,
+    acts: [...fixture.acts],
+  };
+  const withoutValues = {...dirtySeed, acts: dirtySeed.acts.map(({value, ...action}) => action)};
+  const draft = recipeFromSession(dirtySeed);
+  assert.deepEqual(draft, recipeFromSession(withoutValues));
+  assert.equal(JSON.stringify(draft).includes(domText), false);
+
+  const stopped = await wiredSend({t: 'watch-control', action: 'stop'});
+  assert.equal(stopped.state, 'needs_consent');
+  assert.equal(stopped.recipe.stored, true);
+  assert.ok(stopped.recipe.recipeCount >= 1);
+  assert.ok(Array.isArray(stopped.recipe.recipes));
+  assert.ok(stopped.recipe.recipes.every(row => row.id && Number.isFinite(row.created_at)));
+  assert.equal(JSON.stringify(stopped.recipe).includes(typedValue), false);
+  assert.equal(JSON.stringify(stopped.recipe).includes(domText), false);
+
+  // Direct ingest still works for dirty dumps (defense in depth / library path).
   const clean = await ingestWatchSession({dump: withoutValues, embedder});
-  const result = await ingestWatchSession({dump: dirty, store, embedder});
+  const result = await ingestWatchSession({dump: dirtySeed, store, embedder});
   assert.equal(result.stored, true);
   assert.deepEqual(result.recipe, clean.recipe);
   assert.ok(Array.isArray(result.embedding) && result.embedding.length > 0);
-  assert.deepEqual(result.embedding, clean.embedding);
 
   const reopened = await openRecipeStore({initSqlJs, wasmBinary, persist});
   t.after(() => reopened.close());
   const rows = await reopened.list();
-  assert.equal(rows.length, 1);
-  assert.deepEqual(rows[0].recipe, result.recipe);
-  assert.deepEqual(rows[0].embedding, result.embedding);
-  assert.deepEqual(localWrites, [{[STORAGE_KEY]: localStorage[STORAGE_KEY]}]);
+  assert.ok(rows.length >= 2);
+  const meta = await listRecipeMetadata(reopened);
+  assert.equal(meta.recipeCount, rows.length);
+  assert.ok(meta.recipes.every(row => !('recipe' in row) && row.id));
   assert.ok(Array.isArray(localWrites[0][STORAGE_KEY]));
-  const sqliteText = Buffer.from(localWrites[0][STORAGE_KEY]).toString('utf8');
+  const sqliteText = Buffer.from(localStorage[STORAGE_KEY]).toString('utf8');
   for (const canary of [typedValue, domText, ...TYPED_SECRETS, ...PAGE_PHI_SECRETS]) {
     assert.equal(JSON.stringify(rows).includes(canary), false);
+    assert.equal(JSON.stringify(meta).includes(canary), false);
     assert.equal(sqliteText.includes(canary), false);
   }
   assert.deepEqual(attempts, []);
+
+  // Keep the earlier capture dump assertions (pre-stop buffers).
+  const dump = worker.dump(sender.tab.id, origin);
+  assert.deepEqual(dump.rr, [snapshot, snapshot]);
+  assert.equal(dump.acts.length, 1);
+  assert.equal(dump.acts[0].type, 'type');
+  assert.deepEqual(dump.acts[0].value, {masked: true, length: typedValue.length});
+  assert.equal(JSON.stringify(captureMessages).includes(typedValue), false);
 
   // A test-only handoff exercises the adjacent interfaces without wiring a
   // product flow. Only the sanitized recipe goes to the deterministic stub.

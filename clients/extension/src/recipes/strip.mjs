@@ -146,10 +146,16 @@ export function stripPageText(text) {
 
 /** Keep structural HTML tags only. Attribute values and page-chosen indices
  * can contain captured text. A quoted combinator must never create a segment.
- * Also refuse backslash escapes (CB-05 / CB-02 carry-forward). */
+ * Also refuse backslash escapes (CB-05 / CB-02 carry-forward).
+ * Digit-bearing `[name="..."]` values are refused (not kept, not stripped-to-tag).
+ * NFKC-normalise first so compatibility/symbol letters cannot hide brackets. */
 export function sanitizeCssLocator(css) {
   if (typeof css !== 'string') return null;
-  const bare = css.replace(/\[(?:name|type|role)=["'][a-z0-9_-]+["']\]/gi, '');
+  const normalized = css.normalize('NFKC');
+  // name= values with digits can encode MRN/pid fragments — refuse the locator.
+  if (/\[[\s]*name\s*=\s*["'][^"']*\d[^"']*["']/i.test(normalized)) return null;
+  // Strip only digit-free name/type/role attrs; tags remain.
+  const bare = normalized.replace(/\[(?:name|type|role)=["'][a-z_-]+["']\]/gi, '');
   if (/["'\[\]\\]/.test(bare)) return null;
   const tags = bare.split(/\s*>\s*/).map(segment => {
     const tag = segment.trim().match(/^([a-z][a-z0-9-]*)(?:[#.:]|$)/i)?.[1];

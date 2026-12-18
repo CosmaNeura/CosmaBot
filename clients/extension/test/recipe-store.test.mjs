@@ -181,7 +181,7 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   // NFKC: circled / full-width letters normalize before deny (CB-05 carry-forward).
   assert.equal(stripPageText('Ｓｍｉｔｈ'), PLACEHOLDERS.text);
   assert.equal(stripPageText('Ⓢmith'), PLACEHOLDERS.text);
-  // #462 recipe privacy: name/type/role attrs are stripped; tags only remain.
+  // #462 recipe privacy: digit-free name/type/role attrs are stripped; tags only remain.
   assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input');
   assert.equal(sanitizeCssLocator('button#search-btn'), 'button');
   // Disallowed attrs leave quotes/brackets → null (do not split on ">" inside quotes).
@@ -190,9 +190,11 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.equal(sanitizeCssLocator('#only-id'), null);
   // Backslash escape must refuse (CB-05 / CB-02 carry-forward).
   assert.equal(sanitizeCssLocator('a#crumb-Patients\\>Doe'), null);
-  // Digit-bearing name attrs are stripped with all other attrs (#462); never kept.
-  assert.equal(sanitizeCssLocator('input[name="pt_998877"]'), 'input');
+  // Digit-bearing name attrs refuse the whole locator (Fable #453 / CB-02 hygiene).
+  assert.equal(sanitizeCssLocator('input[name="pt_998877"]'), null);
   assert.equal(sanitizeCssLocator('input[name="visit-type"]'), 'input');
+  // NFKC before CSS sanitize so full-width brackets cannot sneak past the refuse.
+  assert.equal(sanitizeCssLocator('div［id="x"］'), null);
 });
 
 test('allowlist vocabulary drops surname-risk words such as Page', () => {
@@ -203,6 +205,10 @@ test('allowlist vocabulary drops surname-risk words such as Page', () => {
   }
   assert.equal(isAllowlistedWord('page'), false);
   assert.equal(stripPageText('Page'), PLACEHOLDERS.text);
+  // Digit tokens must never enter the allowlist word vocabulary.
+  for (const word of vocab) {
+    assert.equal(/\d/.test(word), false, `vocab word ${word} must not contain digits`);
+  }
 });
 
 test('recipeFromSession never copies typed values into the draft', () => {

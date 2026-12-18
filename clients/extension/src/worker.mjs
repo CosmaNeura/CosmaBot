@@ -3,16 +3,41 @@ import profile from '../local-profile.json' with {type: 'json'};
 import {handleMessage} from './worker-core.mjs';
 import {openMacRawSession} from './recorder/raw-port.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
+import {
+  createStubEmbedder,
+  listRecipeMetadata,
+  openExtensionRecipeStore,
+  persistWatchDump,
+} from './recipes/index.mjs';
 
 const config = __CLERK_CONFIG__;
 // Register tab listeners synchronously at worker startup. On macOS the host
 // must confirm custody before the worker broadcasts recording consent.
 let mac = true;
 const platform = chrome.runtime.getPlatformInfo().then(info => { mac = info.os === 'mac'; });
+
+/** Lazily opened local recipe store (sql.js + chrome.storage.local). */
+let recipeStorePromise = null;
+function getRecipeStore() {
+  if (!recipeStorePromise) {
+    recipeStorePromise = openExtensionRecipeStore().catch((error) => {
+      recipeStorePromise = null;
+      throw error;
+    });
+  }
+  return recipeStorePromise;
+}
+
+const embedder = createStubEmbedder();
+
 const watch = createWatchWorker({
   extensionId: profile.extensionId, tabs: chrome.tabs,
   requiresRawSession: () => mac,
   openRawSession: (expiresAt, lost) => openMacRawSession(chrome.runtime, expiresAt, lost),
+  async finishSession(dump) {
+    const store = await getRecipeStore();
+    return persistWatchDump(dump, {store, embedder});
+  },
 });
 
 async function getClerk() {
@@ -28,16 +53,32 @@ async function readFixture() {
   try { return await chrome.tabs.sendMessage(tab.id, {type: 'read-screen'}); } catch { return null; }
 }
 
+async function recipesStatus() {
+  try {
+    const store = await getRecipeStore();
+    const meta = await listRecipeMetadata(store);
+    return {state: 'ok', ...meta};
+  } catch {
+    return {state: 'ok', recipeCount: 0, recipes: []};
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.watch === true) {
     platform.then(() => watch.ingest(message, sender)).then(result => reply(result ?? {state: 'request_refused'}),
       () => reply({state: 'needs_consent', custodyUnavailable: true}));
     return true;
   }
-  handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture}).then(reply, () => reply({state: 'request_refused'}));
+  handleMessage(message, sender, {
+    getClerk,
+    fetcher: fetch,
+    readFixture,
+    recipesStatus,
+  }).then(reply, () => reply({state: 'request_refused'}));
   return true;
 });
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true}).catch(() => {});
 
 // Test/dev hook (service worker global). Synthetic sessions only.
 globalThis.__cosmabotWatchDump = (tabId, origin) => watch.dump(tabId, origin);
+globalThis.__cosmabotRecipeStatus = () => recipesStatus();

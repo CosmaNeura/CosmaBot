@@ -15,10 +15,18 @@ document.querySelector('#signin').addEventListener('submit', event => {
   password.value = '';
   void send(message);
 });
-for (const [id, type] of [['connect', 'connect'], ['read', 'read-fixture'], ['signout', 'sign-out']])
-  document.querySelector(`#${id}`).addEventListener('click', () => void send({type}));
+for (const [id, type] of [
+  ['connect', 'connect'],
+  ['read', 'read-fixture'],
+  ['signout', 'sign-out'],
+  ['recipes', 'recipes-status'],
+]) {
+  const el = document.querySelector(`#${id}`);
+  if (el) el.addEventListener('click', () => void send({type}));
+}
 document.querySelector('#copy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(document.querySelector('#prep').textContent); }
   catch { document.querySelector('#status').textContent = 'Copy unavailable. Select the prep text to copy it.'; }
 });
 void send({type: 'connect'});
+void send({type: 'recipes-status'});

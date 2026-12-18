@@ -11,6 +11,10 @@ function bucketKey(tabId, origin) {
  * Service-worker watch-mode collector.
  * Sessions and buffers are keyed by tabId + origin; new keys start at needs_consent.
  * DOM/action appends happen only while capturing after consent. No screenshots.
+ *
+ * Explicit stop finishes the session: optional finishSession(dump) may strip and
+ * persist a local recipe before buffers are discarded. Expiry/nav/tab-close still
+ * discard without persisting (abandon paths).
  */
 export function createWatchWorker({
   extensionId,
@@ -18,6 +22,7 @@ export function createWatchWorker({
   now = Date.now,
   openRawSession,
   requiresRawSession = () => Boolean(openRawSession),
+  finishSession = null,
 } = {}) {
   const buckets = new Map();
 
@@ -94,6 +99,42 @@ export function createWatchWorker({
     catch { /* tab has no content script */ }
   }
 
+  async function takeDump(bucket) {
+    if (bucket.raw) {
+      const data = await bucket.raw.drain();
+      return {state: bucket.session.state, rr: data.rr || [], acts: data.acts || []};
+    }
+    return {
+      state: bucket.session.state,
+      rr: bucket.rr.slice(),
+      acts: bucket.acts.slice(),
+    };
+  }
+
+  async function stopAndMaybePersist(bucket, tabId) {
+    let dump = {state: bucket.session.state, rr: [], acts: []};
+    try {
+      dump = await takeDump(bucket);
+    } catch {
+      dump = {state: bucket.session.state, rr: [], acts: []};
+    }
+    let recipe = null;
+    if (typeof finishSession === 'function' && (dump.acts.length > 0 || dump.rr.length > 0)) {
+      try {
+        recipe = await finishSession(dump);
+      } catch {
+        recipe = {stored: false, reason: 'persist-failed'};
+      }
+    }
+    discard(bucket);
+    broadcast(tabId, STATES.NEEDS_CONSENT);
+    return {
+      state: STATES.NEEDS_CONSENT,
+      capturing: false,
+      ...(recipe ? {recipe} : {}),
+    };
+  }
+
   function control(bucket, action, tabId) {
     if (action === 'accept' && bucket.session.state === STATES.NEEDS_CONSENT) {
       if (bucket.opening) return bucket.opening;
@@ -121,8 +162,7 @@ export function createWatchWorker({
       bucket.session.acceptConsent();
     }
     else if (action === 'stop') {
-      expire(bucket);
-      return {state: STATES.NEEDS_CONSENT, capturing: false};
+      return stopAndMaybePersist(bucket, tabId);
     }
     else if (action === 'pause') bucket.session.pause();
     else if (action === 'resume') bucket.session.resume();
