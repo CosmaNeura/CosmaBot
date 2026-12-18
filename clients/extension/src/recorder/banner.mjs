@@ -62,7 +62,7 @@ function trustedClick(handler) {
  * Render the consent / pause banner in a closed shadow root.
  * Watch only — no fill or programmatic page actions.
  */
-export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
+export function mountWatchBanner(doc, {state, custodyUnavailable, onAccept, onPause, onResume, onStop}) {
   const {host, shadow} = ensureHost(doc);
   shadow.replaceChildren();
 
@@ -91,7 +91,8 @@ export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
   function setStatus(text) { status.textContent = text; }
 
   if (state === STATES.NEEDS_CONSENT) {
-    setStatus('CosmaBot watch mode wants to record this synthetic page session (DOM events and actions). Nothing is recorded until you accept.');
+    if (custodyUnavailable) setStatus('Recording requires the local Mac capture host and an unlocked Keychain.');
+    else setStatus('CosmaBot watch mode wants to record this synthetic page session (DOM events and actions). Nothing is recorded until you accept.');
     const accept = button(doc, 'Accept recording', 'accept');
     accept.addEventListener('click', trustedClick(onAccept), true);
     actions.append(accept);
@@ -105,6 +106,12 @@ export function mountWatchBanner(doc, {state, onAccept, onPause, onResume}) {
     const resume = button(doc, 'Resume', 'resume');
     resume.addEventListener('click', trustedClick(onResume), true);
     actions.append(resume);
+  }
+
+  if (state !== STATES.NEEDS_CONSENT) {
+    const stop = button(doc, 'Stop and discard', 'stop');
+    stop.addEventListener('click', trustedClick(onStop), true);
+    actions.append(stop);
   }
 
   shell.append(status, actions);

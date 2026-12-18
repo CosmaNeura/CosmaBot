@@ -9,6 +9,9 @@ import {
   sanitizeCssLocator,
   PLACEHOLDERS,
   isAllowlistedLabel,
+  isAllowlistedWord,
+  allowlistWordVocab,
+  SURNAME_RISK_WORDS,
   recipeFromSession,
   urlPatternFromHref,
   scrubUrlPattern,
@@ -155,8 +158,8 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.equal(stripPageText('Smith, John'), PLACEHOLDERS.text);
   assert.equal(stripPageText('SMITH, JOHN'), PLACEHOLDERS.text);
   assert.equal(stripPageText('john smith'), PLACEHOLDERS.text);
-  // "for" is in the allowlist vocabulary (fixture sentence); names still collapse to [TEXT].
-  assert.equal(stripPageText('Open chart for Smith, John'), `${PLACEHOLDERS.text} chart for ${PLACEHOLDERS.text}`);
+  // Non-allowlisted words collapse; "chart" stays from the UI label vocab.
+  assert.equal(stripPageText('Open chart for Smith, John'), `${PLACEHOLDERS.text} chart ${PLACEHOLDERS.text}`);
   assert.equal(stripPageText('Patient: Jane'), `Patient: ${PLACEHOLDERS.text}`);
   // Punctuation-glued names: final letter/digit-run guard fails the whole string.
   assert.equal(stripPageText('Patient:Smith'), PLACEHOLDERS.text);
@@ -175,12 +178,31 @@ test('strip replaces each patient-looking page-text class with fixed placeholder
   assert.match(stripPageText('12 Invented St'), new RegExp(PLACEHOLDERS.address.replace(/[[\]]/g, '\\$&')));
   assert.match(stripPageText('code 12345'), new RegExp(PLACEHOLDERS.digits.replace(/[[\]]/g, '\\$&')));
   assert.equal(stripPageText('Visit 12'), `Visit ${PLACEHOLDERS.text}`);
-  assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input[name="q"]');
+  // NFKC: circled / full-width letters normalize before deny (CB-05 carry-forward).
+  assert.equal(stripPageText('Ｓｍｉｔｈ'), PLACEHOLDERS.text);
+  assert.equal(stripPageText('Ⓢmith'), PLACEHOLDERS.text);
+  // #462 recipe privacy: name/type/role attrs are stripped; tags only remain.
+  assert.equal(sanitizeCssLocator('form > fieldset > input[name="q"]'), 'form > fieldset > input');
   assert.equal(sanitizeCssLocator('button#search-btn'), 'button');
   // Disallowed attrs leave quotes/brackets → null (do not split on ">" inside quotes).
   assert.equal(sanitizeCssLocator('div[contenteditable="true"]'), null);
   assert.equal(sanitizeCssLocator('a[aria-label="Chart > John Smith"]'), null);
   assert.equal(sanitizeCssLocator('#only-id'), null);
+  // Backslash escape must refuse (CB-05 / CB-02 carry-forward).
+  assert.equal(sanitizeCssLocator('a#crumb-Patients\\>Doe'), null);
+  // Digit-bearing name attrs are stripped with all other attrs (#462); never kept.
+  assert.equal(sanitizeCssLocator('input[name="pt_998877"]'), 'input');
+  assert.equal(sanitizeCssLocator('input[name="visit-type"]'), 'input');
+});
+
+test('allowlist vocabulary drops surname-risk words such as Page', () => {
+  const vocab = allowlistWordVocab();
+  for (const word of SURNAME_RISK_WORDS) {
+    assert.equal(isAllowlistedWord(word), false, `${word} must not be allowlisted`);
+    assert.equal(vocab.has(word), false, `${word} must not be in word vocab`);
+  }
+  assert.equal(isAllowlistedWord('page'), false);
+  assert.equal(stripPageText('Page'), PLACEHOLDERS.text);
 });
 
 test('recipeFromSession never copies typed values into the draft', () => {
@@ -327,4 +349,43 @@ test('G1: recorder-to-recipe-to-store path stores 0 typed values from synthetic 
   assert.ok(!manifest.host_permissions.includes('<all_urls>'));
 
   store.close();
+});
+
+test('mirrored metadata is removed before embedding, persistence and legacy reload', async t => {
+  const persist = createMemoryPersist();
+  const fixture = buildTypingSession();
+  fixture.url = '/patient/chart/chart';
+  fixture.title = 'Save';
+  fixture.landmarks = [{role: 'inventedcanary', name: 'Save'}];
+  for (const action of fixture.acts) {
+    action.frame_url = '/InventedCanary';
+    action.value = 'Save';
+    action.page_title = 'Save';
+    action.target = {tag: 'inventedcanary', css_selector: 'input[name="save"]'};
+    action.a11y = {target: {role: 'inventedcanary', name: 'Save'}};
+  }
+  const draft = recipeFromSession(fixture);
+  assert.equal(draft.screens[0].url_pattern, '/patient/{id}/chart');
+  assert.deepEqual(draft.screens[0].landmarks, []);
+  assert.deepEqual(draft.actions[0].target.locator, {css: 'input', tag: null});
+  assert.doesNotMatch(JSON.stringify(draft), /save|inventedcanary/i);
+  const store = await openRecipeStore({initSqlJs, wasmBinary, persist});
+  t.after(() => store.close());
+  const result = await ingestWatchSession({dump: fixture, store, embedder: createStubEmbedder()});
+  assert.equal(result.stored, true);
+  const SQL = await initSqlJs({wasmBinary});
+  const db = new SQL.Database(await persist.load());
+  const old = structuredClone(draft);
+  old.screens[0].title = 'Save';
+  old.screens[0].url_pattern = '/InventedCanary';
+  db.run('UPDATE recipes SET recipe_json = ?', [JSON.stringify(old)]);
+  db.run('PRAGMA user_version = 0');
+  await persist.save(db.export());
+  db.close();
+  const reopened = await openRecipeStore({initSqlJs, wasmBinary, persist});
+  t.after(() => reopened.close());
+  const [row] = await reopened.list();
+  assert.equal(row.embedding, null);
+  assert.equal(row.recipe.screens[0].url_pattern, '/{id}');
+  assert.doesNotMatch(Buffer.from(await persist.load()).toString(), /Save|InventedCanary/);
 });

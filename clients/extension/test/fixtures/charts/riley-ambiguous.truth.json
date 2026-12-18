@@ -1,0 +1,31 @@
+{
+  "meds": {
+    "state": "ambiguous"
+  },
+  "allergies": {
+    "state": "empty",
+    "items": [],
+    "listUpdatedAt": null
+  },
+  "problems": {
+    "state": "found",
+    "items": [
+      {"name": "Low back pain", "status": "Active"}
+    ],
+    "listUpdatedAt": null
+  },
+  "lastNote": {
+    "state": "found",
+    "note": {
+      "text": "Synthetic note on a page with two Medications cards (ambiguous).",
+      "date": "2026-07-01"
+    }
+  },
+  "vitals": {
+    "state": "found",
+    "items": [
+      {"kind": "HR", "value": "68", "unit": "bpm", "date": "2026-07-01"}
+    ],
+    "listUpdatedAt": null
+  }
+}

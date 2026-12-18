@@ -91,3 +91,25 @@ test('loopback native-messaging manifest is test-only and names the host', async
   // Must not claim a live/production registration surface.
   assert.doesNotMatch(raw, /production live users/i);
 });
+
+test('paired non-stub model receives only action kinds from validated recipes', async () => {
+  const calls = [];
+  const provider = {id: 'mlx', async complete({prompt}) {
+    calls.push(JSON.parse(prompt));
+    return {text: 'ok', provider: 'mlx'};
+  }};
+  const host = createRuntimeHost({pairingEnabled: true, provider, readMemory: () => ({rssBytes: 1, swapUsedBytes: 0})});
+  const infer = prompt => host.handle(request({kind: 'model.infer', payload: {prompt}}));
+  assert.equal((await infer('INVENTED-FREE-TEXT')).error.code, 'bad_request');
+  assert.equal((await infer('{"actions":[{"kind":"INVENTED"}]}')).error.code, 'bad_request');
+  assert.deepEqual(calls, []);
+  const recipe = {
+    trigger: {kind: 'user_action', start_screen: 0},
+    screens: [{url_pattern: '/find', title: 'INVENTED-TITLE', landmarks: []}],
+    actions: [{kind: 'click', screen: 0, target: {role: null, name: 'INVENTED-NAME',
+      nearest_interactive: {role: null, name: null, tag: null}, locator: {css: null, tag: null}}}],
+    outcome: {end_screen: 0, success: true, signal: 'unknown'},
+  };
+  assert.equal((await infer(JSON.stringify(recipe))).ok, true);
+  assert.deepEqual(calls, [{actions: ['click']}]);
+});

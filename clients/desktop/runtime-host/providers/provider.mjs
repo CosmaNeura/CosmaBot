@@ -1,3 +1,6 @@
+import http from 'node:http';
+import https from 'node:https';
+
 /**
  * Local model runtime provider interface.
  * Implementations talk only to localhost transports (or are pure stubs).
@@ -57,4 +60,40 @@ export function assertLocalhostUrl(url) {
     throw new ProviderError('bad_url', 'provider base URL must not carry credentials');
   }
   return parsed;
+}
+
+/** Direct socket to a numeric loopback address. No redirect or proxy agent. */
+export function postLoopbackJson({url, body, signal}) {
+  const target = assertLocalhostUrl(url);
+  if (target.hostname === 'localhost') target.hostname = '127.0.0.1';
+  const transport = target.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const request = transport.request(target, {
+      method: 'POST', agent: false, signal,
+      headers: {'content-type': 'application/json'},
+    }, response => {
+      response.on('error', reject);
+      if (response.statusCode !== 200) {
+        reject(new ProviderError('http', 'local provider refused request'));
+        response.destroy();
+        return;
+      }
+      let size = 0;
+      const chunks = [];
+      response.on('data', chunk => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          response.destroy(new ProviderError('bad_response', 'local provider reply exceeds limit'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch { reject(new ProviderError('bad_response', 'invalid local provider JSON')); }
+      });
+    });
+    request.on('error', reject);
+    request.end(JSON.stringify(body));
+  });
 }

@@ -28,7 +28,6 @@ export function createBoundedRelay(options = {}) {
   const maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
   const maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const now = options.now ?? (() => Date.now());
 
   if (!Number.isInteger(maxInFlight) || maxInFlight < 1) {
     throw new RelayError('bad_config', 'maxInFlight must be a positive integer');
@@ -60,7 +59,7 @@ export function createBoundedRelay(options = {}) {
   /**
    * Run work under the in-flight and timeout fences.
    * @template T
-   * @param {() => Promise<T>} work
+   * @param {(signal: AbortSignal) => Promise<T>} work
    * @returns {Promise<T>}
    */
   async function run(work) {
@@ -71,21 +70,20 @@ export function createBoundedRelay(options = {}) {
       throw new RelayError('in_flight_limit', `max in-flight requests is ${maxInFlight}`);
     }
     inFlight += 1;
-    const started = now();
+    const controller = new AbortController();
     let timer;
-    try {
-      const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new RelayError('timeout', `request exceeded ${requestTimeoutMs} ms`));
-        }, requestTimeoutMs);
-        if (typeof timer.unref === 'function') timer.unref();
-      });
-      return await Promise.race([Promise.resolve().then(work), timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      inFlight = Math.max(0, inFlight - 1);
-      void started;
-    }
+    const pending = Promise.resolve().then(() => work(controller.signal)).finally(() => {
+      inFlight -= 1;
+      clearTimeout(timer);
+    });
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new RelayError('timeout', `request exceeded ${requestTimeoutMs} ms`);
+        reject(error);
+        controller.abort(error);
+      }, requestTimeoutMs);
+    });
+    return Promise.race([pending, timeout]);
   }
 
   return {

@@ -1,0 +1,33 @@
+{
+  "meds": {
+    "state": "empty",
+    "items": [],
+    "listUpdatedAt": "2026-11-02"
+  },
+  "allergies": {
+    "state": "empty",
+    "items": [],
+    "listUpdatedAt": "2026-11-02"
+  },
+  "problems": {
+    "state": "found",
+    "items": [
+      {"name": "Seasonal allergic rhinitis", "status": "Active"}
+    ],
+    "listUpdatedAt": null
+  },
+  "lastNote": {
+    "state": "found",
+    "note": {
+      "text": "Synthetic follow-up. Patient reports clear breathing. No medicine changes.",
+      "date": "2026-10-20"
+    }
+  },
+  "vitals": {
+    "state": "found",
+    "items": [
+      {"kind": "BP", "value": "118/76", "unit": "mmHg", "date": "2026-10-20"}
+    ],
+    "listUpdatedAt": null
+  }
+}

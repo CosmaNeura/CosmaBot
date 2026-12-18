@@ -66,6 +66,31 @@ export async function openRecipeStore({
     return bytes;
   }
 
+  // Rebuild old rows before exposing or exporting the database. Remove the
+  // old serialized text from free pages and invalidate embeddings derived from it.
+  if (db.exec('PRAGMA user_version')[0].values[0][0] === 0) {
+    try {
+      db.run('PRAGMA secure_delete = ON');
+      const rows = db.exec('SELECT id, recipe_json FROM recipes')[0]?.values || [];
+      for (const [id, json] of rows) {
+        const recipe = stripPhi(JSON.parse(json));
+        if (!validateRecipe(recipe).ok) throw new Error('invalid legacy recipe');
+        const clean = JSON.stringify(recipe);
+        if (clean !== json) {
+          db.run('UPDATE recipes SET recipe_json = ?, embedding = NULL WHERE id = ?', [clean, id]);
+        }
+      }
+      db.run('PRAGMA user_version = 1');
+      if (existing?.byteLength) {
+        db.run('VACUUM');
+        await flush();
+      }
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
   return {
     /**
      * Strip + validate, then persist. Throws and stores nothing on failure.

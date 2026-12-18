@@ -1,5 +1,6 @@
 /** Build a structure-only recipe draft from a watch-mode session dump. */
 
+import {stripPhi} from './strip.mjs';
 import {urlPatternFromHref} from './url-pattern.mjs';
 
 const ACTION_KINDS = new Set(['click', 'focus', 'type', 'select', 'navigate']);
@@ -16,15 +17,15 @@ function targetFromAction(action) {
   const a11y = action?.a11y?.target || {};
   const nearest = action?.nearest_interactive || {
     role: a11y.role ?? target.aria_role ?? null,
-    name: a11y.name ?? target.accessible_name ?? null,
+    name: null,
     tag: a11y.tag ?? target.tag ?? null,
   };
   return {
     role: a11y.role ?? target.aria_role ?? null,
-    name: a11y.name ?? target.accessible_name ?? null,
+    name: null,
     nearest_interactive: {
       role: nearest.role ?? null,
-      name: nearest.name ?? null,
+      name: null,
       tag: nearest.tag ?? null,
     },
     locator: {
@@ -41,12 +42,8 @@ function landmarksFromAction(action) {
     .filter(item => item && item.role)
     .map(item => ({
       role: String(item.role),
-      name: item.name == null ? null : String(item.name),
+      name: null,
     }));
-}
-
-function screenKey(urlPattern, title) {
-  return `${urlPattern}\0${title || ''}`;
 }
 
 /**
@@ -58,18 +55,16 @@ export function recipeFromSession(dump = {}) {
   const screens = [];
   const screenIndex = new Map();
 
-  function ensureScreen({url, title, landmarks}) {
+  function ensureScreen({url, landmarks}) {
     const pattern = urlPatternFromHref(url, dump.path || '/');
-    const safeTitle = title == null ? '' : String(title);
-    const key = screenKey(pattern, safeTitle);
-    if (screenIndex.has(key)) return screenIndex.get(key);
+    if (screenIndex.has(pattern)) return screenIndex.get(pattern);
     const index = screens.length;
     screens.push({
       url_pattern: pattern,
-      title: safeTitle,
+      title: '',
       landmarks: Array.isArray(landmarks) ? landmarks : [],
     });
-    screenIndex.set(key, index);
+    screenIndex.set(pattern, index);
     return index;
   }
 
@@ -80,7 +75,6 @@ export function recipeFromSession(dump = {}) {
   } else {
     ensureScreen({
       url: dump.url || dump.href || 'http://127.0.0.1:8765/openemr-watch.html',
-      title: dump.title || 'Invented OpenEMR watch fixture',
       landmarks: dump.landmarks || [],
     });
   }
@@ -91,7 +85,6 @@ export function recipeFromSession(dump = {}) {
     if (!kind || !ACTION_KINDS.has(kind)) continue;
     const screen = ensureScreen({
       url: act.frame_url || act.url || dump.url || dump.href,
-      title: act.page_title || dump.title || screens[0]?.title || '',
       landmarks: landmarksFromAction(act).length ? landmarksFromAction(act) : screens[0]?.landmarks,
     });
     // Intentionally omit act.value / typed contents.
@@ -110,7 +103,7 @@ export function recipeFromSession(dump = {}) {
     });
   }
 
-  return {
+  return stripPhi({
     trigger: {
       kind: dump.trigger_kind || 'user_action',
       start_screen: 0,
@@ -122,5 +115,5 @@ export function recipeFromSession(dump = {}) {
       success: dump.success !== false,
       signal: dump.signal || 'unknown',
     },
-  };
+  });
 }
