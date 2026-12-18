@@ -25,6 +25,8 @@ export function createWatchWorker({
   finishSession = null,
 } = {}) {
   const buckets = new Map();
+  /** In-flight stop promises keyed by tabId+origin — survives discard so duplicate stop joins. */
+  const stoppingByKey = new Map();
 
   function allowSender(sender) {
     if (!extensionId || sender?.id !== extensionId) return null;
@@ -99,40 +101,63 @@ export function createWatchWorker({
     catch { /* tab has no content script */ }
   }
 
-  async function takeDump(bucket) {
-    if (bucket.raw) {
-      const data = await bucket.raw.drain();
-      return {state: bucket.session.state, rr: data.rr || [], acts: data.acts || []};
-    }
-    return {
-      state: bucket.session.state,
-      rr: bucket.rr.slice(),
-      acts: bucket.acts.slice(),
-    };
-  }
+  /**
+   * Stop leaves capturing immediately (before any await) so concurrent act/rr
+   * are ignored. Duplicate stop joins the in-flight promise (even after the
+   * bucket is discarded). Buffers are drained into a local dump and the bucket
+   * is discarded before finishSession awaits, so the same session cannot
+   * double-persist.
+   */
+  function stopAndMaybePersist(bucket, tabId) {
+    const key = bucketKey(bucket.tabId, bucket.origin);
+    if (stoppingByKey.has(key)) return stoppingByKey.get(key);
+    if (bucket.stopping) return bucket.stopping;
 
-  async function stopAndMaybePersist(bucket, tabId) {
-    let dump = {state: bucket.session.state, rr: [], acts: []};
-    try {
-      dump = await takeDump(bucket);
-    } catch {
-      dump = {state: bucket.session.state, rr: [], acts: []};
-    }
-    let recipe = null;
-    if (typeof finishSession === 'function' && (dump.acts.length > 0 || dump.rr.length > 0)) {
-      try {
-        recipe = await finishSession(dump);
-      } catch {
-        recipe = {stored: false, reason: 'persist-failed'};
-      }
-    }
-    discard(bucket);
+    const priorState = bucket.session.state;
+    // Leave recording/paused before the first await.
+    bucket.session.sync(STATES.NEEDS_CONSENT);
     broadcast(tabId, STATES.NEEDS_CONSENT);
-    return {
-      state: STATES.NEEDS_CONSENT,
-      capturing: false,
-      ...(recipe ? {recipe} : {}),
-    };
+
+    const stopping = (async () => {
+      let dump = {state: priorState, rr: [], acts: []};
+      try {
+        if (bucket.raw) {
+          const data = await bucket.raw.drain();
+          dump = {state: priorState, rr: data.rr || [], acts: data.acts || []};
+        } else {
+          dump = {
+            state: priorState,
+            rr: bucket.rr.slice(),
+            acts: bucket.acts.slice(),
+          };
+        }
+      } catch {
+        dump = {state: priorState, rr: [], acts: []};
+      }
+
+      // Drop the live session before persisting so a second stop cannot re-drain.
+      discard(bucket);
+
+      let recipe = null;
+      if (typeof finishSession === 'function' && (dump.acts.length > 0 || dump.rr.length > 0)) {
+        try {
+          recipe = await finishSession(dump);
+        } catch {
+          recipe = {stored: false, reason: 'persist-failed'};
+        }
+      }
+      return {
+        state: STATES.NEEDS_CONSENT,
+        capturing: false,
+        ...(recipe ? {recipe} : {}),
+      };
+    })().finally(() => {
+      if (stoppingByKey.get(key) === stopping) stoppingByKey.delete(key);
+    });
+
+    stoppingByKey.set(key, stopping);
+    bucket.stopping = stopping;
+    return stopping;
   }
 
   function control(bucket, action, tabId) {

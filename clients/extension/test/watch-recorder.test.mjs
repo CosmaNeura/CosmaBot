@@ -337,6 +337,46 @@ test('explicit stop persists via finishSession then discards buffers', async () 
   assert.deepEqual(worker.dump(7, 'http://127.0.0.1:8765'), {state: 'needs_consent', rr: [], acts: []});
 });
 
+test('duplicate stop persists at most once; post-stop events are dropped', async () => {
+  let releasePersist;
+  const persistGate = new Promise((resolve) => { releasePersist = resolve; });
+  const dumps = [];
+  const worker = createWatchWorker({
+    extensionId: profile.extensionId,
+    async finishSession(dump) {
+      dumps.push({rr: dump.rr.length, acts: dump.acts.length});
+      await persistGate;
+      return {stored: true, recipeCount: dumps.length};
+    },
+  });
+  const sender = watchSender();
+  worker.ingest({watch: true, t: 'watch-control', action: 'accept'}, sender);
+  worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender);
+  worker.ingest({watch: true, t: 'rr', events: [{type: 2}]}, sender);
+
+  const first = worker.ingest({watch: true, t: 'watch-control', action: 'stop'}, sender);
+  // While finishSession is awaiting, session must already be non-capturing.
+  assert.equal(worker.bucketFor(7, 'http://127.0.0.1:8765')?.session?.capturing, false);
+  assert.equal(
+    worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 99}}, sender).ignored,
+    true,
+  );
+  assert.equal(
+    worker.ingest({watch: true, t: 'rr', events: [{type: 3}]}, sender).ignored,
+    true,
+  );
+
+  const second = worker.ingest({watch: true, t: 'watch-control', action: 'stop'}, sender);
+  releasePersist();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.state, STATES.NEEDS_CONSENT);
+  assert.equal(b.state, STATES.NEEDS_CONSENT);
+  assert.equal(dumps.length, 1, 'finishSession must run once');
+  assert.deepEqual(dumps[0], {rr: 1, acts: 1});
+  assert.equal(a.recipe.stored, true);
+  assert.equal(b.recipe.stored, true);
+});
+
 test('durable capture waits for custody, drops pending consent on navigation and fails closed on loss', async () => {
   let ready, lost, updated;
   let closeCount = 0;

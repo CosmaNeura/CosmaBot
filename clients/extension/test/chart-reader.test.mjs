@@ -518,4 +518,21 @@ test('patient guard: long PID, MRN-before-PID, odd captures, missing vs incomple
   const incomplete = createElement('div', {class: 'patient-banner', 'data-pid': 'ZZTEST-80002'}, []);
   const incompleteDoc = mountDocument(createElement('body', {}, [incomplete]));
   assert.deepEqual(computePatientGuardToken(incompleteDoc), {ok: false, reason: 'banner-incomplete'});
+
+  // Direct canonicalizePid strips leading # (and optional whitespace).
+  assert.equal(canonicalizePid('#2'), '2');
+  assert.equal(canonicalizePid('# 2'), '2');
+  assert.equal(canonicalizePid('#2DOB'), '2');
+
+  // pidEl text "#2DOB" without a PID: label still refuses locked pid 2.
+  const hashEl = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Hash Pidpatient']),
+    createElement('span', {}, [' DOB 04/04/2004 ']),
+    createElement('span', {'data-patient-pid': '1', class: 'patient-pid'}, ['#2DOB']),
+  ]);
+  const hashDoc = mountDocument(createElement('body', {}, [hashEl]));
+  const hashRead = readPatientBanner(hashDoc);
+  assert.equal(hashRead.pid, '2');
+  assert.equal(hashRead.refused, true);
+  assert.equal(hashRead.reason, 'refused-pid');
 });

@@ -19,6 +19,9 @@ export function canonicalizePid(raw) {
   if (raw == null) return null;
   let pid = String(raw).trim();
   if (!pid) return null;
+  // Leading # (optional whitespace) so "#2" / "#2DOB" still refuse locked pids.
+  pid = pid.replace(/^#\s*/, '');
+  if (!pid) return null;
   // "2DOB" / "10x" → leading digits so locked pids still refuse.
   if (/^\d+[A-Za-z]/.test(pid)) {
     pid = pid.match(/^\d+/)[0];
