@@ -30,8 +30,13 @@ async function readFixture() {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.watch === true) {
-    platform.then(() => watch.ingest(message, sender)).then(result => reply(result ?? {state: 'request_refused'}),
-      () => reply({state: 'needs_consent', custodyUnavailable: true}));
+    platform.then(() => watch.ingest(message, sender)).then(
+      result => reply(result ?? {state: 'request_refused', storage: mac ? 'mac-host' : 'memory'}),
+      () => reply({
+        state: 'needs_consent',
+        custodyUnavailable: true,
+        storage: mac ? 'mac-host' : 'memory',
+      }));
     return true;
   }
   handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture}).then(reply, () => reply({state: 'request_refused'}));

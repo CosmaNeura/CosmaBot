@@ -51,7 +51,7 @@ test('pause stops DOM and action capture; resume restarts; state is visible via 
   assert.deepEqual(bucket.session.snapshot(), {state: STATES.RECORDING, capturing: true});
   worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender);
   const afterPause = worker.ingest({watch: true, t: 'watch-control', action: 'pause'}, sender);
-  assert.deepEqual(afterPause, {state: STATES.PAUSED, capturing: false});
+  assert.deepEqual(afterPause, {state: STATES.PAUSED, capturing: false, storage: 'memory'});
   const before = {rr: bucket.rr.length, acts: bucket.acts.length};
   worker.ingest({watch: true, t: 'rr', events: [{type: 3}]}, sender);
   worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 2}}, sender);
@@ -262,6 +262,28 @@ test('mutation fence: removing pause would keep capturing — pause clears captu
   session.pause();
   assert.equal(mayCapture(session), false);
   assert.equal(session.state, STATES.PAUSED);
+});
+
+test('watch replies carry storage mac-host vs memory from requiresRawSession', () => {
+  const macWorker = createWatchWorker({
+    extensionId: profile.extensionId,
+    requiresRawSession: () => true,
+  });
+  const memWorker = createWatchWorker({
+    extensionId: profile.extensionId,
+    requiresRawSession: () => false,
+  });
+  const sender = watchSender();
+  assert.equal(macWorker.ingest({watch: true, t: 'watch-hello'}, sender).storage, 'mac-host');
+  assert.equal(memWorker.ingest({watch: true, t: 'watch-hello'}, sender).storage, 'memory');
+  assert.equal(
+    memWorker.ingest({watch: true, t: 'watch-control', action: 'accept'}, sender).storage,
+    'memory',
+  );
+  assert.equal(
+    memWorker.ingest({watch: true, t: 'watch-control', action: 'pause'}, sender).storage,
+    'memory',
+  );
 });
 
 test('rrweb is a runtime dependency from npm (MIT), not a committed bundle', () => {

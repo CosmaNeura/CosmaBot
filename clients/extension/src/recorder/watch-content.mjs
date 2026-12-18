@@ -25,6 +25,7 @@ export function bootWatchContent({
   const session = createSession(STATES.NEEDS_CONSENT);
   let banner = null;
   let custodyUnavailable = false;
+  let storage;
 
   const send = (message, onReply) => {
     try {
@@ -33,6 +34,14 @@ export function bootWatchContent({
       });
     } catch { /* extension context gone */ }
   };
+
+  function takeReplyMeta(response) {
+    if (!response) return;
+    custodyUnavailable = response.custodyUnavailable === true;
+    if (response.storage === 'mac-host' || response.storage === 'memory') {
+      storage = response.storage;
+    }
+  }
 
   const capture = createCaptureController({
     window: win,
@@ -49,11 +58,11 @@ export function bootWatchContent({
     const doc = win.document;
     if (!doc?.documentElement) return;
     const control = action => send({t: 'watch-control', action}, response => {
-      custodyUnavailable = response?.custodyUnavailable === true;
+      takeReplyMeta(response);
       if (response?.state) applyState(response.state);
     });
     banner = mountWatchBanner(doc, {
-      state: session.state, custodyUnavailable,
+      state: session.state, custodyUnavailable, storage,
       onAccept() { control('accept'); },
       onStop() { control('stop'); },
       onPause() { control('pause'); },
@@ -83,7 +92,9 @@ export function bootWatchContent({
     capture.sync();
     try {
       runtime.sendMessage({watch: true, t: 'watch-hello'}, response => {
+        takeReplyMeta(response);
         if (response?.state) applyState(response.state);
+        else renderBanner();
       });
     } catch { /* ignore */ }
   }

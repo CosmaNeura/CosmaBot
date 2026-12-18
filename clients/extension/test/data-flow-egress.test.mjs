@@ -99,8 +99,8 @@ test('watch capture and recipe storage stay local alongside the stub host and lo
 
   function assertWorkerIgnoresCapture(state) {
     const attempt = {type: 'type', value: 'INVENTED-REFUSED-INPUT'};
-    assert.deepEqual(send({t: 'act', a: attempt}), {state, ignored: true});
-    assert.deepEqual(send({t: 'rr', events: [attempt]}), {state, ignored: true});
+    assert.deepEqual(send({t: 'act', a: attempt}), {state, ignored: true, storage: 'memory'});
+    assert.deepEqual(send({t: 'rr', events: [attempt]}), {state, ignored: true, storage: 'memory'});
   }
 
   capture.sync();
