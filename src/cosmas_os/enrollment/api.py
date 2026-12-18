@@ -12,7 +12,7 @@ from threading import Lock
 from typing import Literal, cast
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from cosmas_os.ports.google_callback_broker import GoogleRelayPort
 
@@ -57,6 +58,37 @@ from .workspace import (
 )
 
 ADMISSION_BODY_TIMEOUT_SECONDS = 5
+BILLING_EVENT_LIMIT_BYTES = 128_000
+# Backstop for routes that let FastAPI buffer the body before any check runs.
+# It sits above every route's own cap; a single read that crosses both caps
+# gets this generic refusal instead of the route's own code.
+REQUEST_BODY_LIMIT_BYTES = 2 * BILLING_EVENT_LIMIT_BYTES
+
+
+class RequestBodyLimit:
+    """Refuse a request once its body passes the limit, before more is pulled."""
+
+    def __init__(self, app: ASGIApp, limit: int = REQUEST_BODY_LIMIT_BYTES) -> None:
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        received = 0
+
+        async def limited() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.limit:
+                    raise HTTPException(413, {"code": "enrollment_request_too_large",
+                                              "message": "Request exceeds the accepted size."})
+            return message
+
+        await self.app(scope, limited, send)
 
 
 def _unique_json(pairs):
@@ -254,6 +286,7 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
     app.state.enrollment_settings = settings
     app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins,
                        allow_methods=["GET", "PUT", "POST"], allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Cosmas-Enrollment-Contract"])
+    app.add_middleware(RequestBodyLimit)
 
     @app.middleware("http")
     async def response_contract(request: Request, call_next):
@@ -623,12 +656,18 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
     async def webhook(request: Request):
         if service is None:
             raise EnrollmentError("database_unavailable", "Billing inbox is unavailable.", 503)
-        raw = await request.body()
-        if len(raw) > 128_000:
-            raise EnrollmentError("event_too_large", "Billing event exceeds the accepted size.", 413)
+        raw = bytearray()
+        try:
+            async with asyncio.timeout(ADMISSION_BODY_TIMEOUT_SECONDS):
+                async for chunk in request.stream():
+                    if len(raw) + len(chunk) > BILLING_EVENT_LIMIT_BYTES:
+                        raise EnrollmentError("event_too_large", "Billing event exceeds the accepted size.", 413)
+                    raw.extend(chunk)
+        except (TimeoutError, ClientDisconnect):
+            raise EnrollmentError("billing_event_interrupted", "Billing event was interrupted. Retry safely.", 408) from None
         # Commit before acknowledgement. The separate reconcile command retries
         # durable pending rows; HTTP transport is never the authoritative inbox.
-        accepted = service.ingest(raw, request.headers.get("stripe-signature", ""))
+        accepted = service.ingest(bytes(raw), request.headers.get("stripe-signature", ""))
         return {"accepted": accepted}
 
     return app
