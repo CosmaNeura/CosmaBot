@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {sha256Hex} from '../src/chart/sha256.mjs';
 import {
   captureClinicianEdit,
   createMemoryEditPairSink,
@@ -15,11 +16,12 @@ import {stripPhi, validateRecipe} from '../src/recipes/index.mjs';
 
 test('capture records outcome, word edits, share, category, and time to approve', () => {
   const sink = createMemoryEditPairSink();
+  const draftAccepted = 'Patient continues lisinopril.';
   const accepted = captureClinicianEdit({
     fieldLabel: 'Assessment',
     fieldKind: 'note_section',
-    draftText: 'Patient continues lisinopril.',
-    approvedText: 'Patient continues lisinopril.',
+    draftText: draftAccepted,
+    approvedText: draftAccepted,
     outcome: 'accepted',
     presentedAtMs: 1000,
     decidedAtMs: 1500,
@@ -31,11 +33,13 @@ test('capture records outcome, word edits, share, category, and time to approve'
   assert.equal(accepted.category, null);
   assert.equal(accepted.timeToApproveMs, 500);
 
+  const draftEdited = 'Start amlodipine tomorrow.';
+  const approvedEdited = 'Continue amlodipine; add home BP log.';
   const edited = captureClinicianEdit({
     fieldLabel: 'Plan',
     fieldKind: 'note_section',
-    draftText: 'Start amlodipine tomorrow.',
-    approvedText: 'Continue amlodipine; add home BP log.',
+    draftText: draftEdited,
+    approvedText: approvedEdited,
     outcome: 'edited',
     category: 'omission_added',
     presentedAtMs: 2000,
@@ -62,9 +66,49 @@ test('capture records outcome, word edits, share, category, and time to approve'
   assert.equal(rejected.category, 'hallucination_removed');
 
   const pairs = sink.list();
-  assert.equal(pairs.length, 2); // rejected pairs are not stored as draft/approved text
-  assert.equal(pairs[0].draftText, 'Patient continues lisinopril.');
-  assert.ok(pairs.every((p) => typeof p.draftText === 'string'));
+  assert.equal(pairs.length, 2); // rejected pairs are not stored
+  assert.equal(pairs[0].draftHash, sha256Hex(draftAccepted));
+  assert.equal(pairs[0].approvedHash, sha256Hex(draftAccepted));
+  assert.equal(pairs[1].draftHash, sha256Hex(draftEdited));
+  assert.equal(pairs[1].approvedHash, sha256Hex(approvedEdited));
+  assert.ok(pairs.every((p) => typeof p.draftHash === 'string' && typeof p.approvedHash === 'string'));
+  assert.ok(pairs.every((p) => !Object.prototype.hasOwnProperty.call(p, 'draftText')));
+  assert.ok(pairs.every((p) => !Object.prototype.hasOwnProperty.call(p, 'approvedText')));
+});
+
+test('sink payloads never contain raw draftText or approvedText', () => {
+  const sink = createMemoryEditPairSink();
+  const draftText = 'SYNTH-DRAFT-CANARY-never-in-sink';
+  const approvedText = 'SYNTH-APPROVED-CANARY-never-in-sink';
+  captureClinicianEdit({
+    fieldLabel: 'Assessment',
+    fieldKind: 'note_section',
+    draftText,
+    approvedText,
+    outcome: 'edited',
+    category: 'wording_only',
+    presentedAtMs: 1,
+    decidedAtMs: 2,
+    sink,
+  });
+  const payload = JSON.stringify(sink.list());
+  assert.equal(payload.includes(draftText), false);
+  assert.equal(payload.includes(approvedText), false);
+  assert.equal(payload.includes('draftText'), false);
+  assert.equal(payload.includes('approvedText'), false);
+  assert.throws(
+    () => sink.put({
+      fieldLabel: 'x',
+      fieldKind: 'y',
+      draftText: 'raw',
+      approvedText: 'raw',
+      draftHash: 'a',
+      approvedHash: 'b',
+      outcome: 'edited',
+      category: null,
+    }),
+    /refuses raw draftText/,
+  );
 });
 
 test('metrics: unedited rate, omissions added, hallucinations removed', () => {

@@ -7,6 +7,7 @@ import {parseHtml, createElement, mountDocument} from './dom-mock.mjs';
 import {
   readChart,
   REFUSED_PIDS,
+  UNREADABLE_REASON,
   buildChartFieldPayload,
   previewChartFieldPayload,
   buildChartFieldAuditRecord,
@@ -14,6 +15,7 @@ import {
   sectionRootFrom,
   readPatientBanner,
   computePatientGuardToken,
+  canonicalizePid,
 } from '../src/chart/index.mjs';
 
 const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'charts');
@@ -375,4 +377,162 @@ test('header row without Dose column does not fabricate dose from Frequency', ()
   assert.equal(result.snapshot.meds.items[0].route, null);
   assert.equal(result.snapshot.meds.items[0].frequency, 'daily');
   assert.equal(result.snapshot.meds.items[0].status, 'Active');
+});
+
+test('unrecognised table headers surface as unreadable, not empty', () => {
+  // Headers outside the vocabulary (not Drug/Allergen — those ARE recognised).
+  // Pharmaceutical / Sensitivity / Clinical Issue / Obs+Qty skip every data row.
+  const html = `<!doctype html><html><body>
+    <header class="patient-banner" data-pid="ZZTEST-55109" role="banner">
+      <span data-patient-name="1" class="patient-name">Quinn Headercase</span>
+      <span>DOB 08/08/1988</span>
+      <span data-patient-pid="1">PID ZZTEST-55109</span>
+    </header>
+    <main>
+      <section class="card" aria-label="Medications">
+        <h2>Medications</h2>
+        <table>
+          <thead><tr><th>Pharmaceutical</th><th>Strength</th></tr></thead>
+          <tbody><tr><td>Invented Statin</td><td>10 mg</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Allergies">
+        <h2>Allergies</h2>
+        <table>
+          <thead><tr><th>Sensitivity</th><th>Notes</th></tr></thead>
+          <tbody><tr><td>Invented Pollen</td><td>mild</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Medical Problems">
+        <h2>Medical Problems</h2>
+        <table>
+          <thead><tr><th>Clinical Issue</th><th>State</th></tr></thead>
+          <tbody><tr><td>Invented Hypertension</td><td>Active</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Clinical Notes">
+        <h2>Clinical Notes</h2>
+        <div data-note-body="1">Synthetic note only.</div>
+      </section>
+      <section class="card" aria-label="Vitals">
+        <h2>Vitals</h2>
+        <table>
+          <thead><tr><th>Obs</th><th>Qty</th></tr></thead>
+          <tbody><tr><td>BP</td><td>120/80</td></tr></tbody>
+        </table>
+      </section>
+    </main>
+  </body></html>`;
+  const doc = parseHtml(html);
+  const result = readChart(doc);
+  assert.equal(result.ok, true);
+  for (const key of ['meds', 'allergies', 'problems', 'vitals']) {
+    assert.equal(result.snapshot[key].state, 'unreadable', `${key} must be unreadable`);
+    assert.equal(result.snapshot[key].reason, UNREADABLE_REASON.UNRECOGNISED_HEADERS);
+    assert.deepEqual(result.snapshot[key].items, []);
+  }
+  // Recognised vocabulary headers (Drug / Allergen) still parse as found.
+  const recognised = parseHtml(`<!doctype html><html><body>
+    <header class="patient-banner" data-pid="ZZTEST-55110" role="banner">
+      <span data-patient-name="1" class="patient-name">Riley Vocab</span>
+      <span>DOB 09/09/1989</span>
+      <span data-patient-pid="1">PID ZZTEST-55110</span>
+    </header>
+    <main>
+      <section class="card" aria-label="Medications">
+        <h2>Medications</h2>
+        <table>
+          <thead><tr><th>Drug</th><th>Dose</th></tr></thead>
+          <tbody><tr><td>Invented Statin</td><td>10 mg</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Allergies">
+        <h2>Allergies</h2>
+        <table>
+          <thead><tr><th>Allergen</th><th>Reaction</th></tr></thead>
+          <tbody><tr><td>Invented Pollen</td><td>sneeze</td></tr></tbody>
+        </table>
+      </section>
+      <section class="card" aria-label="Medical Problems"><h2>Medical Problems</h2><p>No known problems</p></section>
+      <section class="card" aria-label="Clinical Notes"><h2>Clinical Notes</h2><div data-note-body="1">Note.</div></section>
+      <section class="card" aria-label="Vitals"><h2>Vitals</h2><p>No vitals</p></section>
+    </main>
+  </body></html>`);
+  const ok = readChart(recognised);
+  assert.equal(ok.snapshot.meds.state, 'found');
+  assert.equal(ok.snapshot.meds.items[0].name, 'Invented Statin');
+  assert.equal(ok.snapshot.allergies.state, 'found');
+  assert.equal(ok.snapshot.allergies.items[0].substance, 'Invented Pollen');
+});
+
+test('patient guard: long PID, MRN-before-PID, odd captures, missing vs incomplete', () => {
+  const longPid = '12345678901234567890';
+  assert.equal(canonicalizePid(longPid), longPid);
+  assert.notEqual(canonicalizePid(longPid), String(Number(longPid)));
+
+  // Keep label+value in one text node so the mock's textContent has word boundaries.
+  const longBanner = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Long Pidpatient']),
+    createElement('span', {}, [` DOB 01/01/2001 PID ${longPid} `]),
+  ]);
+  const longDoc = mountDocument(createElement('body', {}, [longBanner]));
+  const longRead = readPatientBanner(longDoc);
+  assert.equal(longRead.pid, longPid);
+  assert.equal(longRead.refused, false);
+  assert.equal(computePatientGuardToken(longDoc).ok, true);
+
+  // MRN before PID → prefer PID ("2" is refused).
+  const mrnFirst = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Mrn First']),
+    createElement('span', {}, [' DOB 02/02/2002 MRN: 12345 PID: 2 ']),
+  ]);
+  const mrnDoc = mountDocument(createElement('body', {}, [mrnFirst]));
+  const mrnRead = readPatientBanner(mrnDoc);
+  assert.equal(mrnRead.pid, '2');
+  assert.equal(mrnRead.refused, true);
+  assert.equal(mrnRead.reason, 'refused-pid');
+
+  for (const [label, text] of [
+    ['hash', 'PID: #2'],
+    ['dash', 'PID: 2-'],
+    ['glued', 'PID: 2DOB'],
+  ]) {
+    const el = createElement('div', {class: 'patient-banner'}, [
+      createElement('span', {'data-patient-name': '1', class: 'patient-name'}, [`Odd ${label}`]),
+      createElement('span', {}, [` DOB 03/03/2003 ${text} `]),
+    ]);
+    const doc = mountDocument(createElement('body', {}, [el]));
+    const read = readPatientBanner(doc);
+    assert.equal(read.pid, '2', `${label} must extract locked pid 2`);
+    assert.equal(read.refused, true, `${label} must refuse`);
+  }
+
+  // No banner element at all → banner-missing (distinct from incomplete).
+  const emptyDoc = mountDocument(createElement('body', {}, [
+    createElement('main', {}, [createElement('p', {}, ['No banner here'])]),
+  ]));
+  assert.deepEqual(computePatientGuardToken(emptyDoc), {ok: false, reason: 'banner-missing'});
+  assert.equal(readPatientBanner(emptyDoc).reason, 'banner-not-found');
+
+  // Banner present but incomplete still uses banner-incomplete.
+  const incomplete = createElement('div', {class: 'patient-banner', 'data-pid': 'ZZTEST-80002'}, []);
+  const incompleteDoc = mountDocument(createElement('body', {}, [incomplete]));
+  assert.deepEqual(computePatientGuardToken(incompleteDoc), {ok: false, reason: 'banner-incomplete'});
+
+  // Direct canonicalizePid strips leading # (and optional whitespace).
+  assert.equal(canonicalizePid('#2'), '2');
+  assert.equal(canonicalizePid('# 2'), '2');
+  assert.equal(canonicalizePid('#2DOB'), '2');
+
+  // pidEl text "#2DOB" without a PID: label still refuses locked pid 2.
+  const hashEl = createElement('div', {class: 'patient-banner'}, [
+    createElement('span', {'data-patient-name': '1', class: 'patient-name'}, ['Hash Pidpatient']),
+    createElement('span', {}, [' DOB 04/04/2004 ']),
+    createElement('span', {'data-patient-pid': '1', class: 'patient-pid'}, ['#2DOB']),
+  ]);
+  const hashDoc = mountDocument(createElement('body', {}, [hashEl]));
+  const hashRead = readPatientBanner(hashDoc);
+  assert.equal(hashRead.pid, '2');
+  assert.equal(hashRead.refused, true);
+  assert.equal(hashRead.reason, 'refused-pid');
 });

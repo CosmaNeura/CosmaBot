@@ -20,3 +20,5 @@ export {createStubEmbedder} from './embedder.mjs';
 export {openRecipeStore} from './store.mjs';
 export {createMemoryPersist, createChromeStoragePersist, STORAGE_KEY} from './persist.mjs';
 export {ingestWatchSession, ingestRecipe} from './ingest.mjs';
+export {loadLocalSqlJs} from './sqljs-loader.mjs';
+export {openExtensionRecipeStore, persistWatchDump, listRecipeMetadata} from './runtime.mjs';

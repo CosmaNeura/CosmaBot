@@ -11,6 +11,10 @@ function bucketKey(tabId, origin) {
  * Service-worker watch-mode collector.
  * Sessions and buffers are keyed by tabId + origin; new keys start at needs_consent.
  * DOM/action appends happen only while capturing after consent. No screenshots.
+ *
+ * Explicit stop finishes the session: optional finishSession(dump) may strip and
+ * persist a local recipe before buffers are discarded. Expiry/nav/tab-close still
+ * discard without persisting (abandon paths).
  */
 export function createWatchWorker({
   extensionId,
@@ -18,8 +22,11 @@ export function createWatchWorker({
   now = Date.now,
   openRawSession,
   requiresRawSession = () => Boolean(openRawSession),
+  finishSession = null,
 } = {}) {
   const buckets = new Map();
+  /** In-flight stop promises keyed by tabId+origin — survives discard so duplicate stop joins. */
+  const stoppingByKey = new Map();
 
   function storageMode() {
     return requiresRawSession() ? 'mac-host' : 'memory';
@@ -103,6 +110,65 @@ export function createWatchWorker({
     catch { /* tab has no content script */ }
   }
 
+  /**
+   * Stop leaves capturing immediately (before any await) so concurrent act/rr
+   * are ignored. Duplicate stop joins the in-flight promise (even after the
+   * bucket is discarded). Buffers are drained into a local dump and the bucket
+   * is discarded before finishSession awaits, so the same session cannot
+   * double-persist.
+   */
+  function stopAndMaybePersist(bucket, tabId) {
+    const key = bucketKey(bucket.tabId, bucket.origin);
+    if (stoppingByKey.has(key)) return stoppingByKey.get(key);
+    if (bucket.stopping) return bucket.stopping;
+
+    const priorState = bucket.session.state;
+    // Leave recording/paused before the first await.
+    bucket.session.sync(STATES.NEEDS_CONSENT);
+    broadcast(tabId, STATES.NEEDS_CONSENT);
+
+    const stopping = (async () => {
+      let dump = {state: priorState, rr: [], acts: []};
+      try {
+        if (bucket.raw) {
+          const data = await bucket.raw.drain();
+          dump = {state: priorState, rr: data.rr || [], acts: data.acts || []};
+        } else {
+          dump = {
+            state: priorState,
+            rr: bucket.rr.slice(),
+            acts: bucket.acts.slice(),
+          };
+        }
+      } catch {
+        dump = {state: priorState, rr: [], acts: []};
+      }
+
+      // Drop the live session before persisting so a second stop cannot re-drain.
+      discard(bucket);
+
+      let recipe = null;
+      if (typeof finishSession === 'function' && (dump.acts.length > 0 || dump.rr.length > 0)) {
+        try {
+          recipe = await finishSession(dump);
+        } catch {
+          recipe = {stored: false, reason: 'persist-failed'};
+        }
+      }
+      return {
+        state: STATES.NEEDS_CONSENT,
+        capturing: false,
+        ...(recipe ? {recipe} : {}),
+      };
+    })().finally(() => {
+      if (stoppingByKey.get(key) === stopping) stoppingByKey.delete(key);
+    });
+
+    stoppingByKey.set(key, stopping);
+    bucket.stopping = stopping;
+    return stopping;
+  }
+
   function control(bucket, action, tabId) {
     if (action === 'accept' && bucket.session.state === STATES.NEEDS_CONSENT) {
       if (bucket.opening) return bucket.opening;
@@ -130,8 +196,7 @@ export function createWatchWorker({
       bucket.session.acceptConsent();
     }
     else if (action === 'stop') {
-      expire(bucket);
-      return {state: STATES.NEEDS_CONSENT, capturing: false};
+      return stopAndMaybePersist(bucket, tabId);
     }
     else if (action === 'pause') bucket.session.pause();
     else if (action === 'resume') bucket.session.resume();

@@ -11,6 +11,7 @@ import {
   headerIndexMap,
   cellByHeaders,
 } from './sections.mjs';
+import {UNREADABLE_REASON} from './types.mjs';
 import {
   MED_HEADERS,
   DOSE_HEADERS,
@@ -74,6 +75,15 @@ function baseSection(doc, key, pin) {
   return {state: 'found', root, listUpdatedAt: readListUpdatedAt(root)};
 }
 
+function unreadableSection(listUpdatedAt = null) {
+  return {
+    state: 'unreadable',
+    items: [],
+    listUpdatedAt,
+    reason: UNREADABLE_REASON.UNRECOGNISED_HEADERS,
+  };
+}
+
 function readMeds(doc, pin) {
   const base = baseSection(doc, 'meds', pin);
   if (base.state !== 'found') {
@@ -81,11 +91,14 @@ function readMeds(doc, pin) {
       ? {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null}
       : {state: base.state};
   }
-  const items = parseMedTable(base.root);
-  if (items.length === 0) {
+  const parsed = parseMedTable(base.root);
+  if (parsed.unreadable) {
+    return unreadableSection(base.listUpdatedAt ?? null);
+  }
+  if (parsed.items.length === 0) {
     return {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null};
   }
-  return {state: 'found', items, listUpdatedAt: base.listUpdatedAt ?? null};
+  return {state: 'found', items: parsed.items, listUpdatedAt: base.listUpdatedAt ?? null};
 }
 
 function readAllergies(doc, pin) {
@@ -95,11 +108,14 @@ function readAllergies(doc, pin) {
       ? {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null}
       : {state: base.state};
   }
-  const items = parseAllergyTable(base.root);
-  if (items.length === 0) {
+  const parsed = parseAllergyTable(base.root);
+  if (parsed.unreadable) {
+    return unreadableSection(base.listUpdatedAt ?? null);
+  }
+  if (parsed.items.length === 0) {
     return {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null};
   }
-  return {state: 'found', items, listUpdatedAt: base.listUpdatedAt ?? null};
+  return {state: 'found', items: parsed.items, listUpdatedAt: base.listUpdatedAt ?? null};
 }
 
 function readProblems(doc, pin) {
@@ -109,11 +125,14 @@ function readProblems(doc, pin) {
       ? {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null}
       : {state: base.state};
   }
-  const items = parseProblemTable(base.root);
-  if (items.length === 0) {
+  const parsed = parseProblemTable(base.root);
+  if (parsed.unreadable) {
+    return unreadableSection(base.listUpdatedAt ?? null);
+  }
+  if (parsed.items.length === 0) {
     return {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null};
   }
-  return {state: 'found', items, listUpdatedAt: base.listUpdatedAt ?? null};
+  return {state: 'found', items: parsed.items, listUpdatedAt: base.listUpdatedAt ?? null};
 }
 
 function readLastNote(doc, pin) {
@@ -137,16 +156,46 @@ function readVitals(doc, pin) {
       ? {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null}
       : {state: base.state};
   }
-  const items = parseVitalsTable(base.root);
-  if (items.length === 0) {
+  const parsed = parseVitalsTable(base.root);
+  if (parsed.unreadable) {
+    return unreadableSection(base.listUpdatedAt ?? null);
+  }
+  if (parsed.items.length === 0) {
     return {state: 'empty', items: [], listUpdatedAt: base.listUpdatedAt ?? null};
   }
-  return {state: 'found', items, listUpdatedAt: base.listUpdatedAt ?? null};
+  return {state: 'found', items: parsed.items, listUpdatedAt: base.listUpdatedAt ?? null};
+}
+
+/**
+ * Header map has entries but none match the required column vocabulary.
+ * Data rows would all be skipped — surface as unreadable, never empty.
+ */
+function headerMapMissesRequired(headerMap, ...candidateSets) {
+  if (!headerMap || headerMap.size === 0) return false;
+  return candidateSets.every((candidates) => !headerMapMatches(headerMap, candidates));
+}
+
+function headerMapMatches(headerMap, candidates) {
+  for (const candidate of candidates) {
+    for (const label of headerMap.keys()) {
+      if (label === candidate || label.includes(candidate)) return true;
+    }
+  }
+  return false;
+}
+
+function countDataRows(rows) {
+  let n = 0;
+  for (const row of rows) {
+    if (rowIsHeader(row)) continue;
+    if (rowCells(row).length) n += 1;
+  }
+  return n;
 }
 
 function parseMedTable(root) {
   const table = root.querySelector?.('table');
-  if (!table) return parseMedList(root);
+  if (!table) return {items: parseMedList(root), unreadable: false};
   const rows = tableRows(table);
   const headerRow = rows.find(rowIsHeader) || null;
   const headerMap = headerIndexMap(headerRow);
@@ -165,7 +214,15 @@ function parseMedTable(root) {
       status: cellFromHeadersOrPositional(cells, headerMap, STATUS_HEADERS, 4),
     });
   }
-  return items;
+  if (
+    items.length === 0
+    && headerMap.size > 0
+    && countDataRows(rows) > 0
+    && headerMapMissesRequired(headerMap, MED_HEADERS)
+  ) {
+    return {items: [], unreadable: true};
+  }
+  return {items, unreadable: false};
 }
 
 function parseMedList(root) {
@@ -181,9 +238,12 @@ function parseMedList(root) {
 function parseAllergyTable(root) {
   const table = root.querySelector?.('table');
   if (!table) {
-    return [...(root.querySelectorAll?.('li') || [])]
-      .map((li) => ({substance: cellText(li), reaction: null}))
-      .filter((item) => item.substance);
+    return {
+      items: [...(root.querySelectorAll?.('li') || [])]
+        .map((li) => ({substance: cellText(li), reaction: null}))
+        .filter((item) => item.substance),
+      unreadable: false,
+    };
   }
   const rows = tableRows(table);
   const headerRow = rows.find(rowIsHeader) || null;
@@ -200,15 +260,26 @@ function parseAllergyTable(root) {
       reaction: cellFromHeadersOrPositional(cells, headerMap, REACTION_HEADERS, 1),
     });
   }
-  return items;
+  if (
+    items.length === 0
+    && headerMap.size > 0
+    && countDataRows(rows) > 0
+    && headerMapMissesRequired(headerMap, SUBSTANCE_HEADERS)
+  ) {
+    return {items: [], unreadable: true};
+  }
+  return {items, unreadable: false};
 }
 
 function parseProblemTable(root) {
   const table = root.querySelector?.('table');
   if (!table) {
-    return [...(root.querySelectorAll?.('li') || [])]
-      .map((li) => ({name: cellText(li), status: null}))
-      .filter((item) => item.name);
+    return {
+      items: [...(root.querySelectorAll?.('li') || [])]
+        .map((li) => ({name: cellText(li), status: null}))
+        .filter((item) => item.name),
+      unreadable: false,
+    };
   }
   const rows = tableRows(table);
   const headerRow = rows.find(rowIsHeader) || null;
@@ -225,7 +296,15 @@ function parseProblemTable(root) {
       status: cellFromHeadersOrPositional(cells, headerMap, STATUS_HEADERS, 1),
     });
   }
-  return items;
+  if (
+    items.length === 0
+    && headerMap.size > 0
+    && countDataRows(rows) > 0
+    && headerMapMissesRequired(headerMap, PROBLEM_HEADERS)
+  ) {
+    return {items: [], unreadable: true};
+  }
+  return {items, unreadable: false};
 }
 
 function firstMatch(root, selectors) {
@@ -273,7 +352,7 @@ function parseLastNote(root) {
 
 function parseVitalsTable(root) {
   const table = root.querySelector?.('table');
-  if (!table) return [];
+  if (!table) return {items: [], unreadable: false};
   const rows = tableRows(table);
   const headerRow = rows.find(rowIsHeader) || null;
   const headerMap = headerIndexMap(headerRow);
@@ -292,7 +371,18 @@ function parseVitalsTable(root) {
       date: cellFromHeadersOrPositional(cells, headerMap, VITAL_DATE_HEADERS, 3),
     });
   }
-  return items;
+  if (
+    items.length === 0
+    && headerMap.size > 0
+    && countDataRows(rows) > 0
+    && (
+      !headerMapMatches(headerMap, VITAL_KIND_HEADERS)
+      || !headerMapMatches(headerMap, VITAL_VALUE_HEADERS)
+    )
+  ) {
+    return {items: [], unreadable: true};
+  }
+  return {items, unreadable: false};
 }
 
 /**
