@@ -47,6 +47,15 @@ export function createElement(tag, attrs = {}, children = []) {
       if (name === 'class') this.className = value;
       if (name === 'value') this.value = value;
       if (name === 'type') this.type = value;
+      // Keep .hidden / .disabled in sync without recursive setters.
+      if (name === 'hidden') this._hiddenFlag = true;
+      if (name === 'disabled') this.disabled = true;
+    },
+    removeAttribute(name) {
+      delete this.attributes[name];
+      if (name === 'hidden') this._hiddenFlag = false;
+      if (name === 'disabled') this.disabled = false;
+      if (name === 'id') this.id = undefined;
     },
     closest(selector) {
       let current = this;
@@ -91,6 +100,19 @@ export function createElement(tag, attrs = {}, children = []) {
     node.className = attrs.class || attrs.className;
     node.attributes.class = node.className;
   }
+  if (attrs.hidden != null && attrs.hidden !== false) node._hiddenFlag = true;
+  if (attrs.disabled != null && attrs.disabled !== false) node.disabled = true;
+
+  Object.defineProperty(node, 'hidden', {
+    configurable: true,
+    enumerable: true,
+    get() { return Boolean(this._hiddenFlag) || this.hasAttribute('hidden'); },
+    set(value) {
+      this._hiddenFlag = Boolean(value);
+      if (value) this.attributes.hidden = '';
+      else delete this.attributes.hidden;
+    },
+  });
 
   for (const child of children) {
     appendChild(node, child);
