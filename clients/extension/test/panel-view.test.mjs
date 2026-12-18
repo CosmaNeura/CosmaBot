@@ -53,7 +53,6 @@ function fakePanelDoc({
       removeAttribute(name) { delete this.attributes[name]; }},
     'pill-account': {textContent: '', attributes: {}, setAttribute(name, value) { this.attributes[name] = value; }},
     'pill-box': {textContent: '', attributes: {}, setAttribute(name, value) { this.attributes[name] = value; }},
-    'pill-watch': {textContent: '', attributes: {}, setAttribute(name, value) { this.attributes[name] = value; }},
     'error-card': {hidden: true, attributes: {}, setAttribute(name, value) { this.attributes[name] = value; },
       removeAttribute(name) { delete this.attributes[name]; }},
     'error-card-title': {textContent: ''},
@@ -143,25 +142,47 @@ test('loading state shows Working…, clears prep, disables copy, hides error ca
   assert.equal(doc._nodes.signin.hidden, true);
 });
 
-test('status header pills update for connected, sign_in_required, box_unavailable, and watchState', () => {
+test('status header pills update for connected, sign_in_required, and box_unavailable', () => {
   const doc = fakePanelDoc();
 
-  renderResult(doc, {state: 'connected', result: {stub_prep: 'Invented stub prep'}, watchState: 'recording'});
+  renderResult(doc, {state: 'connected', result: {stub_prep: 'Invented stub prep'}});
   assert.equal(doc._nodes['pill-account'].textContent, '✓ Account: signed in');
   assert.equal(doc._nodes['pill-box'].textContent, '✓ Box: local');
-  assert.equal(doc._nodes['pill-watch'].textContent, '● Recording');
   assert.equal(doc._nodes.signin.hidden, true);
   assert.equal(doc._nodes['error-card'].hidden, true);
 
-  renderResult(doc, {state: 'sign_in_required', watchState: 'paused'});
+  renderResult(doc, {state: 'sign_in_required'});
   assert.equal(doc._nodes['pill-account'].textContent, '○ Account: signed out');
   assert.equal(doc._nodes['pill-box'].textContent, '✓ Box: local');
-  assert.equal(doc._nodes['pill-watch'].textContent, '❚❚ Paused');
   assert.equal(doc._nodes.signin.hidden, false);
 
   renderResult(doc, {state: 'box_unavailable'});
+  assert.equal(doc._nodes['pill-account'].textContent, '? Account: not confirmed');
   assert.equal(doc._nodes['pill-box'].textContent, '✕ Box: unavailable');
-  assert.equal(doc._nodes['pill-watch'].textContent, '○ Not watching');
+  assert.equal(doc._nodes.signin.hidden, true);
+});
+
+test('missing or unknown state normalises to request_refused; box_unavailable hides sign-in', () => {
+  const doc = fakePanelDoc();
+  const refused = ERROR_STATES.request_refused;
+
+  for (const response of [{}, {state: undefined}, {state: 'totally_unknown'}]) {
+    renderResult(doc, response);
+    assert.equal(doc._nodes.status.textContent, labels.request_refused);
+    assert.equal(doc._nodes['error-card'].hidden, false);
+    assert.equal(doc._nodes['error-card-title'].textContent, refused.title);
+    assert.equal(doc._nodes['error-card-cause'].textContent, refused.cause);
+    assert.equal(doc._nodes['error-card-action'].textContent, refused.actionLabel);
+    assert.equal(doc._nodes['error-card-action'].getAttribute('data-action-type'), refused.actionType);
+    assert.equal(doc._nodes['pill-account'].textContent, '? Account: not confirmed');
+    assert.equal(doc._nodes['pill-box'].textContent, '✓ Box: local');
+    assert.equal(doc._nodes.signin.hidden, true);
+  }
+
+  renderResult(doc, {state: 'box_unavailable'});
+  assert.equal(doc._nodes.signin.hidden, true);
+  assert.equal(doc._nodes['pill-account'].textContent, '? Account: not confirmed');
+  assert.equal(doc._nodes['error-card'].hidden, false);
 });
 
 test('actionable error cards render for every error state and stay hidden on connected/loading', () => {

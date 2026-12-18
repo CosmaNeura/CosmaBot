@@ -68,11 +68,17 @@ export const ERROR_STATES = Object.freeze({
   }),
 });
 
-const WATCH_LABELS = Object.freeze({
-  recording: {text: '● Recording', tone: 'recording'},
-  paused: {text: '❚❚ Paused', tone: 'paused'},
-  not_watching: {text: '○ Not watching', tone: 'idle'},
-});
+const KNOWN_STATES = new Set([
+  'loading',
+  'connected',
+  'sign_in_required',
+  'sign_in_unavailable',
+  'sign_in_step_required',
+  'screen_not_recognised',
+  'request_refused',
+  'box_unavailable',
+  'custody_unavailable',
+]);
 
 const TAB_ORDER = Object.freeze(['today', 'recipes', 'verify']);
 
@@ -97,8 +103,8 @@ function accountPillFor(state) {
   if (state === 'loading') return {text: '… Account: checking', tone: 'checking'};
   if (state === 'connected') return {text: '✓ Account: signed in', tone: 'ok'};
   if (SIGN_IN_STATES.has(state)) return {text: '○ Account: signed out', tone: 'idle'};
-  if (state === 'box_unavailable') return {text: '○ Account: signed out', tone: 'idle'};
-  return {text: '✓ Account: signed in', tone: 'ok'};
+  // box_unavailable, request_refused, screen_not_recognised, custody_unavailable, unknown
+  return {text: '? Account: not confirmed', tone: 'idle'};
 }
 
 function boxPillFor(state) {
@@ -111,30 +117,22 @@ function boxPillFor(state) {
   return {text: '… Box: checking', tone: 'checking'};
 }
 
-function watchPillFor(watchState) {
-  const key = String(watchState || 'not_watching').toLowerCase();
-  if (key === 'recording' || key === 'record') return WATCH_LABELS.recording;
-  if (key === 'paused' || key === 'pause') return WATCH_LABELS.paused;
-  return WATCH_LABELS.not_watching;
-}
-
-function updateStatusPills(document, response) {
-  const state = response?.state;
+function updateStatusPills(document, state) {
   const account = accountPillFor(state);
   const box = boxPillFor(state);
-  const watch = watchPillFor(response?.watchState);
   setPill(document.querySelector('#pill-account'), account.text, account.tone);
   setPill(document.querySelector('#pill-box'), box.text, box.tone);
-  setPill(document.querySelector('#pill-watch'), watch.text, watch.tone);
 }
 
 function updateSignInVisibility(document, state) {
   const form = document.querySelector('#signin');
   if (!form) return;
-  // Hide during loading/connected so signed-in requests never flash a login form.
-  if (state === 'connected' || state === 'loading') setHidden(form, true);
-  else if (SIGN_IN_STATES.has(state) || state === 'box_unavailable') setHidden(form, false);
-  else setHidden(form, true);
+  // Show the form only for explicit signed-out states.
+  setHidden(form, !SIGN_IN_STATES.has(state));
+}
+
+function normalizeState(state) {
+  return KNOWN_STATES.has(state) ? state : 'request_refused';
 }
 
 function renderErrorCard(document, state) {
@@ -176,12 +174,12 @@ function renderErrorCard(document, state) {
  * owned exclusively by renderRecipes so connect and recipes-status can race.
  */
 export function renderResult(document, response) {
-  const state = response?.state;
-  const statusText = labels[state] ?? labels.request_refused;
+  const state = normalizeState(response?.state);
+  const statusText = labels[state];
   const statusEl = document.querySelector('#status');
   if (statusEl) statusEl.textContent = statusText;
 
-  const prep = state === 'connected' && typeof response.result?.stub_prep === 'string'
+  const prep = state === 'connected' && typeof response?.result?.stub_prep === 'string'
     ? response.result.stub_prep
     : '';
   const prepEl = document.querySelector('#prep');
@@ -189,7 +187,7 @@ export function renderResult(document, response) {
   const copyEl = document.querySelector('#copy');
   if (copyEl) copyEl.disabled = !prep;
 
-  updateStatusPills(document, response);
+  updateStatusPills(document, state);
   updateSignInVisibility(document, state);
   renderErrorCard(document, state);
 }

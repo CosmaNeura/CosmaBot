@@ -117,24 +117,10 @@ h1 {
   border-color: #b6d4fe;
 }
 
-.pill[data-tone="idle"],
-.pill[data-tone="recording"],
-.pill[data-tone="paused"] {
+.pill[data-tone="idle"] {
   background: var(--idle-bg);
   color: var(--idle-ink);
   border-color: #cbd5e1;
-}
-
-.pill[data-tone="recording"] {
-  background: #fee2e2;
-  color: #991b1b;
-  border-color: #fecaca;
-}
-
-.pill[data-tone="paused"] {
-  background: #fef3c7;
-  color: #78350f;
-  border-color: #fde68a;
 }
 
 .guard-chip {
