@@ -259,8 +259,20 @@ def test_actual_postgres_lock_is_bounded_before_any_core_phase(record_case, monk
 
 
 def test_late_pool_acquisition_closes_in_worker_without_core_dispatch(record_case, monkeypatch):
+    """Exhausted pool checkout outlives the record deadline; worker must still close.
+
+    CaptureBoundary returns 504 when DEADLINE_SECONDS expires without joining the
+    private worker. Observing close requires SessionLocal to already be blocked on
+    the exhausted pool before that deadline. Under a full backend-4 collection
+    (about 3k items on this branch vs about 2.7k on main), anyio threadpool
+    scheduling can exceed 50ms. If the sync worker starts after cancel,
+    ``budget.check()`` in ``run_in_threadpool`` raises before SessionLocal and
+    ``worker_settled`` never fires — the deterministic CI hole on #461. Keep the
+    deadline above that scheduling latency and well below ``pool_timeout`` so the
+    late-pool path remains the path under test.
+    """
     f = record_case
-    monkeypatch.setattr(core_record_routes, "DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(core_record_routes, "DEADLINE_SECONDS", 0.25)
     owned = create_engine(f.engine.url, pool_size=1, max_overflow=0, pool_timeout=1)
     held = owned.connect()
     f.record_engine = owned
@@ -272,6 +284,44 @@ def test_late_pool_acquisition_closes_in_worker_without_core_dispatch(record_cas
         assert f.port.calls == []
     finally:
         held.close()
+        assert f.worker_sessions, "worker must open SessionLocal before the record deadline"
         assert f.worker_settled.wait(2)
         owned.dispose()
+    assert f.port.calls == []
+
+
+def test_record_deadline_before_threadpool_start_opens_no_session(record_case, monkeypatch):
+    """Regression for the #461 hole: cancel before SessionLocal => no settle event.
+
+    Injects an anyio threadpool delay past a 50ms deadline so the sync worker
+    starts after cancel. ``run_in_threadpool`` then refuses before SessionLocal;
+    Core must stay untouched and worker_sessions must stay empty.
+    """
+    import time
+
+    from cosmas_os.application import capture_deadline as cd
+
+    f = record_case
+    monkeypatch.setattr(core_record_routes, "DEADLINE_SECONDS", 0.05)
+    original = cd._threadpool
+
+    async def delayed(function, *args, **kwargs):
+        time.sleep(0.08)
+        return await original(function, *args, **kwargs)
+
+    monkeypatch.setattr(cd, "_threadpool", delayed)
+    owned = create_engine(f.engine.url, pool_size=1, max_overflow=0, pool_timeout=1)
+    held = owned.connect()
+    f.record_engine = owned
+    try:
+        result = read(f)
+        assert result.status_code == 504
+        assert f.port.calls == []
+    finally:
+        held.close()
+        settled = f.worker_settled.wait(0.5)
+        sessions = list(f.worker_sessions)
+        owned.dispose()
+    assert sessions == []
+    assert settled is False
     assert f.port.calls == []
