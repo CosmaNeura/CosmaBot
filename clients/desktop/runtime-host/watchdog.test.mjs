@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   createMacModelMemoryReader,
   createMemoryWatchdog,
+  matchesModelProcess,
   parseMacSwapUsedBytes,
   parseMemorySizeToBytes,
+  parseProcessTable,
   readMacModelMemory,
+  readModelProcessGroupRssBytes,
   readProcessRssBytes,
   resolveLocalModelPid,
   WatchdogError,
@@ -13,6 +16,11 @@ import {
 import {createRuntimeHost} from './host.mjs';
 import {PROTOCOL_VERSION} from './constants.mjs';
 import {createStubModelProvider} from './providers/stub.mjs';
+
+/** Realistic macOS `ps -axo pid=,ppid=,rss=,args=` lines (KiB RSS). */
+function psFixture(lines) {
+  return `${lines.join('\n')}\n`;
+}
 
 test('watchdog aborts when simulated swap growth exceeds the injectable limit', async () => {
   let samples = 0;
@@ -232,7 +240,7 @@ test('readProcessRssBytes converts ps KiB output for the model pid', async () =>
   assert.deepEqual(calls[0], {command: '/bin/ps', args: ['-o', 'rss=', '-p', '4242']});
 });
 
-test('readProcessRssBytes fails closed on missing pid or empty ps output', async () => {
+test('readProcessRssBytes fails closed on missing pid or empty or non-digit ps output', async () => {
   await assert.rejects(
     () => readProcessRssBytes(0),
     (error) => error instanceof WatchdogError && error.code === 'bad_snapshot',
@@ -242,6 +250,15 @@ test('readProcessRssBytes fails closed on missing pid or empty ps output', async
       readProcessRssBytes(99, {
         async runFile() {
           return {stdout: '   \n'};
+        },
+      }),
+    (error) => error instanceof WatchdogError && error.code === 'bad_snapshot',
+  );
+  await assert.rejects(
+    () =>
+      readProcessRssBytes(99, {
+        async runFile() {
+          return {stdout: '12.5\n'};
         },
       }),
     (error) => error instanceof WatchdogError && error.code === 'bad_snapshot',
@@ -262,7 +279,7 @@ test('readProcessRssBytes fails closed on missing pid or empty ps output', async
   );
 });
 
-test('resolveLocalModelPid prefers an explicit model pid and process-table match', async () => {
+test('resolveLocalModelPid prefers an explicit model pid and highest-RSS match', async () => {
   assert.equal(await resolveLocalModelPid({modelPid: 777}), 777);
   await assert.rejects(
     () => resolveLocalModelPid({modelPid: -1}),
@@ -271,31 +288,192 @@ test('resolveLocalModelPid prefers an explicit model pid and process-table match
 
   const pid = await resolveLocalModelPid({
     processNames: ['ollama'],
-    async runFile() {
-      return {
-        stdout: [
-          '  111 WindowServer',
-          '  222 ollama',
-          '  333 Chrome',
-        ].join('\n'),
-      };
-    },
+    processTable: parseProcessTable(
+      psFixture([
+        '  111     1    10 /System/Library/PrivateFrameworks/WindowServer',
+        '  222     1    40 /usr/local/bin/ollama serve',
+        '  333   222  9000 /usr/local/bin/ollama runner',
+        '  444     1   500 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      ]),
+    ),
   });
-  assert.equal(pid, 222);
+  // Prefer the runner (highest RSS), not the first serve/menu-bar hit.
+  assert.equal(pid, 333);
 
   await assert.rejects(
     () =>
       resolveLocalModelPid({
         processNames: ['ollama'],
-        async runFile() {
-          return {stdout: '111 WindowServer\n'};
-        },
+        processTable: parseProcessTable(
+          psFixture(['  111     1    10 /System/Library/PrivateFrameworks/WindowServer']),
+        ),
       }),
     (error) => {
       assert.equal(error.code, 'bad_snapshot');
       assert.match(error.message, /model process pid unavailable/);
       return true;
     },
+  );
+});
+
+test('parseProcessTable keeps paths with spaces and rejects non-digit rss', () => {
+  const rows = parseProcessTable(
+    psFixture([
+      ' 1001     1    40 /Applications/Ollama Helper.app/Contents/MacOS/Ollama',
+      ' 1002  1001   120 /usr/local/bin/ollama serve',
+    ]),
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].pid, 1001);
+  assert.equal(rows[0].args, '/Applications/Ollama Helper.app/Contents/MacOS/Ollama');
+  assert.equal(rows[0].rssBytes, 40 * 1024);
+  assert.throws(
+    () => parseProcessTable(' 1001     1  12.5 /bin/ollama\n'),
+    (error) => error instanceof WatchdogError && error.code === 'bad_snapshot',
+  );
+});
+
+test('matchesModelProcess matches mlx_lm in args and exact ollama basename only', () => {
+  assert.equal(
+    matchesModelProcess(
+      {args: '/opt/homebrew/bin/python3 -m mlx_lm.server --host 127.0.0.1'},
+      ['mlx_lm', 'ollama'],
+    ),
+    true,
+  );
+  assert.equal(
+    matchesModelProcess({args: '/usr/local/bin/ollama serve'}, ['ollama']),
+    true,
+  );
+  assert.equal(
+    matchesModelProcess({args: '/usr/bin/python3 /tmp/notes-about-ollama.py'}, ['ollama']),
+    false,
+  );
+  assert.equal(
+    matchesModelProcess({args: '/usr/bin/python3 /tmp/not_mlx_lm_tool.py'}, ['mlx_lm']),
+    false,
+  );
+});
+
+test('ollama multi-process fixture sums menu-bar serve and runner RSS with spaced paths', async () => {
+  const table = parseProcessTable(
+    psFixture([
+      ' 1001     1    40 /Applications/Ollama Helper.app/Contents/MacOS/Ollama',
+      ' 1002  1001   120 /usr/local/bin/ollama serve',
+      ' 1003  1002 9000000 /usr/local/bin/ollama runner --model synthetic-e4b',
+      ' 2000     1  5000 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      ' 2001  2000  8000 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/chrome_crashpad_handler',
+    ]),
+  );
+  const rssBytes = await readModelProcessGroupRssBytes({
+    processNames: ['ollama'],
+    processTable: table,
+  });
+  // Mutation kill: returning only the first ollama (40) or serve (120) misses the runner.
+  assert.equal(rssBytes, (40 + 120 + 9_000_000) * 1024);
+  assert.notEqual(rssBytes, 40 * 1024);
+  assert.notEqual(rssBytes, 120 * 1024);
+
+  const reader = createMacModelMemoryReader({
+    platform: 'darwin',
+    processNames: ['ollama'],
+    async readModelRss() {
+      return readModelProcessGroupRssBytes({processNames: ['ollama'], processTable: table});
+    },
+    async readSwapUsed() {
+      return 10;
+    },
+  });
+  const snapshot = await reader();
+  assert.equal(snapshot.rssBytes, (40 + 120 + 9_000_000) * 1024);
+
+  const over = createMemoryWatchdog({
+    maxRssBytes: (40 + 120 + 8_000_000) * 1024,
+    maxSwapGrowthBytes: 1_000,
+    readMemory: async () => snapshot,
+  });
+  assert.throws(
+    () => over.evaluate(snapshot, snapshot),
+    (error) => error instanceof WatchdogError && error.code === 'rss_limit',
+  );
+});
+
+test('python mlx_lm process is matched via args and RSS is enforced', async () => {
+  const table = parseProcessTable(
+    psFixture([
+      ' 3000     1   200 /bin/zsh',
+      ' 3001  3000 850000 /opt/homebrew/bin/python3 -m mlx_lm.server --model /Models/Med Gemma E4B',
+      ' 3002     1  1000 /usr/bin/python3 /tmp/unrelated_server.py',
+    ]),
+  );
+  assert.equal(
+    matchesModelProcess(table.find((row) => row.pid === 3001), ['mlx_lm', 'mlx-lm']),
+    true,
+  );
+  const rssBytes = await readModelProcessGroupRssBytes({
+    processNames: ['mlx_lm', 'mlx-lm'],
+    processTable: table,
+  });
+  assert.equal(rssBytes, 850_000 * 1024);
+
+  const snapshot = {
+    rssBytes,
+    swapUsedBytes: 0,
+  };
+  const under = createMemoryWatchdog({
+    maxRssBytes: 900_000 * 1024,
+    maxSwapGrowthBytes: 1_000,
+    readMemory: async () => snapshot,
+  });
+  assert.doesNotThrow(() => under.evaluate(snapshot, snapshot));
+
+  const over = createMemoryWatchdog({
+    maxRssBytes: 800_000 * 1024,
+    maxSwapGrowthBytes: 1_000,
+    readMemory: async () => snapshot,
+  });
+  assert.throws(
+    () => over.evaluate(snapshot, snapshot),
+    (error) => error instanceof WatchdogError && error.code === 'rss_limit',
+  );
+});
+
+test('explicit modelPid sums that process and its descendant children only', async () => {
+  const table = parseProcessTable(
+    psFixture([
+      ' 4001     1   100 /opt/local-runtime/bin/model-parent',
+      ' 4002  4001  5000 /opt/local-runtime/bin/model-child-a',
+      ' 4003  4001  7000 /opt/local-runtime/bin/model-child-b',
+      ' 4004  4002  3000 /opt/local-runtime/bin/model-grandchild',
+      ' 4999     1 99999 /usr/local/bin/ollama runner',
+    ]),
+  );
+  const rssBytes = await readModelProcessGroupRssBytes({
+    modelPid: 4001,
+    processTable: table,
+  });
+  // Includes parent + children + grandchild; excludes unrelated ollama runner.
+  assert.equal(rssBytes, (100 + 5000 + 7000 + 3000) * 1024);
+  assert.notEqual(rssBytes, (100 + 5000 + 7000 + 3000 + 99_999) * 1024);
+
+  await assert.rejects(
+    () =>
+      readModelProcessGroupRssBytes({
+        modelPid: 404,
+        processTable: table,
+      }),
+    (error) => error instanceof WatchdogError && error.code === 'bad_snapshot',
+  );
+
+  const snapshot = {rssBytes, swapUsedBytes: 0};
+  const over = createMemoryWatchdog({
+    maxRssBytes: 10_000 * 1024,
+    maxSwapGrowthBytes: 1_000,
+    readMemory: async () => snapshot,
+  });
+  assert.throws(
+    () => over.evaluate(snapshot, snapshot),
+    (error) => error instanceof WatchdogError && error.code === 'rss_limit',
   );
 });
 
