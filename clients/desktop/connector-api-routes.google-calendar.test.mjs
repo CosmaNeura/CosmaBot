@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {createServer, request as httpRequest} from 'node:http';
 import test from 'node:test';
 import {connectorApiRoute, CONNECTOR_HEADERS} from './connector-api-routes.mjs';
+import {fetchLocalAuthenticatedWorkspace} from './local-auth-http.mjs';
 import {permittedAuthenticatedApiPath, proxyAuthenticatedWorkspaceRequest as proxy} from './workspace-auth-proxy.mjs';
 
 const id = '00000000-0000-4000-8000-000000000001';
@@ -155,4 +158,127 @@ test('calendar 50-second budget fences a late credential and forbids later dispa
   await tick(); t.mock.timers.tick(50000);
   assert.equal((await pending).status, 504); release('invented.local.token'); await tick();
   assert.equal(calls, 0);
+});
+
+const refused = '{"detail":"Desktop workspace request unavailable"}';
+function countedChunks(chunkSize, count) {
+  let index = 0, pulled = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (index >= count) { controller.close(); return; }
+      index += 1;
+      pulled += chunkSize;
+      controller.enqueue(new Uint8Array(chunkSize));
+    },
+  }, {highWaterMark: 1});
+  return {body, pulled: () => pulled};
+}
+function localTransport(port) {
+  return (url, options) => fetchLocalAuthenticatedWorkspace(url, options, (address, callback) => {
+    assert.equal(address.host, '127.0.0.1');
+    assert.equal(address.port, 8046);
+    return httpRequest({...address, port}, callback);
+  });
+}
+async function throughUpstream(reply, path) {
+  const server = createServer((incoming, outgoing) => reply(incoming, outgoing));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  try {
+    const result = await proxy(request(path), auth(), localTransport(port));
+    return {status: result.status, text: await result.text()};
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('google calendar posts over 4096 bytes never reach the session bearer', async () => {
+  const payload = '"' + 'a'.repeat(8192) + '"';
+  assert.equal(Buffer.byteLength(payload), 8194);
+  for (const path of paths) {
+    const session = auth();
+    let calls = 0, forwarded = 0, bearer = false;
+    const result = await proxy(request(path, {body: payload}), session, async (_url, options) => {
+      calls++;
+      forwarded = options.body?.byteLength ?? -1;
+      bearer = typeof options.headers.Authorization === 'string' && options.headers.Authorization.startsWith('Bearer ');
+      return response('{"ok":true}');
+    });
+    assert.equal(result.status, 503);
+    assert.equal(await result.text(), refused);
+    assert.equal(calls, 0, `dispatched ${forwarded} bytes bearer=${bearer}`);
+    assert.equal(session.counts().tokens, 0);
+    // One extra queued chunk can be pulled before cancellation. The rest must not be read.
+    const counted = countedChunks(1024, 20);
+    let streamed = 0;
+    const limited = await proxy(request(path, {body: counted.body}), auth(), async () => { streamed++; return response(); });
+    assert.equal(limited.status, 503);
+    assert.equal(streamed, 0);
+    assert.ok(counted.pulled() > 4096 && counted.pulled() <= 4096 + 2048, String(counted.pulled()));
+  }
+});
+
+test('content-encoded google calendar responses stay a generic failure', async () => {
+  const marker = 'encoded-calendar-payload';
+  for (const path of paths) {
+    const result = await throughUpstream((_incoming, outgoing) => {
+      outgoing.writeHead(200, {'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Encoding': 'gzip'});
+      outgoing.end(marker);
+    }, path);
+    assert.equal(result.status, 502);
+    assert.equal(result.text, refused);
+    assert.equal(result.text.includes(marker), false);
+  }
+});
+
+test('google calendar error bodies above 2048 bytes stay a generic failure', async () => {
+  const marker = 'calendar-error-marker';
+  const payload = JSON.stringify(marker + 'e'.repeat(2900));
+  assert.ok(Buffer.byteLength(payload) > 2048 && Buffer.byteLength(payload) <= 4096);
+  for (const path of paths) {
+    const allowed = await proxy(request(path), auth(), async () => response(sized(2048), 422));
+    assert.equal(allowed.status, 422);
+    assert.equal(await allowed.text(), sized(2048));
+    const result = await throughUpstream((_incoming, outgoing) => {
+      outgoing.writeHead(422, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
+      outgoing.end(payload);
+    }, path);
+    assert.ok(result.status === 502 || result.status === 503, String(result.status));
+    assert.equal(result.text, refused);
+    assert.equal(result.text.includes(marker), false);
+  }
+});
+
+test('google calendar success bodies follow the summaries and review output caps', async () => {
+  const summary = await proxy(request(messagePath), auth(), async () => response(sized(131072)));
+  assert.equal(summary.status, 200);
+  assert.equal((await summary.arrayBuffer()).byteLength, 131072);
+  assert.equal((await proxy(request(messagePath), auth(), async () => response(sized(131073)))).status, 503);
+  const review = await proxy(request(reviewPath), auth(), async () => response(sized(131073)));
+  assert.equal(review.status, 200);
+  assert.equal((await review.arrayBuffer()).byteLength, 131073);
+});
+
+test('google calendar bearer read stays open through 30 seconds and fails closed at 50', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const path of paths) {
+    const session = auth();
+    let release, calls = 0, settled = false;
+    session.getToken = () => new Promise(resolve => { release = resolve; });
+    const pending = proxy(request(path), session, async () => { calls++; return response(); })
+      .then(result => { settled = true; return result; });
+    await tick();
+    t.mock.timers.tick(30000);
+    await tick();
+    assert.equal(settled, false);
+    t.mock.timers.tick(20000);
+    const result = await pending;
+    assert.equal(result.status, 504);
+    assert.equal(await result.text(), refused);
+    release('invented.local.token');
+    await tick();
+    assert.equal(calls, 0);
+  }
 });
