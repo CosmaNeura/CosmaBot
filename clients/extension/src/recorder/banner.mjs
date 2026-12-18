@@ -60,15 +60,26 @@ button:focus-visible {
 }
 `.trim();
 
-const CONSENT_SUMMARY = [
+const CONSENT_SHARED = [
   'Nothing is recorded until you accept.',
   'Captured: step kinds and field labels from this synthetic page session.',
   'Not captured: typed values, patient names, or screenshots.',
-  'Stored on this Mac only.',
-].join(' ');
+];
+
+const CONSENT_STORAGE = Object.freeze({
+  'mac-host': 'Stored on this Mac only.',
+  memory: 'Kept in memory only on this device.',
+});
+
+const CONSENT_STORAGE_DEFAULT = 'Stays on this device.';
 
 const CUSTODY_UNAVAILABLE =
   'Recording requires the local Mac capture host and an unlocked Keychain. Nothing was recorded.';
+
+function consentSummaryFor(storage) {
+  const last = CONSENT_STORAGE[storage] || CONSENT_STORAGE_DEFAULT;
+  return [...CONSENT_SHARED, last].join(' ');
+}
 
 const BUTTON_LABELS = Object.freeze({
   accept: {text: 'Accept recording', aria: 'Accept recording'},
@@ -164,7 +175,9 @@ function indicatorBadge(doc, state) {
  * Render the consent / pause banner in a closed shadow root.
  * Watch only — no fill or programmatic page actions.
  */
-export function mountWatchBanner(doc, {state, custodyUnavailable, onAccept, onPause, onResume, onStop}) {
+export function mountWatchBanner(doc, {
+  state, custodyUnavailable, storage, onAccept, onPause, onResume, onStop,
+}) {
   const {host, shadow} = ensureHost(doc);
   shadow.replaceChildren();
   injectBannerStyle(doc, shadow);
@@ -197,7 +210,8 @@ export function mountWatchBanner(doc, {state, custodyUnavailable, onAccept, onPa
 
   if (state === STATES.NEEDS_CONSENT) {
     if (custodyUnavailable) setStatus(CUSTODY_UNAVAILABLE);
-    else setStatus(CONSENT_SUMMARY);
+    else setStatus(consentSummaryFor(storage));
+
     const accept = button(doc, 'accept');
     accept.addEventListener('click', trustedClick(onAccept), true);
     actions.append(accept);
@@ -237,9 +251,10 @@ export function bannerStyleText() {
   return BANNER_STYLE;
 }
 
-export function consentSummaryText() {
-  return CONSENT_SUMMARY;
+export function consentSummaryText(storage) {
+  return consentSummaryFor(storage);
 }
+
 
 export function custodyUnavailableText() {
   return CUSTODY_UNAVAILABLE;

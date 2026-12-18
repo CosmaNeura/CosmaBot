@@ -79,18 +79,36 @@ test('indicator: PAUSED shows Paused with ❚❚ symbol', () => {
   assert.equal(indicator.style.background, '#fef3c7');
 });
 
-test('consent card: plain language, stored on this Mac, capture scope, no banned copy', () => {
-  const {api, shadow} = mount(STATES.NEEDS_CONSENT);
-  const text = api.statusText();
-  assert.match(text, /stored on this Mac/i);
-  assert.match(text, /step kinds and field labels/i);
-  assert.match(text, /typed values/i);
-  assert.match(text, /patient names/i);
-  assert.match(text, /screenshots/i);
-  assert.match(text, /Nothing is recorded until you accept/i);
-  assert.equal(BANNED.test(text), false);
+test('consent card: shared capture scope; storage sentence depends on mode', () => {
+  const shared = [
+    /Nothing is recorded until you accept/i,
+    /step kinds and field labels/i,
+    /typed values/i,
+    /patient names/i,
+    /screenshots/i,
+  ];
+
+  const mac = mount(STATES.NEEDS_CONSENT, {storage: 'mac-host'});
+  assert.match(mac.api.statusText(), /stored on this Mac/i);
+  for (const re of shared) assert.match(mac.api.statusText(), re);
+  assert.equal(BANNED.test(mac.api.statusText()), false);
+  assert.equal(BANNED.test(consentSummaryText('mac-host')), false);
+  assert.equal(statusEl(mac.shadow).textContent, mac.api.statusText());
+
+  const memory = mount(STATES.NEEDS_CONSENT, {storage: 'memory'});
+  assert.match(memory.api.statusText(), /memory only/i);
+  assert.equal(/Mac/i.test(memory.api.statusText()), false);
+  for (const re of shared) assert.match(memory.api.statusText(), re);
+  assert.equal(BANNED.test(memory.api.statusText()), false);
+  assert.equal(BANNED.test(consentSummaryText('memory')), false);
+
+  const unknown = mount(STATES.NEEDS_CONSENT);
+  assert.match(unknown.api.statusText(), /Stays on this device/i);
+  assert.equal(/Mac/i.test(unknown.api.statusText()), false);
+  for (const re of shared) assert.match(unknown.api.statusText(), re);
+  assert.equal(BANNED.test(unknown.api.statusText()), false);
   assert.equal(BANNED.test(consentSummaryText()), false);
-  assert.equal(statusEl(shadow).textContent, text);
+  assert.equal(BANNED.test(consentSummaryText('unknown')), false);
 });
 
 test('custodyUnavailable: clear local Keychain message and nothing recorded', () => {

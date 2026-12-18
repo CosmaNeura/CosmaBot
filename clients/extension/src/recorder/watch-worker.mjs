@@ -21,6 +21,15 @@ export function createWatchWorker({
 } = {}) {
   const buckets = new Map();
 
+  function storageMode() {
+    return requiresRawSession() ? 'mac-host' : 'memory';
+  }
+
+  function withStorage(result) {
+    if (result == null || typeof result !== 'object') return result;
+    return {...result, storage: storageMode()};
+  }
+
   function allowSender(sender) {
     if (!extensionId || sender?.id !== extensionId) return null;
     if (!sender?.tab?.id) return null;
@@ -133,29 +142,38 @@ export function createWatchWorker({
   function ingest(message, sender) {
     if (!message || message.watch !== true) return null;
     const allowed = allowSender(sender);
-    if (!allowed) return {state: 'request_refused'};
+    if (!allowed) return withStorage({state: 'request_refused'});
     const {tabId, origin} = allowed;
     const bucket = bucketFor(tabId, origin);
 
+    let result;
     if (message.t === 'watch-hello' || message.t === 'watch-state-request') {
-      return bucket.session.snapshot();
+      result = bucket.session.snapshot();
+    } else if (message.t === 'watch-control') {
+      if (sender.frameId !== 0) result = {state: 'request_refused'};
+      else result = control(bucket, message.action, tabId);
+    } else if (!bucket.session.capturing) {
+      result = {state: bucket.session.state, ignored: true};
+    } else if (message.t === 'rr' && Array.isArray(message.events)) {
+      if (bucket.raw) {
+        result = bucket.raw.append('rr', message.events).then(() => ({ok: true}));
+      } else {
+        for (const event of message.events) bucket.rr.push(event);
+        result = {ok: true};
+      }
+    } else if (message.t === 'act' && message.a) {
+      if (bucket.raw) {
+        result = bucket.raw.append('act', message.a).then(() => ({ok: true}));
+      } else {
+        bucket.acts.push(message.a);
+        result = {ok: true};
+      }
+    } else {
+      result = null;
     }
-    if (message.t === 'watch-control') {
-      if (sender.frameId !== 0) return {state: 'request_refused'};
-      return control(bucket, message.action, tabId);
-    }
-    if (!bucket.session.capturing) return {state: bucket.session.state, ignored: true};
-    if (message.t === 'rr' && Array.isArray(message.events)) {
-      if (bucket.raw) return bucket.raw.append('rr', message.events).then(() => ({ok: true}));
-      for (const event of message.events) bucket.rr.push(event);
-      return {ok: true};
-    }
-    if (message.t === 'act' && message.a) {
-      if (bucket.raw) return bucket.raw.append('act', message.a).then(() => ({ok: true}));
-      bucket.acts.push(message.a);
-      return {ok: true};
-    }
-    return null;
+
+    if (result && typeof result.then === 'function') return result.then(withStorage);
+    return withStorage(result);
   }
 
   function dump(tabId, origin) {
