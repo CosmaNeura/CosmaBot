@@ -1,7 +1,7 @@
 /**
- * Memory watchdog: abort a model job on RSS over limit or swap growth.
- * Snapshot reader and limits are injectable so tests can simulate swap growth
- * without touching real process memory.
+ * Memory watchdog: abort a model job on model-process RSS over limit or swap growth.
+ * Snapshot reader and limits are injectable so tests can simulate growth and
+ * process-table reads without touching real process memory.
  */
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -21,6 +21,19 @@ export class WatchdogError extends Error {
 /**
  * @typedef {{rssBytes: number, swapUsedBytes: number}} MemorySnapshot
  */
+
+const MEMORY_UNIT_MULTIPLIERS = Object.freeze({
+  B: 1,
+  K: 1024,
+  M: 1024 ** 2,
+  G: 1024 ** 3,
+  T: 1024 ** 4,
+});
+
+/** Default names matched when resolving the local model process on macOS. */
+export const DEFAULT_MODEL_PROCESS_NAMES = Object.freeze(['ollama', 'mlx_lm', 'mlx-lm']);
+
+const runFileDefault = promisify(execFile);
 
 /**
  * @param {{
@@ -169,14 +182,193 @@ export function defaultReadMemory() {
   }
 }
 
-const runFile = promisify(execFile);
+/**
+ * Parse a memory quantity such as `512M`, `1.5G`, `1024K`, `100B`, or `2T`.
+ * Accepts optional `i` / `iB` / `B` suffixes (e.g. `MiB`, `GB`).
+ * @param {string} text
+ * @returns {number} bytes
+ */
+export function parseMemorySizeToBytes(text) {
+  if (typeof text !== 'string') {
+    throw new WatchdogError('bad_snapshot', 'memory size must be a string');
+  }
+  const match = text.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*([BKMGT])(?:iB?|B)?$/i);
+  if (!match) {
+    throw new WatchdogError('bad_snapshot', `unable to parse memory size: ${text}`);
+  }
+  const value = Number(match[1]);
+  const unit = match[2].toUpperCase();
+  const multiplier = MEMORY_UNIT_MULTIPLIERS[unit];
+  if (!Number.isFinite(value) || value < 0 || multiplier === undefined) {
+    throw new WatchdogError('bad_snapshot', `unable to parse memory size: ${text}`);
+  }
+  return Math.round(value * multiplier);
+}
 
-/** Real provider jobs require a platform swap reading. macOS exposes system-wide
- * usage, so other processes can also trip this conservative bound. */
-export async function readMacModelMemory() {
-  if (process.platform !== 'darwin') throw new WatchdogError('bad_snapshot', 'platform reader required');
-  const {stdout} = await runFile('/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {timeout: 1000});
-  const match = stdout.match(/\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)M\b/);
-  if (!match) throw new WatchdogError('bad_snapshot', 'unable to read Mac swap');
-  return {rssBytes: process.memoryUsage().rss, swapUsedBytes: Math.round(Number(match[1]) * 1024 * 1024)};
+/**
+ * Parse the `used=` field from `sysctl -n vm.swapusage` with B/K/M/G/T units.
+ * @param {string} stdout
+ * @returns {number} bytes
+ */
+export function parseMacSwapUsedBytes(stdout) {
+  if (typeof stdout !== 'string') {
+    throw new WatchdogError('bad_snapshot', 'unable to read Mac swap');
+  }
+  const match = stdout.match(/\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([BKMGT])(?:iB?|B)?\b/i);
+  if (!match) {
+    throw new WatchdogError('bad_snapshot', 'unable to read Mac swap');
+  }
+  return parseMemorySizeToBytes(`${match[1]}${match[2]}`);
+}
+
+/**
+ * Read RSS for one PID from the process table (`ps -o rss=` reports KiB).
+ * @param {number} pid
+ * @param {{runFile?: typeof runFileDefault}} [options]
+ * @returns {Promise<number>} bytes
+ */
+export async function readProcessRssBytes(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new WatchdogError('bad_snapshot', 'model process pid unavailable');
+  }
+  const runFile = options.runFile ?? runFileDefault;
+  let stdout;
+  try {
+    ({stdout} = await runFile('/bin/ps', ['-o', 'rss=', '-p', String(pid)], {timeout: 1000}));
+  } catch (error) {
+    throw new WatchdogError(
+      'bad_snapshot',
+      `unable to read rss for pid ${pid}: ${error?.message ?? error}`,
+    );
+  }
+  const trimmed = String(stdout ?? '').trim();
+  const kib = Number(trimmed);
+  if (trimmed === '' || !Number.isFinite(kib) || kib < 0) {
+    throw new WatchdogError('bad_snapshot', `unable to read rss for pid ${pid}`);
+  }
+  return Math.round(kib * 1024);
+}
+
+/**
+ * Resolve the local model process PID from the process table.
+ * Prefers an explicit pid, then an injectable resolver list of process names.
+ * @param {{
+ *   modelPid?: number,
+ *   processNames?: readonly string[],
+ *   runFile?: typeof runFileDefault,
+ * }} [options]
+ * @returns {Promise<number>}
+ */
+export async function resolveLocalModelPid(options = {}) {
+  if (options.modelPid !== undefined) {
+    if (!Number.isInteger(options.modelPid) || options.modelPid <= 0) {
+      throw new WatchdogError('bad_snapshot', 'model process pid unavailable');
+    }
+    return options.modelPid;
+  }
+  const runFile = options.runFile ?? runFileDefault;
+  const processNames = options.processNames ?? DEFAULT_MODEL_PROCESS_NAMES;
+  let stdout;
+  try {
+    ({stdout} = await runFile('/bin/ps', ['-axo', 'pid=,comm='], {timeout: 1000}));
+  } catch (error) {
+    throw new WatchdogError(
+      'bad_snapshot',
+      `unable to resolve model process: ${error?.message ?? error}`,
+    );
+  }
+  const wanted = new Set(
+    [...processNames]
+      .map((name) => (typeof name === 'string' ? name.trim().toLowerCase() : ''))
+      .filter((name) => name.length > 0),
+  );
+  if (wanted.size === 0) {
+    throw new WatchdogError('bad_snapshot', 'model process pid unavailable');
+  }
+  for (const line of String(stdout ?? '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([0-9]+)\s+(\S+)/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = match[2].toLowerCase();
+    const base = command.split('/').pop() ?? command;
+    if (wanted.has(base) || [...wanted].some((name) => base.includes(name))) {
+      if (Number.isInteger(pid) && pid > 0) return pid;
+    }
+  }
+  throw new WatchdogError('bad_snapshot', 'model process pid unavailable');
+}
+
+/**
+ * Build a Mac model-memory snapshot reader.
+ * Measures the local model process RSS (not the Node host) plus system swap used.
+ * All OS readers are injectable for deterministic tests.
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   modelPid?: number,
+ *   processNames?: readonly string[],
+ *   resolveModelPid?: (opts: object) => number | Promise<number>,
+ *   readProcessRss?: (pid: number, opts?: object) => number | Promise<number>,
+ *   readSwapUsed?: (opts?: object) => number | Promise<number>,
+ *   runFile?: typeof runFileDefault,
+ * }} [options]
+ * @returns {() => Promise<MemorySnapshot>}
+ */
+export function createMacModelMemoryReader(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const runFile = options.runFile ?? runFileDefault;
+  const resolveModelPid = options.resolveModelPid ?? resolveLocalModelPid;
+  const readProcessRss = options.readProcessRss ?? readProcessRssBytes;
+  const readSwapUsed =
+    options.readSwapUsed ??
+    (async (deps = {}) => {
+      const exec = deps.runFile ?? runFile;
+      let stdout;
+      try {
+        ({stdout} = await exec('/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {timeout: 1000}));
+      } catch (error) {
+        throw new WatchdogError(
+          'bad_snapshot',
+          `unable to read Mac swap: ${error?.message ?? error}`,
+        );
+      }
+      return parseMacSwapUsedBytes(String(stdout ?? ''));
+    });
+
+  return async function readMacModelMemorySnapshot() {
+    if (platform !== 'darwin') {
+      throw new WatchdogError('bad_snapshot', 'platform reader required');
+    }
+    try {
+      const pid = await Promise.resolve(
+        resolveModelPid({
+          modelPid: options.modelPid,
+          processNames: options.processNames,
+          runFile,
+        }),
+      );
+      const rssBytes = await Promise.resolve(readProcessRss(pid, {runFile}));
+      const swapUsedBytes = await Promise.resolve(readSwapUsed({runFile}));
+      const snapshot = {rssBytes, swapUsedBytes};
+      assertSnapshot(snapshot, 'model');
+      return snapshot;
+    } catch (error) {
+      if (error instanceof WatchdogError) throw error;
+      throw new WatchdogError(
+        'bad_snapshot',
+        `unable to read model memory: ${error?.message ?? error}`,
+      );
+    }
+  };
+}
+
+/**
+ * Real provider jobs require platform model-process RSS + swap reading.
+ * Defaults to the local model process table entry on macOS; inject deps in tests.
+ * @param {Parameters<typeof createMacModelMemoryReader>[0]} [options]
+ * @returns {Promise<MemorySnapshot>}
+ */
+export async function readMacModelMemory(options = {}) {
+  return createMacModelMemoryReader(options)();
 }
