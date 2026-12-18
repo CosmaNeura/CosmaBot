@@ -216,6 +216,204 @@ function matchesAttr(node, body) {
   return node.hasAttribute(body.trim());
 }
 
+/**
+ * Lightweight document mock for closed-shadow banner unit tests.
+ * Supports createElement, attachShadow, replaceChildren, style textContent,
+ * aria-label, and trusted click listeners — no browser, no PHI.
+ */
+export function createInteractiveDocument() {
+  const byId = new Map();
+
+  function refreshIds(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.id) byId.set(node.id, node);
+    for (const child of node.children || []) refreshIds(child);
+  }
+
+  function unlink(node) {
+    if (!node) return;
+    if (node.id && byId.get(node.id) === node) byId.delete(node.id);
+    const parent = node.parentNode;
+    if (parent?.children) {
+      const idx = parent.children.indexOf(node);
+      if (idx >= 0) parent.children.splice(idx, 1);
+    }
+    node.parentNode = null;
+    node.parentElement = null;
+  }
+
+  function link(parent, child) {
+    if (typeof child === 'string') {
+      parent.children.push({nodeType: 3, textContent: child, parentNode: parent, parentElement: parent});
+      return;
+    }
+    unlink(child);
+    child.parentNode = parent;
+    child.parentElement = parent;
+    parent.children.push(child);
+    refreshIds(child);
+  }
+
+  function createNode(tag) {
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      nodeType: 1,
+      attributes: {},
+      children: [],
+      parentElement: null,
+      parentNode: null,
+      ownerDocument: null,
+      style: {},
+      id: '',
+      type: '',
+      _shadow: null,
+      _className: '',
+      _text: undefined,
+      get textContent() {
+        if (this._text != null && this.children.length === 0) return this._text;
+        let out = '';
+        for (const child of this.children) {
+          out += child.nodeType === 3 ? (child.textContent || '') : (child.textContent || '');
+        }
+        return out || this._text || '';
+      },
+      set textContent(value) {
+        this.children = [];
+        this._text = value == null ? '' : String(value);
+      },
+      getAttribute(name) {
+        if (!(name in this.attributes)) return null;
+        const value = this.attributes[name];
+        return value === true || value === '' ? '' : String(value);
+      },
+      hasAttribute(name) { return name in this.attributes; },
+      setAttribute(name, value) {
+        this.attributes[name] = value;
+        if (name === 'id') {
+          if (this.id && byId.get(this.id) === this) byId.delete(this.id);
+          this.id = value == null ? '' : String(value);
+          if (this.id) byId.set(this.id, this);
+        }
+        if (name === 'class') this.className = value == null ? '' : String(value);
+        if (name === 'type') this.type = value == null ? '' : String(value);
+      },
+      append(...nodes) {
+        for (const child of nodes) link(this, child);
+      },
+      appendChild(child) {
+        link(this, child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        for (const child of this.children.slice()) unlink(child);
+        this.children = [];
+        this._text = undefined;
+        for (const child of nodes) link(this, child);
+      },
+      remove() { unlink(this); },
+      addEventListener(type, handler, options) {
+        const list = listeners.get(type) || [];
+        list.push({handler, capture: options === true || options?.capture === true});
+        listeners.set(type, list);
+      },
+      dispatchEvent(event) {
+        const list = listeners.get(event.type) || [];
+        for (const {handler} of list) handler(event);
+        return !event.defaultPrevented;
+      },
+      attachShadow({mode}) {
+        const shadow = {
+          mode,
+          host: node,
+          children: [],
+          append(...nodes) {
+            for (const child of nodes) link(this, child);
+          },
+          appendChild(child) {
+            link(this, child);
+            return child;
+          },
+          replaceChildren(...nodes) {
+            for (const child of this.children.slice()) unlink(child);
+            this.children = [];
+            for (const child of nodes) link(this, child);
+          },
+          querySelector(selector) {
+            return this.querySelectorAll(selector)[0] || null;
+          },
+          querySelectorAll(selector) {
+            const parts = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+            const all = [];
+            const walkShadow = (current) => {
+              for (const child of current.children || []) {
+                if (child.nodeType !== 1) continue;
+                if (parts.some((part) => matches(child, part))) all.push(child);
+                walkShadow(child);
+              }
+            };
+            walkShadow(this);
+            return all;
+          },
+        };
+        this._shadow = shadow;
+        return shadow;
+      },
+      querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+      },
+      querySelectorAll(selector) {
+        const parts = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+        const all = [];
+        const walkNode = (current) => {
+          for (const child of current.children || []) {
+            if (child.nodeType !== 1) continue;
+            if (parts.some((part) => matches(child, part))) all.push(child);
+            walkNode(child);
+          }
+        };
+        walkNode(this);
+        return all;
+      },
+    };
+
+    Object.defineProperty(node, 'className', {
+      get() { return this._className || ''; },
+      set(value) {
+        this._className = value == null ? '' : String(value);
+        this.attributes.class = this._className;
+      },
+      configurable: true,
+      enumerable: true,
+    });
+
+    return node;
+  }
+
+  const body = createNode('body');
+  const html = createNode('html');
+  html.appendChild(body);
+
+  const doc = {
+    documentElement: html,
+    body,
+    createElement(tag) {
+      const node = createNode(tag);
+      node.ownerDocument = doc;
+      return node;
+    },
+    getElementById(id) { return byId.get(id) || null; },
+  };
+  body.ownerDocument = doc;
+  html.ownerDocument = doc;
+  return doc;
+}
+
+/** Read closed-shadow children for tests (WeakMap not accessible). */
+export function shadowOf(host) {
+  return host?._shadow || null;
+}
+
 export function mountDocument(root) {
   const elements = new Map();
   let body = root;
