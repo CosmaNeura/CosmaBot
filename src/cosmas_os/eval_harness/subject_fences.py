@@ -48,7 +48,8 @@ _FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 # Ollama serves ":cloud" / "-cloud" tags by forwarding the prompt to a remote service
-# through the local port. Parity with runtime-host assertLocalModelTag (CB-03).
+# through the local port. The runtime host refuses these too, through its exact allow-list
+# (assertAllowedModelTag); test_live_model_tag_fence_matches_runtime_host_behaviour checks both.
 CLOUD_MODEL_TAG_PATTERN = r"[:-]cloud$"
 _CLOUD_MODEL_TAG_RE = re.compile(CLOUD_MODEL_TAG_PATTERN, re.IGNORECASE)
 

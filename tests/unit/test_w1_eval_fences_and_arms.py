@@ -8,6 +8,8 @@ import copy
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -26,6 +28,7 @@ from cosmas_os.eval_harness import (
     assert_action_target_allowed,
     assert_allowed_eval_subject,
     assert_allowed_model_tag,
+    assert_local_model_tag,
     assert_localhost_url,
     assert_no_forbidden_phi_patterns,
     default_synthetic_fixture_path,
@@ -37,7 +40,96 @@ from cosmas_os.eval_harness import (
 )
 from cosmas_os.eval_harness.__main__ import main
 from cosmas_os.eval_harness.screenshots import MAX_SCREENSHOT_BYTES, ScreenshotStore
-from cosmas_os.eval_harness.subject_fences import CLOUD_MODEL_TAG_PATTERN
+
+_RUNTIME_HOST_DIR = Path(__file__).resolve().parents[2] / "clients" / "desktop" / "runtime-host"
+
+# The eval harness compares candidate models on John's Mac; the runtime host ships none yet.
+_EVAL_ONLY_LIVE_TAGS = frozenset(
+    {
+        "medgemma2:e4b",
+        "gemma4:e4b",
+        "medgemma-2-e4b-it-4bit",
+        "gemma-4-e4b-it-4bit",
+        "Local-Runtime",
+        "local-runtime:latest",
+        "yield-local:4b",
+        "cloudy-local:4b",
+    }
+)
+
+# (tag, eval live fence accepts, runtime host accepts)
+_LIVE_TAG_CASES: tuple[tuple[object, bool, bool], ...] = (
+    ("local-runtime", True, True),
+    ("medgemma2:e4b", True, False),
+    ("gemma4:e4b", True, False),
+    ("medgemma-2-e4b-it-4bit", True, False),
+    ("gemma-4-e4b-it-4bit", True, False),
+    # Lookalikes of the allow-list and of refused families.
+    ("Local-Runtime", True, False),
+    ("local-runtime:latest", True, False),
+    ("local-runtime ", False, False),
+    ("local-runtime\n", False, False),
+    ("yield-local:4b", True, False),
+    ("cloudy-local:4b", True, False),
+    # Chinese-origin families.
+    ("qwen2.5vl:7b", False, False),
+    ("Qwen/Qwen2.5-VL-7B-Instruct", False, False),
+    ("QWEN3:8b", False, False),
+    ("yi:34b", False, False),
+    ("library/yi:6b", False, False),
+    ("glm4:9b", False, False),
+    ("deepseek-r1:8b", False, False),
+    # Tags a local server forwards to the cloud.
+    ("local-runtime:cloud", False, False),
+    ("medgemma2:cloud", False, False),
+    ("medgemma2:27b-cloud", False, False),
+    ("gemma4:CLOUD", False, False),
+    # Not a tag at all.
+    ("", False, False),
+    (None, False, False),
+    (42, False, False),
+)
+
+_RUNTIME_HOST_TAG_SCRIPT = """
+const constants = await import(process.argv[1]);
+const provider = await import(process.argv[2]);
+const tags = JSON.parse(process.argv[3]);
+const results = tags.map((tag) => {
+  try {
+    provider.assertAllowedModelTag(tag, 'parity');
+    return true;
+  } catch (error) {
+    if (!(error instanceof provider.ProviderError) || error.code !== 'bad_config') throw error;
+    return false;
+  }
+});
+process.stdout.write(JSON.stringify({allowList: [...constants.ALLOWED_MODEL_TAGS], results}));
+"""
+
+
+def _run_runtime_host_tag_check(tags: list[object]) -> dict[str, Any]:
+    node = shutil.which("node")
+    if node is None:
+        raise AssertionError("node is required for the runtime host parity test and was not found")
+    completed = subprocess.run(
+        [
+            node,
+            "--input-type=module",
+            "-e",
+            _RUNTIME_HOST_TAG_SCRIPT,
+            (_RUNTIME_HOST_DIR / "constants.mjs").as_uri(),
+            (_RUNTIME_HOST_DIR / "providers" / "provider.mjs").as_uri(),
+            json.dumps(tags),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    payload = json.loads(completed.stdout)
+    if len(payload["results"]) != len(tags):
+        raise AssertionError("runtime host returned a different number of answers")
+    return payload
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -82,7 +174,7 @@ class TestSubjectAndProvenanceFences(unittest.TestCase):
                 assert_allowed_eval_subject("openemr", bad_subj)
             self.assertEqual(ctx.exception.code, "bad_subject")
 
-    def test_model_provenance_fence_and_runtime_host_js_parity(self) -> None:
+    def test_model_provenance_fence_refuses_excluded_families(self) -> None:
         # Allowed Google, OpenAI, NVIDIA, Meta, and Qwen-distilled Nemotron Nano tags (Decision 13).
         for allowed_tag in (
             "medgemma-2-e4b",
@@ -118,21 +210,53 @@ class TestSubjectAndProvenanceFences(unittest.TestCase):
                 assert_allowed_model_tag(excluded_tag)
             self.assertEqual(ctx.exception.code, "forbidden_model")
 
-        # Cross-language parity check against CB-03 runtime-host JS validators.
-        providers_dir = REPO_ROOT / "clients" / "desktop" / "runtime-host" / "providers"
-        provider_js = (providers_dir / "provider.mjs").read_text(encoding="utf-8")
-        for host_literal in ("127.0.0.1", "localhost", "::1"):
-            self.assertIn(host_literal, provider_js)
-        shared_guard = "function assertLocalModelTag" in provider_js
-        for adapter in ("ollama.mjs", "mlx.mjs"):
-            adapter_js = (providers_dir / adapter).read_text(encoding="utf-8")
-            if shared_guard:
-                # CB-03 follow-up (b724d5eb) moved both tag rules into one shared guard.
-                self.assertIn("assertLocalModelTag(modelTag", adapter_js)
-                self.assertIn("/qwen/i", provider_js)
-                self.assertIn(f"/{CLOUD_MODEL_TAG_PATTERN}/i", provider_js)
+        # Mutation M3b: a provenance refusal must not depend on the case of the tag.
+        for mixed_case in ("QWEN2.5VL:7b", "Yi:34B", "GLM4:9b"):
+            with self.assertRaises(EvalFenceError):
+                assert_allowed_model_tag(mixed_case)
+
+    def test_live_model_tag_fence_matches_runtime_host_behaviour(self) -> None:
+        """Run the same tags through the eval live fence and the runtime host's exact allow-list.
+
+        The runtime host accepts only tags on ALLOWED_MODEL_TAGS. The eval harness also accepts
+        the candidate tags it exists to compare, which the runtime host refuses until John picks a
+        model. Every other answer must agree, and the only tolerated difference is the eval-only
+        set below, so a change on either side fails here.
+        """
+        js = _run_runtime_host_tag_check([case[0] for case in _LIVE_TAG_CASES])
+        js_allow_list = js["allowList"]
+        js_results = js["results"]
+
+        python_results = []
+        for tag, _python_expected, _js_expected in _LIVE_TAG_CASES:
+            try:
+                assert_local_model_tag(tag)
+            except EvalFenceError:
+                python_results.append(False)
             else:
-                self.assertIn("/qwen/i", adapter_js)
+                python_results.append(True)
+
+        for (tag, python_expected, js_expected), python_got, js_got in zip(
+            _LIVE_TAG_CASES, python_results, js_results, strict=True
+        ):
+            with self.subTest(tag=tag):
+                self.assertIs(js_got, js_expected, "runtime host answer changed")
+                self.assertIs(python_got, python_expected, "eval live fence answer changed")
+
+        # Every tag the runtime host would run must also pass the eval live fence.
+        self.assertTrue(js_allow_list)
+        for allowed in js_allow_list:
+            self.assertEqual(assert_local_model_tag(allowed), allowed)
+        # The two sides differ on exactly the declared eval-only tags, and only the eval side is wider.
+        differing = {
+            case[0]
+            for case, python_got, js_got in zip(_LIVE_TAG_CASES, python_results, js_results, strict=True)
+            if python_got != js_got
+        }
+        self.assertEqual(differing, _EVAL_ONLY_LIVE_TAGS)
+        for case, python_got in zip(_LIVE_TAG_CASES, python_results, strict=True):
+            if case[0] in differing:
+                self.assertIs(python_got, True)
 
     def test_yi_and_glm_ollama_tags_refused_without_catching_lookalikes(self) -> None:
         for refused in ("yi:34b", "yi", "glm4:9b", "glm:latest", "library/yi:6b"):
