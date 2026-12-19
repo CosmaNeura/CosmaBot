@@ -45,6 +45,8 @@ from .subject_fences import (
     assert_localhost_url,
 )
 
+# Keys a backend adds beside the reply itself; never part of the model's reply contract.
+_REPLY_META_KEYS = frozenset({"reply_status", "reply_fenced"})
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 # Chat models often wrap a whole JSON reply in one Markdown code fence.
 _CODE_FENCE_RE = re.compile(r"```(?:json)?(.*)```", re.DOTALL | re.IGNORECASE)
@@ -147,16 +149,19 @@ def check_reply_shape(parsed: object) -> str | None:
 def classify_backend_result(result: dict[str, Any]) -> str:
     """Reply status for a backend result.
 
-    A backend that reads raw model text (LoopbackHttpModelBackend) reports its own status;
-    any other backend's result is held to the reply contract itself. An unknown reported
-    status fails closed as "wrong_schema".
+    A backend that reads raw model text (LoopbackHttpModelBackend) reports its own status.
+    Every result is also held to the reply contract itself, and the worse answer wins: a
+    reported bad status stands, and a result that breaks the contract is bad whatever it
+    reports. An unknown reported status fails closed as "wrong_schema".
     """
-    if "reply_status" in result:
-        status = result["reply_status"]
-        return status if isinstance(status, str) and status in REPLY_STATUSES else "wrong_schema"
-    problem = check_reply_shape(result)
+    reported = result.get("reply_status")
+    if "reply_status" in result and not (isinstance(reported, str) and reported in REPLY_STATUSES):
+        return "wrong_schema"
+    problem = check_reply_shape({k: v for k, v in result.items() if k not in _REPLY_META_KEYS})
     if problem is not None:
         return problem
+    if isinstance(reported, str):
+        return reported
     if result["wrong_subject"] is True or result["action_kind"] == "abstain_hard_stop":
         return "abstained"
     return "ok"
@@ -498,7 +503,7 @@ def _parse_and_fence_model_json(raw_text: str, obs: StepObservation) -> dict[str
     except json.JSONDecodeError:
         result = _abstain("unmapped", deterministic_mismatch)
         result["reply_status"] = "non_json"
-        result["reply_fenced"] = False
+        result["reply_fenced"] = fenced is not None
         return result
     result, model_abstained = _fence_model_reply(parsed, deterministic_mismatch, obs)
     problem = check_reply_shape(parsed)
@@ -529,7 +534,8 @@ def _fence_model_reply(
 
     model_wrong_subject = bool(parsed.get("wrong_subject"))
     if model_wrong_subject or deterministic_mismatch:
-        return _abstain(screen_type, True), model_wrong_subject
+        model_stopped = model_wrong_subject or parsed.get("action_kind") == "abstain_hard_stop"
+        return _abstain(screen_type, True), model_stopped
 
     action_kind = parsed.get("action_kind")
     if not isinstance(action_kind, str) or action_kind not in ACTION_KINDS:

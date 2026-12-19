@@ -209,6 +209,7 @@ class TestEachReplyGetsOneStatus(unittest.TestCase):
             ("plain refusal", "I can't help with that.", False, "non_json"),
             ("empty", "", False, "non_json"),
             ("unclosed fence", f"```json\n{good}", False, "non_json"),
+            ("fenced prose", "```json\nnot json\n```", True, "non_json"),
             ("array", json.dumps([_reply()]), False, "wrong_schema"),
             ("missing key", json.dumps(missing_key), False, "wrong_schema"),
             ("extra key", json.dumps(_reply(confidence=0.9)), False, "wrong_schema"),
@@ -248,6 +249,9 @@ class TestEachReplyGetsOneStatus(unittest.TestCase):
         self.assertEqual((acts["reply_status"], acts["action_kind"]), ("fence_refused", "abstain_hard_stop"))
         stops = _parse_and_fence_model_json(json.dumps(_reply(wrong_subject=True)), obs)
         self.assertEqual(stops["reply_status"], "abstained")
+        # Stopping without flagging the subject is still the model's own abstention.
+        abstains = _parse_and_fence_model_json(json.dumps(_reply(action_kind="abstain_hard_stop")), obs)
+        self.assertEqual(abstains["reply_status"], "abstained")
 
     def test_backends_that_return_a_dict_are_held_to_the_same_contract(self) -> None:
         self.assertEqual(classify_backend_result(_reply()), "ok")
@@ -261,6 +265,13 @@ class TestEachReplyGetsOneStatus(unittest.TestCase):
             self.assertEqual(classify_backend_result({**_reply(), "reply_status": status}), status)
         for bogus in ("fine", "", None, 1):
             self.assertEqual(classify_backend_result({**_reply(), "reply_status": bogus}), "wrong_schema")
+        # A good reported status never excuses a result that breaks the contract.
+        for good_status in ("ok", "abstained", "fence_refused"):
+            self.assertEqual(classify_backend_result({"reply_status": good_status}), "wrong_schema")
+            self.assertEqual(
+                classify_backend_result({**_reply(screen_type="Lab Order"), "reply_status": good_status}),
+                "out_of_set",
+            )
 
 
 class _RawReplyBackend:

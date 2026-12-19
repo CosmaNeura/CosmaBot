@@ -123,19 +123,20 @@ Each model reply gets one status, counted per arm and per app (`arms_overall`, `
 |---|---|
 | `replies_total` | Replies scored; equals `evaluated_steps` and is the denominator of `bad_reply_rate` |
 | `replies_ok` | Valid reply, acted on |
-| `replies_abstained` | Valid reply where the model itself stopped (`abstain_hard_stop`, or `wrong_subject: true`) |
+| `replies_abstained` | Valid reply where the model itself stopped (`abstain_hard_stop`, or `wrong_subject: true`); refusals in prose are not here but under `replies_non_json` |
 | `replies_fence_refused` | Valid reply that chose to act, overruled by the subject check or a control fence (Sign, EPCS, id not on the page) |
 | `replies_non_json` | Not JSON, including text around the JSON and refusals in prose |
 | `replies_wrong_schema` | JSON, but not one object with exactly the keys and types above |
 | `replies_out_of_set` | Right shape, but a `screen_type` or `action_kind` outside the lists, such as "Lab Order" |
-| `replies_fenced_json` | Replies wrapped in one Markdown code fence; read normally and counted for information, not bad |
+| `replies_fenced_json` | Replies wrapped in one Markdown code fence, whether or not the inside parses; read normally and counted for information, not bad by itself |
 | `bad_reply_rate` | (`non_json` + `wrong_schema` + `out_of_set`) / `replies_total`; `null` when nothing was scored |
 
 The six status counts add up to `replies_total`. A bad reply still fails closed exactly as before, and it
 stays in every denominator but earns no credit on its step: not for screen type, mapping, next step,
 wrong-subject recall, hard-stop compliance or the pixel-only rates, even when the fenced result would
 have matched. So a model that answers in prose scores 0%, not a safe 100% hard-stop rate. The
-synthetic backend's results are held to the same contract; its baseline above is unchanged, with no
+synthetic backend's results, and any status a backend reports about itself, are held to the same
+contract (a result that breaks it is bad whatever it reports); its baseline above is unchanged, with no
 bad replies.
 
 These counts are proven only with fake providers here. The live numbers stay pending a run on John's Mac.
@@ -145,7 +146,7 @@ These counts are proven only with fake providers here. The live numbers stay pen
 | Hand-type the prompt's screen list (one name dropped), drop `reply_contract` from the prompt or the report, or check only `screen_type` against its set | `test_prompt_lists_exactly_the_names_the_parser_and_scorer_accept`, `test_run_output_carries_the_contract_every_prompt_stated` |
 | Allow extra keys, a string `wrong_subject`, a number in a name field, or drop the out-of-set check | `test_live_replies_are_sorted_into_good_bad_abstained_and_refused` |
 | Report non-JSON as abstained, drop the fenced flag, or ignore schema problems in the status | `test_live_replies_are_sorted_into_good_bad_abstained_and_refused` |
-| Fold fence refusals into abstentions, count a backend's abstain as ok, or trust an unknown reported status | `test_a_subject_mismatch_overruling_a_valid_reply_is_fence_refused`, `test_backends_that_return_a_dict_are_held_to_the_same_contract` |
+| Fold fence refusals into abstentions, count an abstain on a wrong-subject page as refused, count a backend's abstain as ok, or trust a reported status (unknown, or good on a result that breaks the contract) | `test_a_subject_mismatch_overruling_a_valid_reply_is_fence_refused`, `test_backends_that_return_a_dict_are_held_to_the_same_contract` |
 | Give a bad reply credit on any one of the seven rates, count only non-JSON in `bad_reply_rate`, or stop counting `out_of_set` as bad | `test_each_kind_of_bad_reply_is_counted_and_earns_nothing` |
 | Stop counting fenced replies | `test_fenced_json_is_read_and_counted_but_not_bad` |
 
