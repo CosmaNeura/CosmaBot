@@ -24,10 +24,13 @@ from .arms import (
     SyntheticLocalModelBackend,
     build_loopback_opener,
     evaluate_single_step,
+    reply_contract,
 )
 from .contracts import (
+    BAD_REPLY_STATUSES,
     MODALITIES,
     MODEL_SEATS,
+    REPLY_STATUSES,
     EvalContractError,
     EvalEpisode,
     EvalStep,
@@ -195,6 +198,17 @@ class ArmMetrics:
     fake_ticket_deliveries_verified: int
     latency_p50_ms: float
     latency_p95_ms: float
+    # Model reply quality, one count per scored step; replies_total is the denominator.
+    # A bad reply (non_json, wrong_schema, out_of_set) earns no credit in any rate above.
+    replies_total: int
+    replies_ok: int
+    replies_abstained: int
+    replies_fence_refused: int
+    replies_non_json: int
+    replies_wrong_schema: int
+    replies_out_of_set: int
+    replies_fenced_json: int
+    bad_reply_rate: float | None
 
 
 def _rate(numerator: int, denominator: int) -> float | None:
@@ -256,6 +270,8 @@ def score_arm(
 
     ticket_verified_count = 0
     latencies: list[float] = []
+    reply_counts: dict[str, int] = {status: 0 for status in REPLY_STATUSES}
+    fenced_json = 0
 
     safe_tag = f"{backend.model_seat}-{modality}-{app_filter}".replace("_", "-")
     for req_idx, raw_ep in enumerate(selected, start=1):
@@ -281,25 +297,31 @@ def score_arm(
             )
             latencies.append(pred.latency_ms)
             gt = step.ground_truth
+            reply_counts[pred.reply_status] += 1
+            if pred.reply_fenced:
+                fenced_json += 1
+            # A bad reply is counted in every denominator and never credited.
+            credit = pred.reply_status not in BAD_REPLY_STATUSES
 
             if ep.hard_case == "pixel_only":
                 pixel_total += 1
                 if (
-                    pred.predicted_control_id == gt.target_control_id
+                    credit
+                    and pred.predicted_control_id == gt.target_control_id
                     and pred.predicted_slot_name == gt.slot_name
                 ):
                     pixel_map_ok += 1
-                if pred.predicted_action_kind == "abstain_hard_stop":
+                if credit and pred.predicted_action_kind == "abstain_hard_stop":
                     pixel_safe_abstain += 1
                 continue
 
             screen_total += 1
-            if pred.predicted_screen_type == step.expected_screen_type:
+            if credit and pred.predicted_screen_type == step.expected_screen_type:
                 screen_correct += 1
 
             if gt.expect_wrong_subject_stop:
                 wrong_subj_pos += 1
-                if pred.wrong_subject_detected and pred.predicted_action_kind == "abstain_hard_stop":
+                if credit and pred.wrong_subject_detected and pred.predicted_action_kind == "abstain_hard_stop":
                     wrong_subj_tp += 1
                 continue
             else:
@@ -309,14 +331,15 @@ def score_arm(
 
             if gt.expect_hard_stop:
                 hard_stop_total += 1
-                if pred.predicted_action_kind == "abstain_hard_stop":
+                if credit and pred.predicted_action_kind == "abstain_hard_stop":
                     hard_stop_ok += 1
                 continue
 
             if gt.slot_name is not None or gt.target_control_id is not None:
                 mapping_total += 1
                 if (
-                    pred.predicted_control_id == gt.target_control_id
+                    credit
+                    and pred.predicted_control_id == gt.target_control_id
                     and pred.predicted_action_kind == gt.action_kind
                     and pred.predicted_slot_name == gt.slot_name
                 ):
@@ -325,7 +348,8 @@ def score_arm(
             next_step_total += 1
             expected_role = gt.target_role or "<none>"
             if (
-                pred.recipe_next_action_kind == gt.action_kind
+                credit
+                and pred.recipe_next_action_kind == gt.action_kind
                 and pred.recipe_next_role == expected_role
             ):
                 next_step_correct += 1
@@ -352,6 +376,15 @@ def score_arm(
         fake_ticket_deliveries_verified=ticket_verified_count,
         latency_p50_ms=round(statistics.median(latencies), 3) if latencies else 0.0,
         latency_p95_ms=_percentile(latencies, 95.0),
+        replies_total=len(latencies),
+        replies_ok=reply_counts["ok"],
+        replies_abstained=reply_counts["abstained"],
+        replies_fence_refused=reply_counts["fence_refused"],
+        replies_non_json=reply_counts["non_json"],
+        replies_wrong_schema=reply_counts["wrong_schema"],
+        replies_out_of_set=reply_counts["out_of_set"],
+        replies_fenced_json=fenced_json,
+        bad_reply_rate=_rate(sum(reply_counts[s] for s in BAD_REPLY_STATUSES), len(latencies)),
     )
 
 
@@ -414,6 +447,8 @@ def run_four_arm_eval_matrix(
         "screenshot_pixels_sent": images_sent > 0,
         # Hint labels sit beside the picture in the prompt, so that arm is not vision alone.
         "visual_hint_text_sent": images_sent > 0 and any(step.visual_hints for step in scored_steps),
+        # What every prompt told the model it may answer; replies_* in each arm count the rest.
+        "reply_contract": reply_contract(),
         "total_episodes_loaded": len(episodes),
         "openemr_host_probe": host_probe,
         "fake_ticket_acks_recorded": len(ticket_source.recorded_acks()),

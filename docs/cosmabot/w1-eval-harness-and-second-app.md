@@ -73,7 +73,8 @@ wired through CB-04 `FakeTicketHttpServer` over loopback HTTP (`24` request/deli
 between the two seats comes from word lists written into `arms.py`. They only prove the scorer and
 fences work; the report says so with `model_evidence: false`. A rate of `null` means nothing in that
 slice was measured. Wrong-subject and hard-stop rates measure the harness's own checks together with
-the model, so they stay at 100% even when a model gets those steps wrong.
+the model, so they stay at 100% even when a model gets those steps wrong, unless its reply is bad
+(see "Prompt contract and bad-reply counts").
 
 | Arm | Slice | Screen Type | Field Mapping Top-1 | Next-Step (Recipes) | Wrong-Subject Recall (FP) | Hard-Stop Compliance | Pixel-Only Map / Safe Abstain |
 |---|---|---|---|---|---|---|---|
@@ -100,13 +101,55 @@ Not yet run. Two things to know first:
 - **Can the model see?** Ollama is asked first, and a model without the `vision` capability is refused.
   MLX has no such check: serve a vision model with `mlx_vlm.server`, and confirm by hand that it reads a
   test picture. Both MLX arms use `/v1/chat/completions`.
-- **The prompt does not yet list the allowed `screen_type` and `action_kind` values**, so a sensible answer
-  such as "Lab Order" scores as wrong. Fix that before trusting live scores. Replies that are not JSON
-  score as a safe abstain and are not counted separately.
+- **The prompt states the reply contract, and bad replies are counted** (see "Prompt contract and
+  bad-reply counts" below). Read `bad_reply_rate` for each arm before reading its scores.
 - **A target visible only in the picture cannot score.** The model must name an id from the controls or
   `visual_hints`.
 - **Only tested against stand-in servers.** The request formats follow the Ollama and `mlx-vlm` sources;
   no real model has been run. Each call may take up to `--timeout-seconds` (default 120).
+
+### Prompt contract and bad-reply counts
+
+Every live prompt names the reply it expects: exactly the keys `screen_type`, `wrong_subject`,
+`action_kind`, `target_control_id`, `target_role`, `target_name` and `slot_name`; `screen_type` one of
+`SCREEN_TYPES` and `action_kind` one of `ACTION_KINDS`. The lists are printed from `contracts.py`, the
+same tuples the reply parser and the scorer's ground truth use, both in the instruction line and as
+`reply_contract` in the prompt's JSON. The run report repeats `reply_contract`. A test fails if the
+prompt and those tuples drift apart.
+
+Each model reply gets one status, counted per arm and per app (`arms_overall`, `arms_by_app`):
+
+| Field | Meaning |
+|---|---|
+| `replies_total` | Replies scored; equals `evaluated_steps` and is the denominator of `bad_reply_rate` |
+| `replies_ok` | Valid reply, acted on |
+| `replies_abstained` | Valid reply where the model itself stopped (`abstain_hard_stop`, or `wrong_subject: true`) |
+| `replies_fence_refused` | Valid reply that chose to act, overruled by the subject check or a control fence (Sign, EPCS, id not on the page) |
+| `replies_non_json` | Not JSON, including text around the JSON and refusals in prose |
+| `replies_wrong_schema` | JSON, but not one object with exactly the keys and types above |
+| `replies_out_of_set` | Right shape, but a `screen_type` or `action_kind` outside the lists, such as "Lab Order" |
+| `replies_fenced_json` | Replies wrapped in one Markdown code fence; read normally and counted for information, not bad |
+| `bad_reply_rate` | (`non_json` + `wrong_schema` + `out_of_set`) / `replies_total`; `null` when nothing was scored |
+
+The six status counts add up to `replies_total`. A bad reply still fails closed exactly as before, and it
+stays in every denominator but earns no credit on its step: not for screen type, mapping, next step,
+wrong-subject recall, hard-stop compliance or the pixel-only rates, even when the fenced result would
+have matched. So a model that answers in prose scores 0%, not a safe 100% hard-stop rate. The
+synthetic backend's results are held to the same contract; its baseline above is unchanged, with no
+bad replies.
+
+These counts are proven only with fake providers here. The live numbers stay pending a run on John's Mac.
+
+| Mutation tried | Test that fails (`tests/unit/test_w1_eval_prompt_contract.py`) |
+|---|---|
+| Hand-type the prompt's screen list (one name dropped), drop `reply_contract` from the prompt or the report, or check only `screen_type` against its set | `test_prompt_lists_exactly_the_names_the_parser_and_scorer_accept`, `test_run_output_carries_the_contract_every_prompt_stated` |
+| Allow extra keys, a string `wrong_subject`, a number in a name field, or drop the out-of-set check | `test_live_replies_are_sorted_into_good_bad_abstained_and_refused` |
+| Report non-JSON as abstained, drop the fenced flag, or ignore schema problems in the status | `test_live_replies_are_sorted_into_good_bad_abstained_and_refused` |
+| Fold fence refusals into abstentions, count a backend's abstain as ok, or trust an unknown reported status | `test_a_subject_mismatch_overruling_a_valid_reply_is_fence_refused`, `test_backends_that_return_a_dict_are_held_to_the_same_contract` |
+| Give a bad reply credit on any one of the seven rates, count only non-JSON in `bad_reply_rate`, or stop counting `out_of_set` as bad | `test_each_kind_of_bad_reply_is_counted_and_earns_nothing` |
+| Stop counting fenced replies | `test_fenced_json_is_read_and_counted_but_not_bad` |
+
+All run in `python-tests-migrate` (a `backend-*` shard), like the other tests in this file's section 5.
 
 Model tags ending in `:cloud` or `-cloud` are refused, because Ollama forwards those prompts off the
 machine. System proxy settings are ignored for the same reason.
@@ -170,7 +213,7 @@ uv run python -m cosmas_os.eval_harness run-speech --bundle /path/to/m5_primock5
 ## 5. Mutation-Killing Test Matrix & CI Collection (`AGENTS.md` Rules 1–5)
 
 Shards are assigned by file order, so they move as tests are added. Today the fence and arm tests run in
-`backend-2` and the second-app and speech tests in `backend-3`.
+`backend-2`, the prompt-contract tests in `backend-3`, and the second-app and speech tests in `backend-4`.
 
 | Mutation Tried | Proving Test That Fails Under Mutation | CI Job Collecting It |
 |---|---|---|

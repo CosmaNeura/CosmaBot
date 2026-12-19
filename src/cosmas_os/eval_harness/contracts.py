@@ -52,6 +52,31 @@ ACTION_KINDS: tuple[str, ...] = (
     "abstain_hard_stop",
 )
 MODALITIES: tuple[str, ...] = ("a11y_tree", "a11y_tree_plus_screenshot")
+
+# The model's reply contract. The prompt lists these keys and the closed sets above
+# (SCREEN_TYPES, ACTION_KINDS) straight from this module, and the reply parser and
+# scorer check against the same tuples, so the two cannot drift apart.
+REPLY_KEYS: tuple[str, ...] = (
+    "screen_type",
+    "wrong_subject",
+    "action_kind",
+    "target_control_id",
+    "target_role",
+    "target_name",
+    "slot_name",
+)
+REPLY_NULLABLE_STR_KEYS: tuple[str, ...] = ("target_control_id", "target_role", "target_name", "slot_name")
+# One status per model reply. "ok", "abstained" and "fence_refused" are valid replies;
+# the rest are bad replies, which are counted and never earn credit on a step.
+REPLY_STATUSES: tuple[str, ...] = (
+    "ok",
+    "abstained",
+    "fence_refused",
+    "non_json",
+    "wrong_schema",
+    "out_of_set",
+)
+BAD_REPLY_STATUSES: frozenset[str] = frozenset({"non_json", "wrong_schema", "out_of_set"})
 MODEL_SEATS: tuple[str, ...] = ("medgemma-2-e4b", "gemma-4-e4b")
 
 
