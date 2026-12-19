@@ -30,7 +30,7 @@ _MODEL_TAG_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 # Decision 13: models distilled from Qwen outputs (e.g. NVIDIA Nemotron Nano) are allowed,
 # while weights built on Qwen or other Chinese-origin bases stay excluded.
-_FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+_NAMED_FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"qwen", re.IGNORECASE),
     re.compile(r"wespeaker", re.IGNORECASE),
     re.compile(r"3d[-_]?speaker", re.IGNORECASE),
@@ -45,6 +45,94 @@ _FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"internlm", re.IGNORECASE),
     re.compile(r"(?:^|[/:_-])yi(?:[-_:0-9]|$)", re.IGNORECASE),
     re.compile(r"minicpm", re.IGNORECASE),
+)
+
+# Further Chinese-origin families and the publishers that release them. A token must start
+# the tag or follow a separator (/ : _ . -), so a look-alike such as "bernie" or "kimiko"
+# does not trip "ernie" or "kimi".
+_TAG_START = r"(?:^|[/:_.-])"
+_TOKEN_END = r"(?:[-_:.0-9]|$)"
+
+# Distinctive names: refused wherever they start a token, whatever follows.
+_FORBIDDEN_NAME_PREFIXES: tuple[str, ...] = (
+    "moonshot",  # Moonshot AI (Kimi)
+    "minimaxai",  # MiniMax (publisher)
+    "hailuo",  # MiniMax
+    "hunyuan",  # Tencent
+    "tencent",
+    "baidu",  # ERNIE
+    "codegeex",  # Zhipu / THUDM
+    "cogvlm",
+    "cogagent",
+    "cogview",
+    "zhipu",
+    "thudm",
+    "zai-org",
+    "doubao",  # ByteDance
+    "bytedance",
+    "stepfun",  # StepFun (Step)
+    "skywork",  # Kunlun
+    "xverse",
+    "telechat",  # China Telecom
+    "aquila",  # BAAI
+    "baai",
+    "pangu",  # Huawei
+    "internvl",  # Shanghai AI Lab
+    "openbmb",  # MiniCPM
+    "xiaomi",  # MiMo
+    "kwai",  # Kuaishou (Kwaipilot, Kolors)
+    "alibaba",
+    "longcat",  # Meituan
+    "meituan",
+    "inclusionai",  # Ant Group (Ling, Ring)
+    "sensenova",  # SenseTime
+    "paddleocr",  # Baidu
+    "paddlepaddle",
+    "rednote",  # Xiaohongshu (dots.ocr, dots.llm)
+    "cosyvoice",  # Alibaba speech
+    "funasr",
+    "funaudiollm",
+    "firered",  # Xiaohongshu FireRedASR / FireRedTTS
+    "got-ocr",  # StepFun
+    "internvideo",  # Shanghai AI Lab
+    "intern-s1",
+    "opendatalab",  # MinerU
+    "mineru",
+    "wan-ai",  # Alibaba Wan
+    "aidc-ai",  # Alibaba Ovis, Marco
+    "marco-o1",
+    "kolors",  # Kuaishou
+    "indexteam",  # bilibili IndexTTS
+    "indextts",
+)
+
+# Short names that read as ordinary words: refused only as a whole token.
+_FORBIDDEN_WHOLE_TOKENS: tuple[str, ...] = (
+    "kimi",  # Moonshot AI
+    "minimax",  # MiniMax ("minimaxir" is not)
+    "ernie",  # Baidu
+    "abab",  # MiniMax
+    "mimo",  # Xiaomi
+    "bge",  # BAAI embeddings
+)
+
+_FORBIDDEN_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    *_NAMED_FORBIDDEN_MODEL_PATTERNS,
+    *(re.compile(_TAG_START + re.escape(name), re.IGNORECASE) for name in _FORBIDDEN_NAME_PREFIXES),
+    *(
+        re.compile(_TAG_START + re.escape(token) + _TOKEN_END, re.IGNORECASE)
+        for token in _FORBIDDEN_WHOLE_TOKENS
+    ),
+    # StepFun "step-3", "step-audio" and ByteDance "seed-oss", "seed-coder", "Seed1.5-VL": these
+    # words also appear in checkpoint names ("run-step-1000", "seed42"), so only a tag or a
+    # path part that begins with them is refused.
+    re.compile(r"(?:^|/)step[-_]?(?:\d|audio|video)", re.IGNORECASE),
+    re.compile(r"(?:^|/)seed[-_]?(?:oss|coder|vl|tts|asr|vr|x(?:[-_:.]|$)|\d+\.\d)", re.IGNORECASE),
+    re.compile(r"(?:^|/)01-ai(?:/|$)", re.IGNORECASE),  # Yi's publisher; not a "-01-ai" date
+    re.compile(r"(?:^|[/:_.-])kimi[-_]?k\d", re.IGNORECASE),  # "kimik2"
+    re.compile(r"(?:^|/)dots\.(?:ocr|llm|vlm)", re.IGNORECASE),  # Xiaohongshu dots
+    re.compile(r"(?:^|/)(?:wan|ovis)\d", re.IGNORECASE),  # Alibaba Wan, Ovis
+    re.compile(r"(?:^|/)(?:ling|ring)[-_](?:lite|plus|mini|flash|1t)", re.IGNORECASE),  # Ant Group
 )
 
 # Ollama serves ":cloud" / "-cloud" tags by forwarding the prompt to a remote service

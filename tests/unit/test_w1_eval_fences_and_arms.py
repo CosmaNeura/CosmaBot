@@ -54,7 +54,105 @@ _EVAL_ONLY_LIVE_TAGS = frozenset(
         "local-runtime:latest",
         "yield-local:4b",
         "cloudy-local:4b",
+        "bernie-local:4b",
+        "kimiko-7b",
+        "run-step-1000:latest",
+        "seedling-local:4b",
     }
+)
+
+# One refused tag per family name added in w1-eval-origin-fence. Each tag is caught by its own
+# family's entry alone, so deleting that entry from subject_fences.py fails the test.
+_ADDED_FAMILY_REFUSED_TAGS: dict[str, tuple[str, ...]] = {
+    "moonshot": ("moonshotai/Moonshot-v1",),
+    "kimi": ("kimi-k2:1t", "Kimi_K2", "local.kimi", "kimi.x"),
+    "kimi-k": ("kimik2",),
+    "minimax": ("minimax-m2:230b",),
+    "minimaxai": ("MiniMaxAI/SomeModel",),
+    "hailuo": ("hailuo-02",),
+    "abab": ("abab6.5s-chat",),
+    "hunyuan": ("hunyuan:7b",),
+    "tencent": ("tencent/SongGeneration",),
+    "baidu": ("baidu/Qianfan-VL-8B",),
+    "ernie": ("ernie-4.5:21b", "local/ERNIE"),
+    "codegeex": ("codegeex4:9b",),
+    "cogvlm": ("cogvlm2:19b",),
+    "cogagent": ("cogagent-9b",),
+    "cogview": ("cogview4-6b",),
+    "zhipu": ("zhipu-local:9b",),
+    "thudm": ("THUDM/LongWriter-llama3.1-8b",),
+    "zai-org": ("zai-org/autoglm-phone-9b",),
+    "doubao": ("doubao-1.5-pro",),
+    "bytedance": ("ByteDance/Sa2VA-4B",),
+    "seed": ("seed-oss:36b", "seed-coder:8b", "Seed1.5-VL", "org/seed-oss", "seed-tts", "seed-vl", "seed-asr", "seed-x", "SeedVR2"),
+    "stepfun": ("stepfun-ai/GOT-OCR2_0",),
+    "step": ("step3:latest", "step-audio-tts-3b", "local/step3", "step-video-t2v"),
+    "skywork": ("Skywork/Skywork-Reward-V2",),
+    "xverse": ("xverse-13b",),
+    "telechat": ("Tele-AI/TeleChat2-7B",),
+    "aquila": ("aquila2:7b",),
+    "baai": ("BAAI/Emu3-Gen",),
+    "bge": ("bge-m3:567m",),
+    "pangu": ("pangu-pro-moe:72b",),
+    "internvl": ("OpenGVLab/InternVL3-8B",),
+    "openbmb": ("openbmb/VoxCPM-0.5B",),
+    "xiaomi": ("xiaomi-local:7b",),
+    "mimo": ("mimo:7b",),
+    "kwai": ("Kwai-Kolors/Kolors",),
+    "alibaba": ("Alibaba-NLP/gte-large-en-v1.5",),
+    "longcat": ("longcat-flash:560b",),
+    "meituan": ("meituan-local:7b",),
+    "inclusionai": ("inclusionAI/Ling-lite",),
+    "sensenova": ("sensenova-v6",),
+    "01-ai": ("01-ai/Mystery-9B",),
+    "paddleocr": ("paddleocr-vl",),
+    "paddlepaddle": ("paddlepaddle/PP-OCRv5",),
+    "rednote": ("rednote-hilab/some-model",),
+    "dots": ("dots.ocr", "dots.llm1"),
+    "cosyvoice": ("cosyvoice2:0.5b",),
+    "funasr": ("funasr-nano",),
+    "funaudiollm": ("FunAudioLLM/Fun-ASR",),
+    "firered": ("FireRedTeam/FireRedASR",),
+    "got-ocr": ("got-ocr2",),
+    "internvideo": ("OpenGVLab/InternVideo2",),
+    "intern-s1": ("intern-s1:mini",),
+    "opendatalab": ("opendatalab/PDF-Extract",),
+    "mineru": ("mineru2.5",),
+    "wan-ai": ("Wan-AI/some-model",),
+    "wan/ovis": ("wan2.1:14b", "ovis2:8b"),
+    "aidc-ai": ("AIDC-AI/Marco-Voice",),
+    "marco-o1": ("marco-o1",),
+    "kolors": ("kolors:latest",),
+    "indexteam": ("IndexTeam/some-model",),
+    "indextts": ("indextts-2",),
+    "ling/ring": ("ling-lite", "ring-flash"),
+}
+
+# Look-alikes of the added names that are not those families and must stay allowed.
+_ADDED_FAMILY_LOOKALIKE_TAGS: tuple[str, ...] = (
+    "bernie-local:4b",  # ernie inside a longer word
+    "kimiko-7b",  # kimi inside a longer word
+    "abba-local:1b",
+    "mimosa-local:2b",
+    "bgem-local:1b",
+    "cogent-local:4b",
+    "run-step-1000:latest",  # a training step, not StepFun
+    "stepwise-local:4b",
+    "stepper-local:4b",
+    "seedling-local:4b",
+    "seed-runner-local:4b",
+    "run-seed-42:latest",  # a random seed, not ByteDance Seed
+    "minimalist-local:4b",
+    "local/kwame-7b",
+    "xbaidu-local:4b",  # a listed name inside a longer word
+    "medgemma-2025-12-01-airgap",  # a date, not 01-ai
+    "minimaxir/foo",
+    "seed42:latest",
+    "org/seed-42-ft",
+    "swan2-local:1b",
+    "dotsy-local:1b",
+    "bowling-lite:1b",
+    "nvidia/nemotron-nano-8b",  # Decision 13: Qwen-distilled, allowed
 )
 
 # (tag, eval live fence accepts, runtime host accepts)
@@ -79,6 +177,20 @@ _LIVE_TAG_CASES: tuple[tuple[object, bool, bool], ...] = (
     ("library/yi:6b", False, False),
     ("glm4:9b", False, False),
     ("deepseek-r1:8b", False, False),
+    ("kimi-k2:1t", False, False),
+    ("moonshotai/Kimi-K2-Instruct", False, False),
+    ("minimax-m2:230b", False, False),
+    ("hunyuan:7b", False, False),
+    ("ernie-4.5:21b", False, False),
+    ("codegeex4:9b", False, False),
+    ("seed-oss:36b", False, False),
+    ("step3:latest", False, False),
+    ("bge-m3:567m", False, False),
+    # Look-alikes of the families above.
+    ("bernie-local:4b", True, False),
+    ("kimiko-7b", True, False),
+    ("run-step-1000:latest", True, False),
+    ("seedling-local:4b", True, False),
     # Tags a local server forwards to the cloud.
     ("local-runtime:cloud", False, False),
     ("medgemma2:cloud", False, False),
@@ -257,6 +369,22 @@ class TestSubjectAndProvenanceFences(unittest.TestCase):
         for case, python_got in zip(_LIVE_TAG_CASES, python_results, strict=True):
             if case[0] in differing:
                 self.assertIs(python_got, True)
+
+    def test_added_chinese_origin_families_refused_and_lookalikes_allowed(self) -> None:
+        # Mutations M3c-M3f: dropping a family entry, the token-start or token-end guard, the
+        # case-insensitive flag, or the step/seed start anchor each flips one of these answers.
+        for family, tags in _ADDED_FAMILY_REFUSED_TAGS.items():
+            for tag in (*tags, tags[0].upper(), tags[0].lower()):
+                with self.subTest(family=family, tag=tag):
+                    with self.assertRaises(EvalFenceError) as ctx:
+                        assert_allowed_model_tag(tag)
+                    self.assertEqual(ctx.exception.code, "forbidden_model")
+                    with self.assertRaises(EvalFenceError):
+                        assert_local_model_tag(tag)
+        for tag in _ADDED_FAMILY_LOOKALIKE_TAGS:
+            with self.subTest(lookalike=tag):
+                self.assertEqual(assert_allowed_model_tag(tag), tag)
+                self.assertEqual(assert_local_model_tag(tag), tag)
 
     def test_yi_and_glm_ollama_tags_refused_without_catching_lookalikes(self) -> None:
         for refused in ("yi:34b", "yi", "glm4:9b", "glm:latest", "library/yi:6b"):
