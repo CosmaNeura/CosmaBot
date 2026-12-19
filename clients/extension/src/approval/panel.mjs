@@ -14,6 +14,7 @@ const messages = {
 
 export function attachApprovalPanel(document, send) {
   const section = document.querySelector('#fill-approval');
+  if (!section) return;
   const status = section.querySelector('[role=status]');
   const fields = section.querySelector('#fill-fields');
   const actions = Object.fromEntries(

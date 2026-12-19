@@ -303,6 +303,21 @@ function mockElement() {
   };
 }
 
+test('a page without an approval section creates no UI or fill request', async () => {
+  const document = {
+    querySelector(selector) {
+      assert.equal(selector, '#fill-approval');
+      return null;
+    },
+    createElement: () => assert.fail('approval UI must remain absent')
+  };
+  const sent = [];
+  const refresh = attachApprovalPanel(document, message => { sent.push(message); });
+  await refresh?.();
+  assert.equal(refresh, undefined);
+  assert.deepEqual(sent, []);
+});
+
 test('panel ignores untrusted clicks and late responses after Take over', async () => {
   const controls = Object.fromEntries(['open', 'approve', 'edit', 'save', 'reject', 'retry', 'pause', 'takeover', 'kill']
     .map(fill => [fill, {...mockElement(), dataset: {fill}}]));
@@ -320,6 +335,8 @@ test('panel ignores untrusted clicks and late responses after Take over', async 
     return new Promise(resolve => { resolveApproval = resolve; });
   });
   await refresh();
+  assert.deepEqual(sent, [{type: 'synthetic-fill', action: 'probe'}]);
+  assert.equal(controls.approve.hidden, false);
   assert.equal(fields.children[0].children[1].textContent, '(empty) → <example>');
   controls.approve.handlers.click({isTrusted: false});
   assert.equal(sent.length, 1);

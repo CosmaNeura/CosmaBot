@@ -8,7 +8,7 @@ async function send(message) {
     const response = await chrome.runtime.sendMessage(message);
     if (revision === current) {
       renderResult(document, response);
-      if (['connect', 'sign-in', 'sign-out'].includes(message.type)) void refreshApproval();
+      if (['connect', 'sign-in', 'sign-out'].includes(message.type)) void refreshApproval?.();
     }
   } catch { if (revision === current) renderResult(document, {state: 'box_unavailable'}); }
 }
