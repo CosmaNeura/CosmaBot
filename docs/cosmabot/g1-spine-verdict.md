@@ -13,7 +13,7 @@ This sheet is evidence for John's decision. It is not the go/no-go. Every result
 | 1 | Watch mode writes recipes from OpenEMR with 0 typed values | **PASS on synthetic fixtures** (mocked Chrome, recipe handoff supplied by the test) | The installed-Chrome run on the M5 was done on Dec 17; the joint browser-to-model run is open |
 | 2 | Native host runs MedGemma 2 E4B on an M5 | **NOT RUN HERE.** Linux proves the stub path, the refusals and the prompt boundary only | John's M5 |
 | 3 | Laptop-cloud transport answers a fake ticket locally | **PASS on synthetic fixtures** (loopback only) | Nothing for G1. No live cloud is involved, by design |
-| 4 | Harness gives baselines for every arm | **PARTIAL.** The harness is not on `main` yet. Run from its branch, it produced deterministic, non-model baselines for all 4 screen arms and 3 speech arms | Harness landing; real-model numbers on the M5 |
+| 4 | Harness gives baselines for every arm | **PARTIAL.** The harness is on `main` (its landing completed at `810377c5`). Run from `main` at `a74b5fd6`, it produced deterministic, non-model baselines for all 4 screen arms and 3 speech arms | Real-model numbers on the M5 |
 | 5 | 16 GB fit check started (§3.9) | **NOT RUN HERE.** Steps for John are below | John's M5, admin rights |
 | 6 | Security data-flow review | **OPEN.** [w1-data-flow-review.md](w1-data-flow-review.md) is on `main` | Joint Mac egress run and human sign-off |
 
@@ -49,9 +49,9 @@ On the M5, the host accepts only the model tag `local-runtime` ([constants.mjs:3
 
 ## 4. Harness baselines for every arm: PARTIAL
 
-The eval harness (`w1-eval-harness-app2`, branch head `4f2b6b7b`) is fifth in the landing queue and is not on `main`. Per the brief, this sheet does not depend on it. To still give John numbers, its `src` and `fixtures` were exported read-only to a scratch folder and run with this worktree's Python. Nothing from that branch is committed here, so **these numbers cannot be reproduced from this commit.** To reproduce them: `git archive 4f2b6b7b src fixtures | tar -x -C <empty folder>`, then from that folder run `python -m cosmas_os.eval_harness run-eval` and `run-speech` with that folder's `src` first on the Python path.
+The eval harness is on local `main`; its landing completed at `810377c5`. The numbers below were rerun on Dec 19, 2026 from local `main` at `a74b5fd6`: `git archive a74b5fd6 src fixtures` was unpacked into an empty folder, and from that folder `python -m cosmas_os.eval_harness run-eval` and `run-speech` were run with that folder's `src` first on the Python path. Both exited 0. They match the numbers first taken from the harness branch (`4f2b6b7b`) before it landed.
 
-**These are not model results.** The synthetic backend is a keyword stand-in, and the report says `model_evidence: false`. The numbers prove that the scorer, the fences and the CB-04 round trips work.
+**These are fake-provider results, not model results.** The synthetic backend is a keyword stand-in, and the report says `model_evidence: false`. The numbers prove that the scorer, the fences and the CB-04 round trips work.
 
 `python -m cosmas_os.eval_harness run-eval` (15 episodes loaded, 11 scored per arm, 16 steps, 24 fake-ticket acknowledgments recorded, `/workspace/emr-openemr` not mounted, 0 screenshots sent):
 
@@ -65,8 +65,6 @@ The eval harness (`w1-eval-harness-app2`, branch head `4f2b6b7b`) is fifth in th
 `python -m cosmas_os.eval_harness run-speech` (synthetic calibration corpus `primock57_synthetic_calibration_v1`, 4 scored and 2 held out, no audio): WER `scribe_cloud` 2.3%, `parakeet_tdt_0_6b_v2` 2.3%, `whisper_large_v3_turbo` 4.6%. These check scorer parity only.
 
 Arms that need the Mac or a real model: all four screen arms with a real model (`--provider ollama` or `mlx`), both screenshot arms with real pictures, and both local speech arms on the 55 PriMock57 files. The 226-episode OpenEMR capture is not on this host, and the harness doc says it probably needs a converter first. The gate's fallback, "cut the screenshot arm; keep the accessibility tree only", stays available with `--tree-only`.
-
-When the harness lands, rebase this branch and replace "from its branch" above with the `main` commit.
 
 ## 5. 16 GB fit check: NOT RUN HERE
 
@@ -133,9 +131,9 @@ Survived, by design: removing only the ingest and store strips (M8), or keeping 
 | Runtime host lint, typecheck, build, tests | pass; 81 tests: 80 pass, 1 Mac-only skip |
 | Ticket transport tests | 12 pass |
 | CB-04 and CB-08 Python tests on fresh PostgreSQL 16 | 41 passed |
-| Eval harness `run-eval` and `run-speech`, from its branch export | exit 0, `model_evidence: false` |
+| Eval harness `run-eval` and `run-speech`, from a `main` export at `a74b5fd6` (Dec 19; same numbers as the earlier branch run) | exit 0, `model_evidence: false` |
 
-Full backend shards were not run: this branch changes no Python code.
+Full backend shards were not run for the original sheet, which changed no Python code. The `w1-eval-origin-fence` follow-up changed the eval harness's model-origin fence and its tests, and ran the `backend-2` shard that collects them.
 
 ## Review
 

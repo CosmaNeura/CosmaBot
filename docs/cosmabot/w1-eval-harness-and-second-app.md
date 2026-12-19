@@ -114,9 +114,15 @@ machine. System proxy settings are ignored for the same reason.
 The eval harness is wider than the desktop runtime host on purpose. The runtime host runs only tags on
 its exact allow-list (`ALLOWED_MODEL_TAGS`, today just `local-runtime`) until John picks a model. The
 harness also accepts the candidate tags it exists to compare, such as `medgemma2:e4b`. Running them here
-is a measurement, not a model choice. Both refuse the Chinese-origin families and the cloud tags, and
-`test_live_model_tag_fence_matches_runtime_host_behaviour` runs the same tags through both and fails on
-any other difference.
+is a measurement, not a model choice. Both refuse the Chinese-origin families and the cloud tags.
+`test_live_model_tag_fence_matches_runtime_host_behaviour` runs the tags in its table (`_LIVE_TAG_CASES`)
+through both and fails if any of those answers changes, or if the two sides differ on a tag outside the
+declared eval-only set. It checks only the tags in that table, not every possible tag.
+
+The Chinese-origin check reads names only. It refuses the families and publishers listed in
+`subject_fences.py`, not every model built on them: a fine-tune whose name drops its base model (for
+example one built on Qwen but named after its publisher) passes. Check a candidate's base model by
+hand before adding its tag.
 
 ```bash
 # Live Ollama loopback run (enforces localhost URL, no-redirect handler, and non-Chinese model provenance):
@@ -171,6 +177,7 @@ Shards are assigned by file order, so they move as tests are added. Today the fe
 | Drop or invert any OpenEMR locked pid (`2`, `7`, `10`, zero-padded `"010"`, or `"openemr:10"`) | `TestSubjectAndProvenanceFences.test_locked_openemr_subjects_refused_and_allowed_pass` (`tests/unit/test_w1_eval_fences_and_arms.py`) | `python-tests-migrate` (a `backend-*` shard) |
 | Drop any GNU Health locked ID (`35–38`), allow App #2 locked IDs, or allow unknown/omitted `app_id` | `TestSubjectAndProvenanceFences.test_locked_gnuhealth_and_second_app_subjects_and_unknown_app_refused` | `python-tests-migrate` (a `backend-*` shard) |
 | Relax model provenance regex to admit `Qwen`, `qwen3-asr`, `canary-qwen`, `wespeaker`, `3dspeaker`, `UI-TARS`, or `deepseek` (while keeping `nemotron-nano` allowed), or make it case-sensitive | `TestSubjectAndProvenanceFences.test_model_provenance_fence_refuses_excluded_families` | `python-tests-migrate` (a `backend-*` shard) |
+| Drop a family added in `w1-eval-origin-fence` (for example `hunyuan`, `kimi`, the step or seed pattern), remove the token-start or token-end guard (or the `.` in either), make the added names case-sensitive, drop a step/seed variant (`video`, `vl`, `tts`, `asr`, `vr`), or unanchor `step`, `seed`, `01-ai`, `wan`/`ovis` or `ling`/`ring` so a look-alike such as `run-step-1000`, `seed42` or a `-01-ai` date is refused | `TestSubjectAndProvenanceFences.test_added_chinese_origin_families_refused_and_lookalikes_allowed` | `python-tests-migrate` (a `backend-*` shard) |
 | Let the eval live fence and the runtime host's `assertAllowedModelTag` answer any tag differently, outside the declared eval-only candidates: widen or turn the host allow-list into a prefix match, add `qwen2.5vl:7b` to it, or drop the eval `qwen`, `yi` or `:cloud` refusal | `TestSubjectAndProvenanceFences.test_live_model_tag_fence_matches_runtime_host_behaviour` (runs the runtime host through `node`) | `python-tests-migrate` (a `backend-*` shard) |
 | Allow non-loopback model URLs, credentials in URLs, or HTTP `302` off-device redirects | `TestSubjectAndProvenanceFences.test_localhost_url_fence_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate` (a `backend-*` shard) |
 | Remove `Sign`, `EPCS`, `password`, `MFA`, or unlabelled-control check (including live model output instructing `click` on `Sign Note`) | `TestSubjectAndProvenanceFences.test_hard_stop_action_targets_both_sides` & `TestContractsAndFourArmHarness.test_loopback_http_backend_fences_unsafe_model_output_and_refuses_redirects` | `python-tests-migrate` (a `backend-*` shard) |
