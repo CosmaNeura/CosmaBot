@@ -139,4 +139,31 @@ describe('HDS demo session-only state + opaque link + revoke clear', () => {
     await expect(engine.runInviteAcceptLinkAndRead({COSMABOT_HDS_DEMO_ENABLED: 'false'}))
       .rejects.toThrow(/disabled/i);
   });
+
+  it('redacts credentialed URLs thrown from revokeAsPatient (M6)', async () => {
+    const engine = new HdsDemoEngine(fakePort({
+      revokeAsPatient: vi.fn(async () => {
+        throw new Error('revoke failed https://super-secret-token@demo.datasafe.dev/patient1/ Bearer abc.def');
+      }),
+    }));
+    await engine.runInviteAcceptLinkAndRead({COSMABOT_HDS_DEMO_ENABLED: 'true'});
+    await expect(engine.revokeAsPatient()).rejects.toThrow(/REDACTED/);
+    await expect(engine.revokeAsPatient()).rejects.not.toThrow(/super-secret-token/);
+  });
+
+  it('refreshReadings clears session on HTTP 403 invalid-access-token (M6)', async () => {
+    const engine = new HdsDemoEngine(fakePort({
+      readBodyWeight: vi.fn()
+        .mockResolvedValueOnce([{eventId: 'e1', type: 'mass/kg', content: 72.5}])
+        .mockRejectedValueOnce(new HdsInvalidAccessTokenError(403)),
+    }));
+    await engine.runInviteAcceptLinkAndRead({COSMABOT_HDS_DEMO_ENABLED: 'true'});
+    expect(engine.snapshot().status).toBe('linked');
+    const after = await engine.refreshReadings();
+    expect(after.status).toBe('revoked');
+    expect(after.opaqueLink).toBeNull();
+    expect(after.grantEndpointRedacted).toBeNull();
+    expect(after.readings).toEqual([]);
+    expect(after.lastError).toBe('invalid-access-token');
+  });
 });

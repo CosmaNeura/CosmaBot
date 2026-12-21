@@ -1,5 +1,6 @@
 import {
-  HDS_DEMO_ALLOWED_HOST,
+  HDS_DEMO_DATA_HOST,
+  HDS_DEMO_FETCH_ALLOWLIST,
   HDS_PRODUCTION_HOST_BLOCKLIST,
 } from './constants';
 import {HdsTokenRedactor} from './redact';
@@ -16,9 +17,10 @@ export class HdsDemoHostBlockedError extends Error {
 }
 
 /**
- * Runtime production-host guard. Allows only `https://demo.datasafe.dev`
- * (case-insensitive hostname, no trailing-dot bypass, HTTPS only) and
- * throws {@link HdsDemoHostBlockedError} before any network call otherwise.
+ * Runtime host guard for CB-HDS-1.
+ * - Fetch allowlist: demo data host + static model-definition hosts.
+ * - Demo data host: registry / personal apiEndpoints only on `demo.datasafe.dev`.
+ * - Always hard-blocks HDS production hosts before any network call.
  */
 export class HdsDemoHostGuard {
   static normalizeHostname(hostname: string): string {
@@ -32,12 +34,21 @@ export class HdsDemoHostGuard {
     return false;
   }
 
-  static isAllowedDemoHost(hostname: string): boolean {
-    return HdsDemoHostGuard.normalizeHostname(hostname) === HDS_DEMO_ALLOWED_HOST;
+  static isAllowedFetchHost(hostname: string): boolean {
+    const host = HdsDemoHostGuard.normalizeHostname(hostname);
+    return (HDS_DEMO_FETCH_ALLOWLIST as readonly string[]).includes(host);
   }
 
-  /** Validates a URL string; throws before any network use. */
-  static assertAllowedUrl(rawUrl: string): URL {
+  static isDemoDataHost(hostname: string): boolean {
+    return HdsDemoHostGuard.normalizeHostname(hostname) === HDS_DEMO_DATA_HOST;
+  }
+
+  /** @deprecated Prefer {@link assertAllowedFetchUrl} or {@link assertDemoDataUrl}. */
+  static isAllowedDemoHost(hostname: string): boolean {
+    return HdsDemoHostGuard.isDemoDataHost(hostname);
+  }
+
+  private static parseHttpsUrl(rawUrl: string): URL {
     let url: URL;
     try {
       url = new URL(rawUrl);
@@ -48,7 +59,6 @@ export class HdsDemoHostGuard {
       throw new HdsDemoHostBlockedError(url.hostname, 'HTTPS required');
     }
     const rawHost = url.hostname.trim().toLowerCase();
-    // Reject trailing-dot absolute DNS forms so they cannot bypass host checks.
     if (rawHost.endsWith('.')) {
       throw new HdsDemoHostBlockedError(rawHost, 'trailing-dot hostname rejected');
     }
@@ -56,9 +66,37 @@ export class HdsDemoHostGuard {
     if (HdsDemoHostGuard.isProductionHost(host)) {
       throw new HdsDemoHostBlockedError(host, 'production HDS host');
     }
-    if (!HdsDemoHostGuard.isAllowedDemoHost(host)) {
-      throw new HdsDemoHostBlockedError(host, 'not the demo allowlist host');
+    return url;
+  }
+
+  /**
+   * Allows demo.datasafe.dev plus static model-definition hosts.
+   * Used by the installed `globalThis.fetch` guard and guarded-fetch.
+   */
+  static assertAllowedFetchUrl(rawUrl: string): URL {
+    const url = HdsDemoHostGuard.parseHttpsUrl(rawUrl);
+    const host = HdsDemoHostGuard.normalizeHostname(url.hostname);
+    if (!HdsDemoHostGuard.isAllowedFetchHost(host)) {
+      throw new HdsDemoHostBlockedError(host, 'not on the demo fetch allowlist');
     }
     return url;
+  }
+
+  /**
+   * Allows only `demo.datasafe.dev` for registry / personal apiEndpoints /
+   * service-info hard-lock.
+   */
+  static assertDemoDataUrl(rawUrl: string): URL {
+    const url = HdsDemoHostGuard.parseHttpsUrl(rawUrl);
+    const host = HdsDemoHostGuard.normalizeHostname(url.hostname);
+    if (!HdsDemoHostGuard.isDemoDataHost(host)) {
+      throw new HdsDemoHostBlockedError(host, 'not the demo data host');
+    }
+    return url;
+  }
+
+  /** Alias for fetch allowlist (callers / older tests). */
+  static assertAllowedUrl(rawUrl: string): URL {
+    return HdsDemoHostGuard.assertAllowedFetchUrl(rawUrl);
   }
 }

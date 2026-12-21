@@ -1,5 +1,6 @@
-import {useMemo,useState,type CSSProperties} from 'react';
+import {useEffect,useMemo,useState,type CSSProperties} from 'react';
 import {
+  DemoFetchGuard,
   HdsDemoEngine,
   createHdsLibCmcPort,
   isHdsDemoEnabled,
@@ -27,6 +28,14 @@ export function HdsDemoLabApp() {
   const [snap, setSnap] = useState<HdsDemoSessionSnapshot>(() => engine.snapshot());
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    if (!enabled) return;
+    DemoFetchGuard.install();
+    return () => {
+      DemoFetchGuard.restore();
+    };
+  }, [enabled]);
 
   async function run(label: string, action: () => Promise<unknown>) {
     setBusy(true);
@@ -63,8 +72,8 @@ export function HdsDemoLabApp() {
     <>
       <aside style={banner}>
         <strong>HDS demo lab · synthetic accounts only.</strong> Hard-locked to{' '}
-        <code>demo.datasafe.dev</code>. Session state stays in this tab’s memory.
-        Do not enter real patient information.
+        <code>demo.datasafe.dev</code> (+ static model hosts). Session state stays in this
+        tab’s memory. Do not enter real patient information.
       </aside>
       <main style={panel}>
         <h1>Health Data Safe demo</h1>

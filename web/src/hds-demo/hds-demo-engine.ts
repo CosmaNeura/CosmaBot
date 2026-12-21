@@ -1,4 +1,5 @@
 import type {HdsCmcPort, HdsDemoAccount, HdsDemoAcceptResult, HdsDemoInvite} from './cmc-port';
+import {DemoFetchGuard} from './demo-fetch-guard';
 import {isHdsDemoEnabled} from './feature-flag';
 import {HdsInvalidAccessTokenError} from './guarded-fetch';
 import {HdsOpaqueLinkRegistry} from './opaque-link';
@@ -25,7 +26,7 @@ type LiveHandles = {
  * read-only body-weight → revoke → immediate in-memory clear flow.
  *
  * Session state is memory-only. Never writes localStorage / sessionStorage /
- * indexedDB / cookies / disk.
+ * indexedDB / cookies / disk. Network calls run under {@link DemoFetchGuard}.
  */
 export class HdsDemoEngine {
   private readonly links = new HdsOpaqueLinkRegistry();
@@ -54,36 +55,38 @@ export class HdsDemoEngine {
     this.links.clear();
     this.handles = null;
 
-    try {
-      await this.cmc.initializeDemoService();
-      const clinician = await this.cmc.registerSyntheticAccount('clinician');
-      const patient = await this.cmc.registerSyntheticAccount('patient');
-      const invite = await this.cmc.createClinicianInvite(clinician);
-      const accept = await this.cmc.acceptInviteAsPatient(patient, invite);
-      const grant = await this.cmc.waitForPatientGrant(clinician, patient.username);
+    return DemoFetchGuard.withDemoFetchGuard(async () => {
+      try {
+        await this.cmc.initializeDemoService();
+        const clinician = await this.cmc.registerSyntheticAccount('clinician');
+        const patient = await this.cmc.registerSyntheticAccount('patient');
+        const invite = await this.cmc.createClinicianInvite(clinician);
+        const accept = await this.cmc.acceptInviteAsPatient(patient, invite);
+        const grant = await this.cmc.waitForPatientGrant(clinician, patient.username);
 
-      const opaqueLink = this.links.create(clinician.username, patient.username);
-      this.session.setLinked({
-        opaqueLink,
-        clinicianUsername: clinician.username,
-        patientUsername: patient.username,
-        grantApiEndpoint: grant.grantedAccessApiEndpoint,
-        accessId: accept.dataGrantAccessId,
-      });
-      this.handles = {clinician, patient, invite, accept};
+        const opaqueLink = this.links.create(clinician.username, patient.username);
+        this.session.setLinked({
+          opaqueLink,
+          clinicianUsername: clinician.username,
+          patientUsername: patient.username,
+          grantApiEndpoint: grant.grantedAccessApiEndpoint,
+          accessId: accept.dataGrantAccessId,
+        });
+        this.handles = {clinician, patient, invite, accept};
 
-      const readings = await this.cmc.readBodyWeight(grant.grantedAccessApiEndpoint);
-      this.session.setReadings(readings);
-      return this.session.snapshot();
-    } catch (error) {
-      if (error instanceof HdsInvalidAccessTokenError) {
-        this.clearOnInvalidAccessToken();
+        const readings = await this.cmc.readBodyWeight(grant.grantedAccessApiEndpoint);
+        this.session.setReadings(readings);
         return this.session.snapshot();
+      } catch (error) {
+        if (error instanceof HdsInvalidAccessTokenError) {
+          this.clearOnInvalidAccessToken();
+          return this.session.snapshot();
+        }
+        const safe = HdsTokenRedactor.sanitizeError(error);
+        this.session.setError(safe.message);
+        throw safe;
       }
-      const safe = HdsTokenRedactor.sanitizeError(error);
-      this.session.setError(safe.message);
-      throw safe;
-    }
+    });
   }
 
   /** Clinician re-read; clears session immediately on revoke. */
@@ -92,25 +95,34 @@ export class HdsDemoEngine {
     if (!endpoint) {
       throw new Error('no in-memory grant endpoint — run invite/accept first');
     }
-    try {
-      const readings = await this.cmc.readBodyWeight(endpoint);
-      this.session.setReadings(readings);
-      return this.session.snapshot();
-    } catch (error) {
-      if (error instanceof HdsInvalidAccessTokenError) {
-        this.clearOnInvalidAccessToken();
+    return DemoFetchGuard.withDemoFetchGuard(async () => {
+      try {
+        const readings = await this.cmc.readBodyWeight(endpoint);
+        this.session.setReadings(readings);
         return this.session.snapshot();
+      } catch (error) {
+        if (error instanceof HdsInvalidAccessTokenError) {
+          this.clearOnInvalidAccessToken();
+          return this.session.snapshot();
+        }
+        const safe = HdsTokenRedactor.sanitizeError(error);
+        this.session.setError(safe.message);
+        throw safe;
       }
-      const safe = HdsTokenRedactor.sanitizeError(error);
-      this.session.setError(safe.message);
-      throw safe;
-    }
+    });
   }
 
-  /** Patient revokes; next clinician read must clear state. */
+  /** Patient revokes; next clinician read must clear state. Errors are redacted (M6). */
   async revokeAsPatient(): Promise<void> {
     if (!this.handles) throw new Error('no live patient accept handle in memory');
-    await this.cmc.revokeAsPatient(this.handles.patient, this.handles.accept);
+    const handles = this.handles;
+    try {
+      await DemoFetchGuard.withDemoFetchGuard(() =>
+        this.cmc.revokeAsPatient(handles.patient, handles.accept),
+      );
+    } catch (error) {
+      throw HdsTokenRedactor.sanitizeError(error);
+    }
   }
 
   /**

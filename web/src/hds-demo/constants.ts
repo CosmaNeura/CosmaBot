@@ -2,8 +2,27 @@
 export const HDS_DEMO_SERVICE_INFO_URL =
   'https://demo.datasafe.dev/reg/service/info' as const;
 
-/** Sole allowlisted HDS demo hostname (HTTPS only). */
-export const HDS_DEMO_ALLOWED_HOST = 'demo.datasafe.dev' as const;
+/** Account / API host for demo registry and personal endpoints (HTTPS only). */
+export const HDS_DEMO_DATA_HOST = 'demo.datasafe.dev' as const;
+
+/**
+ * Static model-definition hosts that `hds-lib` may fetch after service/info
+ * (pack.json, event-types, asset definitions). Never HDS production API hosts.
+ */
+export const HDS_DEMO_STATIC_ASSET_HOSTS = [
+  'model.datasafe.dev',
+  'pryv.github.io',
+  'healthdatasafe.github.io',
+] as const;
+
+/** Full fetch allowlist: demo data host + static model-definition hosts. */
+export const HDS_DEMO_FETCH_ALLOWLIST = [
+  HDS_DEMO_DATA_HOST,
+  ...HDS_DEMO_STATIC_ASSET_HOSTS,
+] as const;
+
+/** @deprecated Use HDS_DEMO_DATA_HOST — kept for existing export surface. */
+export const HDS_DEMO_ALLOWED_HOST = HDS_DEMO_DATA_HOST;
 
 /** Explicit production / non-demo hosts that must never be contacted. */
 export const HDS_PRODUCTION_HOST_BLOCKLIST = [

@@ -19,16 +19,18 @@ export type GuardedFetch = typeof fetch;
 type BatchRow = {error?: {id?: string; message?: string}; [key: string]: unknown};
 
 /**
- * fetch wrapper that refuses non-demo hosts before the request and detects
- * HTTP 403 `invalid-access-token` (including when wrapped in Pryv batch JSON).
+ * fetch wrapper that refuses non-allowlisted hosts before the request,
+ * forces `redirect: 'error'`, and detects HTTP 403 revoke (including
+ * non-JSON bodies and Pryv batch-wrapped `invalid-access-token`).
  */
 export class HdsGuardedFetch {
   constructor(private readonly fetchImpl: GuardedFetch = fetch.bind(globalThis)) {}
 
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    HdsDemoHostGuard.assertAllowedUrl(raw);
-    return this.fetchImpl(input, init);
+    HdsDemoHostGuard.assertAllowedFetchUrl(raw);
+    // Force redirect:'error' — caller init.redirect cannot override (M2).
+    return this.fetchImpl(input, {...init, redirect: 'error'});
   }
 
   /**
@@ -50,6 +52,17 @@ export class HdsGuardedFetch {
       },
       body: JSON.stringify([{method, params}]),
     });
+
+    // M5: check HTTP 403 before JSON parsing so HTML/proxy bodies still revoke.
+    if (response.status === 403) {
+      try {
+        await response.text();
+      } catch {
+        /* ignore body read failures */
+      }
+      throw new HdsInvalidAccessTokenError(403);
+    }
+
     const text = await response.text();
     let json: unknown;
     try {
@@ -59,8 +72,8 @@ export class HdsGuardedFetch {
     }
 
     const topErrorId = HdsGuardedFetch.errorIdOf(json);
-    if (response.status === 403 || topErrorId === HDS_INVALID_ACCESS_TOKEN) {
-      throw new HdsInvalidAccessTokenError(response.status === 403 ? 403 : response.status);
+    if (topErrorId === HDS_INVALID_ACCESS_TOKEN) {
+      throw new HdsInvalidAccessTokenError(response.status);
     }
 
     const rows = HdsGuardedFetch.batchRows(json);

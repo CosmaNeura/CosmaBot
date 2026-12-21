@@ -13,11 +13,11 @@ export type ParsedApiEndpoint = {
 /**
  * Browser/Node `fetch` rejects URLs with embedded credentials. Parse a Pryv
  * `apiEndpoint` (`https://token@host/user/`) into a clean base URL + token
- * for the Authorization header.
+ * for the Authorization header. Account endpoints must be on demo.datasafe.dev.
  */
 export class HdsApiEndpoint {
   static parse(apiEndpoint: string): ParsedApiEndpoint {
-    const url = HdsDemoHostGuard.assertAllowedUrl(apiEndpoint);
+    const url = HdsDemoHostGuard.assertDemoDataUrl(apiEndpoint);
     const token = decodeURIComponent(url.username || url.password || '');
     if (!token) {
       throw new Error(HdsTokenRedactor.redact('HDS apiEndpoint missing embedded token'));
