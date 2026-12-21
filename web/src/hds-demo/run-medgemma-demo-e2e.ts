@@ -1,6 +1,7 @@
 /**
  * Node-only MedGemma demo bridge E2E (CB-HDS-2).
  * Default: COSMABOT_HDS_DEMO_MODEL=mock (offline, CI-safe).
+ * Live: COSMABOT_HDS_DEMO_MODEL=ollama|mlx hits demo.datasafe.dev + local loopback.
  *
  * Prints STATUS METADATA ONLY — never prompt text, raw readings, tokens,
  * or model output to stdout/stderr.
@@ -9,18 +10,22 @@
  *   COSMABOT_HDS_DEMO_ENABLED=true pnpm run hds-demo:medgemma-e2e
  *
  * Do NOT run ollama/mlx in automated agent runs without an explicit live ask.
+ * Do NOT import this file from index.ts or any Vite app entry.
  */
 
 /** Dist-exclusion marker — must never appear in production/beta/enrollment bundles. */
 export const RUN_MEDGEMMA_DEMO_E2E_MARKER = 'run-medgemma-demo-e2e' as const;
 
 import type {HdsCmcPort} from './cmc-port';
+import {DemoFetchGuard} from './demo-fetch-guard';
 import {DerivedSummaryStore} from './derived-store';
 import {HdsDemoEngine} from './hds-demo-engine';
 import {HdsMedGemmaBridge} from './hds-medgemma-bridge';
+import {createHdsLibCmcPort} from './hds-lib-adapter';
 import {
   createLocalModelPort,
   resolveHdsDemoModelMode,
+  resolveHdsDemoModelTag,
   type HdsDemoModelMode,
 } from './local-model-port';
 import type {HdsBodyWeightReading} from './session-store';
@@ -86,6 +91,11 @@ function offlineSyntheticPort(readingCount = 5): HdsCmcPort {
   };
 }
 
+function fail(code: number, reason: string): never {
+  status({step: 'refuse', reason});
+  return nodeProcess().exit(code);
+}
+
 async function main(): Promise<void> {
   const env = nodeProcess().env ?? {};
   if (env.COSMABOT_HDS_DEMO_ENABLED !== 'true') {
@@ -94,22 +104,35 @@ async function main(): Promise<void> {
   }
 
   const mode: HdsDemoModelMode = resolveHdsDemoModelMode(env);
-  status({step: 'start', modelMode: mode, enabled: true});
+  const live = mode === 'ollama' || mode === 'mlx';
+  // Metadata only — model tag string is non-sensitive (not readings/prompt/output).
+  const modelTag = live ? resolveHdsDemoModelTag(env) : 'mock';
+  status({step: 'start', modelMode: mode, modelTag, enabled: true});
 
   const model = createLocalModelPort(env);
-  // Live-mode proof gates (for explicit ollama/mlx runs later): reject mock id.
-  if (mode !== 'mock' && model.id === 'mock') {
+  // Live-mode proof gates: reject mock id.
+  if (live && model.id === 'mock') {
     status({step: 'refuse', reason: 'live-mode-got-mock-model', modelId: model.id});
     nodeProcess().exit(3);
   }
 
-  const engine = new HdsDemoEngine(offlineSyntheticPort(5));
+  const engine = live
+    ? new HdsDemoEngine(
+        // Literal import('hds-lib') so vite-node + lab alias resolve TS source.
+        createHdsLibCmcPort({
+          loadLib: () => import('hds-lib'),
+        }),
+      )
+    : new HdsDemoEngine(offlineSyntheticPort(5));
   const store = new DerivedSummaryStore();
   const bridge = new HdsMedGemmaBridge({engine, model, store});
 
-  const linked = await engine.runInviteAcceptLinkAndRead({
-    COSMABOT_HDS_DEMO_ENABLED: 'true',
-  });
+  const linked = live
+    ? await DemoFetchGuard.withDemoFetchGuard(() =>
+        engine.runInviteAcceptLinkAndRead({COSMABOT_HDS_DEMO_ENABLED: 'true'}),
+      )
+    : await engine.runInviteAcceptLinkAndRead({COSMABOT_HDS_DEMO_ENABLED: 'true'});
+
   status({
     step: 'linked',
     status: linked.status,
@@ -118,9 +141,9 @@ async function main(): Promise<void> {
     synthetic: engine.syntheticProvenance().syntheticSessionAccounts,
   });
 
+  // Summarize OUTSIDE DemoFetchGuard — direct loopback node:http to 127.0.0.1.
   const result = await bridge.summarizeVisitPrep({COSMABOT_HDS_DEMO_ENABLED: 'true'});
-  // Live-mode: empty output is a hard fail.
-  if (mode !== 'mock' && (!result.summary || !result.summary.trim())) {
+  if (live && (!result.summary || !result.summary.trim())) {
     status({
       step: 'refuse',
       reason: 'live-mode-empty-output',
@@ -141,6 +164,28 @@ async function main(): Promise<void> {
     hasSummary: Boolean(result.summary && result.summary.trim()),
     // Never print summary / prompt / readings.
   });
+
+  if (live) {
+    await DemoFetchGuard.withDemoFetchGuard(() => engine.revokeAsPatient());
+    const revoked = await DemoFetchGuard.withDemoFetchGuard(() => engine.refreshReadings());
+    if (revoked.status !== 'revoked') fail(5, `expected-revoked-got-${revoked.status}`);
+    if (revoked.lastError !== 'invalid-access-token') {
+      fail(5, 'expected-invalid-access-token');
+    }
+    if (revoked.readings.length !== 0) fail(5, 'expected-readings-empty');
+    if (revoked.opaqueLink !== null) fail(5, 'expected-opaqueLink-null');
+    if (revoked.grantEndpointRedacted !== null) fail(5, 'expected-grant-cleared');
+    if (store.get() !== null) fail(5, 'expected-derived-cleared');
+
+    status({
+      step: 'revoked',
+      status: revoked.status,
+      lastError: revoked.lastError,
+      readingCount: revoked.readings.length,
+      derivedCleared: store.get() === null,
+      generation: engine.currentGeneration(),
+    });
+  }
 
   engine.endSession();
   status({

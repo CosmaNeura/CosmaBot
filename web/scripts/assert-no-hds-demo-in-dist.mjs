@@ -20,6 +20,7 @@ const forbidden = [
   'derived-store',
   'run-medgemma-demo-e2e',
   'COSMABOT_HDS_DEMO_MODEL',
+  'COSMABOT_HDS_DEMO_MODEL_TAG',
 ];
 
 function walk(dir, out = []) {

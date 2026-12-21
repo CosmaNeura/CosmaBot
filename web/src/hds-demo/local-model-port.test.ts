@@ -6,6 +6,7 @@ import {
   LocalModelPortError,
   createLocalModelPort,
   resolveHdsDemoModelMode,
+  resolveHdsDemoModelTag,
 } from './local-model-port';
 
 describe('resolveHdsDemoModelMode', () => {
@@ -148,5 +149,53 @@ describe('LoopbackMedGemmaPort', () => {
         {modelTag: 'medgemma2-e4b', transport: async () => ({response: 'x'})},
       ).id,
     ).toMatch(/loopback-medgemma2-ollama/);
+  });
+
+  it('COSMABOT_HDS_DEMO_MODEL_TAG=medgemma2:26b is accepted and sent as model', async () => {
+    const transport = vi.fn(async () => ({response: 'ok'}));
+    const port = createLocalModelPort(
+      {
+        COSMABOT_HDS_DEMO_MODEL: 'ollama',
+        COSMABOT_HDS_DEMO_MODEL_TAG: 'medgemma2:26b',
+      },
+      {transport},
+    );
+    await port.complete('prompt');
+    const arg = transport.mock.calls[0] as unknown as [
+      {body: {model: string}},
+    ];
+    expect(arg[0].body.model).toBe('medgemma2:26b');
+  });
+
+  it('COSMABOT_HDS_DEMO_MODEL_TAG=gemma4:e4b-it-qat is refused (mutation: deleted medgemma2 gate)', () => {
+    expect(() =>
+      createLocalModelPort({
+        COSMABOT_HDS_DEMO_MODEL: 'ollama',
+        COSMABOT_HDS_DEMO_MODEL_TAG: 'gemma4:e4b-it-qat',
+      }),
+    ).toThrow(LocalModelPortError);
+    expect(() =>
+      createLocalModelPort({
+        COSMABOT_HDS_DEMO_MODEL: 'ollama',
+        COSMABOT_HDS_DEMO_MODEL_TAG: 'gemma4:e4b-it-qat',
+      }),
+    ).toThrow(/bad_config|medgemma2/i);
+    expect(() => resolveHdsDemoModelTag({COSMABOT_HDS_DEMO_MODEL_TAG: 'gemma4:e4b-it-qat'})).toThrow(
+      LocalModelPortError,
+    );
+  });
+
+  it('unset / empty COSMABOT_HDS_DEMO_MODEL_TAG falls back to medgemma2-e4b', async () => {
+    expect(resolveHdsDemoModelTag({})).toBe('medgemma2-e4b');
+    expect(resolveHdsDemoModelTag({COSMABOT_HDS_DEMO_MODEL_TAG: ''})).toBe('medgemma2-e4b');
+    expect(resolveHdsDemoModelTag({COSMABOT_HDS_DEMO_MODEL_TAG: '   '})).toBe('medgemma2-e4b');
+    const transport = vi.fn(async () => ({choices: [{text: 'ok'}]}));
+    const port = createLocalModelPort(
+      {COSMABOT_HDS_DEMO_MODEL: 'mlx', COSMABOT_HDS_DEMO_MODEL_TAG: ''},
+      {transport},
+    );
+    await port.complete('prompt');
+    const arg = transport.mock.calls[0] as unknown as [{body: {model: string}}];
+    expect(arg[0].body.model).toBe('medgemma2-e4b');
   });
 });

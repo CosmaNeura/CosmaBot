@@ -1,8 +1,11 @@
-import {HDS_DEMO_MODEL_ENV} from './constants';
+import {HDS_DEMO_MODEL_ENV, HDS_DEMO_MODEL_TAG_ENV} from './constants';
 import type {HdsModelContext} from './context-snapshot';
 
-export {HDS_DEMO_MODEL_ENV};
+export {HDS_DEMO_MODEL_ENV, HDS_DEMO_MODEL_TAG_ENV};
 export type HdsDemoModelMode = 'mock' | 'ollama' | 'mlx';
+
+/** Default Ollama/MLX model tag when env/options omit one. */
+export const HDS_DEMO_DEFAULT_MODEL_TAG = 'medgemma2-e4b' as const;
 
 /** Dist-exclusion marker — class name string must never ship in prod dist. */
 export const LOOPBACK_MEDGEMMA_PORT_MARKER = 'LoopbackMedGemmaPort' as const;
@@ -44,6 +47,31 @@ export function resolveHdsDemoModelMode(
   if (raw === undefined || raw === '') return 'mock';
   if (raw === 'mock' || raw === 'ollama' || raw === 'mlx') return raw;
   throw new LocalModelPortError('bad_mode', `COSMABOT_HDS_DEMO_MODEL must be mock|ollama|mlx, got ${raw}`);
+}
+
+/**
+ * Resolve MedGemma 2 model tag.
+ * Precedence: `optionsModelTag` → non-empty `COSMABOT_HDS_DEMO_MODEL_TAG` → `medgemma2-e4b`.
+ * Always enforces `/^medgemma2/i`.
+ */
+export function resolveHdsDemoModelTag(
+  env?: Record<string, string | undefined>,
+  optionsModelTag?: string,
+): string {
+  if (typeof optionsModelTag === 'string' && optionsModelTag.trim()) {
+    assertMedgemma2Tag(optionsModelTag);
+    return optionsModelTag;
+  }
+  let raw: string | undefined;
+  if (env && Object.prototype.hasOwnProperty.call(env, HDS_DEMO_MODEL_TAG_ENV)) {
+    raw = env[HDS_DEMO_MODEL_TAG_ENV];
+  } else {
+    raw = nodeProcess()?.env?.[HDS_DEMO_MODEL_TAG_ENV];
+  }
+  const tag =
+    typeof raw === 'string' && raw.trim() ? raw.trim() : HDS_DEMO_DEFAULT_MODEL_TAG;
+  assertMedgemma2Tag(tag);
+  return tag;
 }
 
 /** Deterministic offline summary for CI / default mock mode. */
@@ -304,7 +332,8 @@ export function createLocalModelPort(
 ): LocalModelPort {
   const mode = resolveHdsDemoModelMode(env);
   if (mode === 'mock') return new DeterministicMockModel();
-  const modelTag = options?.modelTag ?? 'medgemma2-e4b';
+  // Precedence: options.modelTag → non-empty COSMABOT_HDS_DEMO_MODEL_TAG → medgemma2-e4b.
+  const modelTag = resolveHdsDemoModelTag(env, options?.modelTag);
   return new LoopbackMedGemmaPort({
     backend: mode,
     modelTag,
