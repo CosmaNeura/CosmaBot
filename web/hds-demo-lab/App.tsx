@@ -24,7 +24,17 @@ const panel: CSSProperties = {
 
 export function HdsDemoLabApp() {
   const enabled = isHdsDemoEnabled();
-  const engine = useMemo(() => new HdsDemoEngine(createHdsLibCmcPort()), []);
+  // Literal import('hds-lib') so vite.hds-demo-lab alias bundles the TS source.
+  // Adapter defaultLoadLib uses @vite-ignore so offline Vitest/CI does not resolve it.
+  const engine = useMemo(
+    () =>
+      new HdsDemoEngine(
+        createHdsLibCmcPort({
+          loadLib: () => import('hds-lib'),
+        }),
+      ),
+    [],
+  );
   const [snap, setSnap] = useState<HdsDemoSessionSnapshot>(() => engine.snapshot());
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');

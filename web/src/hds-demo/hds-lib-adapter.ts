@@ -28,7 +28,12 @@ function pryvErrorId(error: unknown): string | undefined {
   return e?.innerObject?.id ?? e?.id;
 }
 
-const defaultLoadLib: HdsLibLoader = async () => import('hds-lib');
+// Non-literal + @vite-ignore: CI installs hds-lib with scripts ignored, so
+// js/index.js is absent. Vite must not statically resolve this package entry
+// during offline Vitest; lab/E2E inject/alias hds-lib when they need it.
+const HDS_LIB_SPECIFIER = 'hds-lib';
+const defaultLoadLib: HdsLibLoader = async () =>
+  import(/* @vite-ignore */ HDS_LIB_SPECIFIER) as Promise<HdsLibModule>;
 
 /**
  * Real CMC/Pryv adapter backed by `hds-lib` 2.138.x.
@@ -240,6 +245,11 @@ export class HdsLibCmcAdapter implements HdsCmcPort {
   }
 }
 
-export function createHdsLibCmcPort(): HdsCmcPort {
-  return new HdsLibCmcAdapter();
+export function createHdsLibCmcPort(
+  options: {
+    loadLib?: HdsLibLoader;
+    fetchImpl?: typeof fetch;
+  } = {},
+): HdsCmcPort {
+  return new HdsLibCmcAdapter(options);
 }

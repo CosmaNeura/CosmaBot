@@ -33,7 +33,12 @@ async function main(): Promise<void> {
   // Confirm pryv/hds-lib traffic is covered: they use global fetch (not superagent).
   log('0. transport=globalThis.fetch guard=DemoFetchGuard (pryv uses fetch)');
 
-  const engine = new HdsDemoEngine(createHdsLibCmcPort());
+  // Literal import so vite-node + lab alias resolve hds-lib TS source (CI has no js/).
+  const engine = new HdsDemoEngine(
+    createHdsLibCmcPort({
+      loadLib: () => import('hds-lib'),
+    }),
+  );
 
   const linked = await DemoFetchGuard.withDemoFetchGuard(() =>
     engine.runInviteAcceptLinkAndRead({COSMABOT_HDS_DEMO_ENABLED: 'true'}),
