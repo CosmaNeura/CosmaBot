@@ -34,6 +34,12 @@ export const HDS_PRODUCTION_HOST_BLOCKLIST = [
 /** Feature flag env key. Off unless the value is exactly the string `true`. */
 export const HDS_DEMO_FLAG_ENV = 'COSMABOT_HDS_DEMO_ENABLED' as const;
 
+/** Demo model mode env key. Defaults to `mock`; live modes are `ollama` | `mlx`. */
+export const HDS_DEMO_MODEL_ENV = 'COSMABOT_HDS_DEMO_MODEL' as const;
+
+/** Optional live model tag env key. Must match /^medgemma2/i; default `medgemma2-e4b`. */
+export const HDS_DEMO_MODEL_TAG_ENV = 'COSMABOT_HDS_DEMO_MODEL_TAG' as const;
+
 /** Synthetic app id used when registering throwaway demo accounts. */
 export const HDS_DEMO_APP_ID = 'cosma-bot-hds-demo' as const;
 
