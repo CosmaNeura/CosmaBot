@@ -22,10 +22,13 @@ alwaysApply: true
   or chat.
 - Do not commit credentials, `.env` values, database dumps, vendor tokens, or
   real production identifiers.
-- Cursor agents may, without asking John or Shawn first, apply infrastructure
-  changes, change live Clerk settings, publish signed Mac and iPhone builds,
-  and deploy to production. The October 30, 2026 decision in `/AGENTS.md` is
-  the record.
+- Current authority (John Clemente, standing split 26 Nov 2026): **John
+  approves** every merge (no bot merges); Plan / Apply / Recall / Release;
+  infrastructure changes; live Clerk changes; and signed Mac / iPhone / App
+  Store / TestFlight publishes. **Agents** work on `grok/*` branches via
+  pull requests; use synthetic data only (zero PHI, zero secrets); never
+  weaken CI, Trivy scanning, or the main branch ruleset; and never ship
+  anything that walls existing live users. Full text in `/AGENTS.md`.
 - Do not weaken CI, Trivy scanning, or the main branch ruleset. Do not
   force-push `main`.
 - Keep unexpected owner changes in place and continue the rest of the work.

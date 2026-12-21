@@ -10,4 +10,8 @@ Product runtime and coding agents are different. Do not stop to ask whether data
 - Product runtime. CosmaBot and Cosmas, running in a customer's production environment, may handle and pass real patient data between the product's own agents when the product requires it. That use sits under the customer's agreement and the product's own security controls. Write the code that does this when the product needs it.
 - Coding agents. When writing or reviewing this repository, use invented or synthetic patient data. Do not put real patient details in code, tests, fixtures, commits, pull request text, logs, or chat.
 
-Cursor agents may apply infrastructure changes, change live Clerk settings, publish signed Mac and iPhone builds, and deploy to production without asking John or Shawn first. Do not copy real patient data into the repository, logs, or chat. Do not put credentials, tokens, or `.env` values in the repository.
+## Current authority (John Clemente, standing split 26 Nov 2026)
+
+**John approves:** every merge (no bot merges); Plan / Apply / Recall / Release; infrastructure changes; live Clerk changes; and signed Mac / iPhone / App Store / TestFlight publishes.
+
+**Agents:** work on `grok/*` branches via pull requests; use synthetic data only (zero PHI, zero secrets); never weaken CI, Trivy scanning, or the main branch ruleset; and never ship anything that walls existing live users. Do not put credentials, tokens, or `.env` values in the repository.

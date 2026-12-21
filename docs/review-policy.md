@@ -43,14 +43,14 @@ A PR skips Fable ONLY if EVERY changed file matches an explicit skip allowlist, 
 | test-only | `tests/**` and `*.test.*`, plus synthetic fixtures (`**/fixtures/**`, `**/test-fixtures/**`, `**/__fixtures__/**`), and no 2a match on the full path. |
 | small UI | Named UI-only folders with no data, sign-in or API code: `web/public/bots/**`. Other UI is mixed with API/data (for example under `web/src/**`) and is not on this allowlist. |
 
-Those PRs need green checks. The Beta Tester's pass/fail applies to every PR. Every Fable HOLES must be closed by a Fable PASS at the final head; a delta-only re-check is fine. A PR that skips Fable must say "Fable not required (criteria)" in the PR body, naming the allowlist type, and the App Store Release Lead records that line in the ledger.
+Those PRs need green checks. The Beta Tester's pass/fail applies to every PR. One Fable 5.2 PASS at the final green head is required. Delta-only re-review only if a real High/Medium fix is made; minor/Low findings are recorded as accepted with no rework. A PR that skips Fable must say "Fable not required (criteria)" in the PR body, naming the allowlist type, and the App Store Release Lead records that line in the ledger.
 
 What we accept by allowlist skip: less depth on pure docs, named small-UI assets, and test-only changes that touch no 2a path. The hard rules (2b) are the backstop.
 
 ## 4. Rules that always hold
 - No merge ask goes to John without a linked Fable PASS at the exact head, or, for a section 3 PR, the "Fable not required (criteria)" line plus green CI and the Beta result.
 - A PR that walls existing live users gets HOLES.
-- After 3 Fable HOLES rounds on the same PR, the PR goes to the CTO before any further round.
+- One Fable 5.2 PASS at the final green head. Delta-only re-review only if a real High/Medium fix is made; minor/Low findings are recorded as accepted with no rework. Stop and escalate to the CTO after 2 Fable failures on the same PR (no testing loops).
 - John can ask for a Fable review on any PR.
 - Sorting uses the file list, never the title. A required-category file under a skip-category title is flagged to the CTO and John and goes to Fable.
 
@@ -62,10 +62,10 @@ What we accept by allowlist skip: less depth on pure docs, named small-UI assets
 
 ## 6. Who does what
 - **App Store Release Lead:** sorts each PR by file list, sends required PRs to Fable, flags title and file mismatches, keeps the ledger (Fable verdicts, skip lines and Opus runs, with model, head, verdict and tokens), and owns release and CI files (signing, build numbers, release jobs, store metadata).
-- **CTO:** owns routing. That means the CTO decides disputes about sorting and takes PRs after 3 HOLES rounds.
+- **CTO:** owns routing. That means the CTO decides disputes about sorting and takes PRs after 2 Fable failures (no testing loops).
 - **Build Lead, Plugin Specialist, Codex, Cursor agents:**
   - Read the AGENTS.md coding rules before coding.
   - Wait for Fable's plan PASS on high-risk tickets.
   - Run the relevant tests before pushing, and push once per round.
-  - Fix Fable's HOLES before asking for another Fable review.
+  - Fix High/Medium Fable findings before a delta-only re-review; record minor/Low as accepted with no rework. After 2 Fable failures, stop and escalate to the CTO.
 - **Nobody merges** without John's yes. An agent's say-so is never John's approval.
