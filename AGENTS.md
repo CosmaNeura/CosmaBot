@@ -32,48 +32,28 @@ marked passed:
 BUILD_GATE: LOCAL_SYNTH_BUILD_APPROVED
 ```
 
-Do not edit another repository. Authority for infrastructure, live Clerk
-settings, signed Mac and iPhone builds, and production deploy is the October
-30, 2026 decision, subject to `DL-20261117-01` for this workstream.
+Do not edit another repository.
 
-## Owner decision, October 30, 2026
+## Current authority (John Clemente, standing split 26 Nov 2026)
 
-Narrowed by `DL-20261117-01` decision 10 below. Read both before acting. Scope
-confirmed by John Clemente on 19 Nov 2026: "This workstream makes no
-production deploys, no App Store submissions and no changes to live
-sign-ins." If it is unclear whether a task belongs to this workstream,
-treat it as belonging to it.
+**John approves:** every merge (no bot merges); Plan / Apply / Recall /
+Release; infrastructure changes; live Clerk changes; and signed Mac /
+iPhone / App Store / TestFlight publishes.
 
-On Friday, October 30, 2026, at 9:04am ET, John Clemente, CEO, decided that
-Cursor agents working in this repository may do the following without asking
-John or Shawn first:
-
-1. Apply infrastructure changes.
-2. Change live Clerk settings.
-3. Publish signed Mac and iPhone builds.
-4. Deploy to production.
-
-Agents work from branch to finish line. They branch, commit, push their own
-branch, open a pull request, fix CI, and keep going. They stop only when a
-required credential or physical device is not available to them.
-
-Development, tests, logs, notes, commits, and chat use synthetic patient data
-only. Never put real patient data in code history.
-
-Agents keep CI, Trivy scanning, and the main branch ruleset intact. Agents do
-not force-push `main`. When an unexpected owner change is already in the tree,
-agents leave that change in place and continue the rest of the work.
-
-This decision is also recorded as `DL-20261030-01`.
+**Agents:** work on `grok/*` branches via pull requests; use synthetic data
+only (zero PHI, zero secrets); never weaken CI, Trivy scanning, or the main
+branch ruleset; do not force-push `main`; and never ship anything that walls
+existing live users. Agents branch, commit, push, open a PR, and fix CI.
+They stop only when a required credential or physical device is not
+available. When an unexpected owner change is already in the tree, leave it
+in place and continue the rest of the work.
 
 ## Owner decisions, November 17, 2026
 
 John Clemente, CEO, November 17, 2026. Recorded as `DL-20261117-01` in
-`docs/DECISION_LOG.md`. Decision 10 supersedes the October 30 production,
-store and live identity authority for this workstream.
+`docs/DECISION_LOG.md`.
 
-Narrowed by `DL-20261117-01` decision 10 below. Read both before acting. Scope
-confirmed by John Clemente on 19 Nov 2026: "This workstream makes no
+Scope confirmed by John Clemente on 19 Nov 2026: "This workstream makes no
 production deploys, no App Store submissions and no changes to live
 sign-ins." If it is unclear whether a task belongs to this workstream,
 treat it as belonging to it.
@@ -116,8 +96,7 @@ invented patients only.
 5. Desktop targets are Windows and Mac. Development starts on Mac for two
    weeks and moves to Windows from week three. Platform-specific code sits
    behind interfaces. (PR #400: start date for the two-week Mac window is
-   pending; Windows signing and distribution are not authorised by the
-   October 30 text; pending John)
+   pending; Windows signing and distribution need John's yes; pending John)
 6. CosmaBot must record a visit and produce a note without depending on
    the legacy platform. Owner follow-up (`DL-20261117-02`): "Yes, maybe
    for initial beta we rely on legacy but going forward we need
@@ -246,8 +225,8 @@ loosens no existing lock, freeze or approval rule.
 Treat identity/authority, PHI paths, patient messaging, retention, schema,
 external side effects, deployment, and cross-repository contracts as high-risk.
 They require explicit tests and recovery behavior. Agents carry that work
-through under the October 30, 2026 decision, subject to `DL-20261117-01`
-for this workstream.
+through under the current authority block above and `DL-20261117-01` for
+this workstream.
 
 ## Install, lint, and tests
 
