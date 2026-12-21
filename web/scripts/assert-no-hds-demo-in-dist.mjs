@@ -7,7 +7,20 @@ import {readdirSync, readFileSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 
 const distRoot = join(process.cwd(), 'dist');
-const forbidden = ['hds-lib', 'demo.datasafe.dev', 'hds-demo', 'COSMABOT_HDS_DEMO_ENABLED'];
+const forbidden = [
+  'hds-lib',
+  'demo.datasafe.dev',
+  'hds-demo',
+  'COSMABOT_HDS_DEMO_ENABLED',
+  // CB-HDS-2 MedGemma bridge / runner markers (must never ship in prod dist)
+  'hds-medgemma-bridge',
+  'LoopbackMedGemmaPort',
+  'toHdsModelContext',
+  'visit-prep-prompt',
+  'derived-store',
+  'run-medgemma-demo-e2e',
+  'COSMABOT_HDS_DEMO_MODEL',
+];
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {

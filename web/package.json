@@ -17,7 +17,8 @@
     "ux:acceptance:build": "tsc -p ux-acceptance/tsconfig.json && vite build --config vite.ux-acceptance.config.ts",
     "hds-demo:lab": "vite --config vite.hds-demo-lab.config.ts",
     "hds-demo:lab:build": "vite build --config vite.hds-demo-lab.config.ts",
-    "hds-demo:e2e": "COSMABOT_HDS_DEMO_ENABLED=true pnpm exec vite-node --config vite.hds-demo-lab.config.ts src/hds-demo/run-live-e2e.ts"
+    "hds-demo:e2e": "COSMABOT_HDS_DEMO_ENABLED=true pnpm exec vite-node --config vite.hds-demo-lab.config.ts src/hds-demo/run-live-e2e.ts",
+    "hds-demo:medgemma-e2e": "COSMABOT_HDS_DEMO_ENABLED=true COSMABOT_HDS_DEMO_MODEL=mock pnpm exec vite-node src/hds-demo/run-medgemma-demo-e2e.ts"
   },
   "dependencies": {
     "@clerk/react": "6.15.0",

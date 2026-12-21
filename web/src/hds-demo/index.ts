@@ -3,6 +3,7 @@ export {
   HDS_DEMO_DATA_HOST,
   HDS_DEMO_FETCH_ALLOWLIST,
   HDS_DEMO_FLAG_ENV,
+  HDS_DEMO_MODEL_ENV,
   HDS_DEMO_SERVICE_INFO_URL,
   HDS_DEMO_STATIC_ASSET_HOSTS,
   HDS_DEMO_STREAM_ID,
@@ -35,3 +36,28 @@ export {
   type HdsLibLoader,
   type HdsLibModule,
 } from './hds-lib-adapter';
+export {
+  toHdsModelContext,
+  HdsModelContextRefusedError,
+  type HdsModelContext,
+  type HdsSyntheticProvenance,
+} from './context-snapshot';
+export {buildVisitPrepPrompt} from './visit-prep-prompt';
+export {DerivedSummaryStore} from './derived-store';
+export {
+  DeterministicMockModel,
+  LoopbackMedGemmaPort,
+  LocalModelPortError,
+  createLocalModelPort,
+  resolveHdsDemoModelMode,
+  type HdsDemoModelMode,
+  type LocalModelPort,
+  type LoopbackBackend,
+  type LoopbackMedGemmaOptions,
+} from './local-model-port';
+export {
+  HdsMedGemmaBridge,
+  HDS_DEMO_IDLE_MS_DEFAULT,
+  type HdsMedGemmaBridgeOptions,
+  type HdsVisitPrepResult,
+} from './hds-medgemma-bridge';
