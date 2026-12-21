@@ -14,10 +14,14 @@
     "ux:lab": "vite --config vite.ux-lab.config.ts",
     "ux:lab:build": "vite build --config vite.ux-lab.config.ts",
     "ux:acceptance": "vite --config vite.ux-acceptance.config.ts",
-    "ux:acceptance:build": "tsc -p ux-acceptance/tsconfig.json && vite build --config vite.ux-acceptance.config.ts"
+    "ux:acceptance:build": "tsc -p ux-acceptance/tsconfig.json && vite build --config vite.ux-acceptance.config.ts",
+    "hds-demo:lab": "vite --config vite.hds-demo-lab.config.ts",
+    "hds-demo:lab:build": "vite build --config vite.hds-demo-lab.config.ts",
+    "hds-demo:e2e": "COSMABOT_HDS_DEMO_ENABLED=true node src/hds-demo/run-live-e2e.mjs"
   },
   "dependencies": {
     "@clerk/react": "6.15.0",
+    "hds-lib": "git+https://github.com/healthdatasafe/hds-lib-js.git#2.138.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "10.1.0"
