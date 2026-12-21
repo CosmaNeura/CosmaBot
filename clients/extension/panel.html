@@ -1,24 +1,95 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CosmaBot local proof</title><link rel="stylesheet" href="panel.css"></head>
-<body><main><h1>CosmaBot</h1><p>Local synthetic sign-in proof</p>
-<form id="signin"><label>CosmaBot development account<input id="identifier" autocomplete="username" required maxlength="255"></label><label>Password<input id="password" type="password" autocomplete="current-password" required maxlength="1024"></label><button>Sign in</button></form>
-<p id="status" role="status" aria-live="polite">Opening the local proof…</p>
-<button id="connect">Check local Box</button><button id="read">Read invented schedule</button><button id="signout">Sign out</button>
-<pre id="prep"></pre><button id="copy" disabled>Copy prep</button>
-<section id="fill-approval" aria-label="Synthetic fill" hidden>
-<h2>Review fill</h2>
-<p role="status"></p>
-<ol id="fill-fields"></ol>
-<div class="fill-actions">
-<button data-fill="open" hidden>Open invented form</button>
-<button data-fill="approve" hidden>Approve fill</button>
-<button data-fill="edit" hidden>Edit</button>
-<button data-fill="save" hidden>Review edited fill</button>
-<button data-fill="reject" hidden>Reject</button>
-<button data-fill="retry" hidden>Retry fill</button>
-<button data-fill="pause">Pause</button>
-<button data-fill="takeover">Take over</button>
-<button data-fill="kill">Stop fill for this session</button>
-</div>
-</section>
-</main><script type="module" src="panel.js"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CosmaBot local proof</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <main>
+    <header class="panel-header" id="panel-header">
+      <div class="panel-header-title">
+        <h1>CosmaBot</h1>
+        <span class="badge badge-synthetic" aria-label="Synthetic environment">Synthetic</span>
+      </div>
+      <p class="capability">Watches this synthetic screen and builds step-only recipes. Never types or clicks unless you approve it.</p>
+      <div class="status-pills" aria-label="Connection status">
+        <span id="pill-account" class="pill" data-tone="checking">… Account: checking</span>
+        <span id="pill-box" class="pill" data-tone="checking">… Box: checking</span>
+      </div>
+    </header>
+
+    <p id="status" role="status" aria-live="polite">Opening the local proof…</p>
+
+    <section id="error-card" class="error-card" hidden aria-live="polite">
+      <h2 id="error-card-title" class="error-card-title"></h2>
+      <p id="error-card-cause" class="error-card-cause"></p>
+      <button type="button" id="error-card-action" class="error-card-action" hidden></button>
+    </section>
+
+    <div class="tabs" role="tablist" aria-label="CosmaBot panel">
+      <button type="button" role="tab" id="tab-today" aria-controls="tab-panel-today" aria-selected="true" tabindex="0">Today</button>
+      <button type="button" role="tab" id="tab-recipes" aria-controls="tab-panel-recipes" aria-selected="false" tabindex="-1">Recipes</button>
+      <button type="button" role="tab" id="tab-verify" aria-controls="tab-panel-verify" aria-selected="false" tabindex="-1">Verify</button>
+    </div>
+
+    <section role="tabpanel" id="tab-panel-today" aria-labelledby="tab-today">
+      <form id="signin">
+        <label>Local development account
+          <input id="identifier" autocomplete="username" required maxlength="255">
+        </label>
+        <label>Password
+          <input id="password" type="password" autocomplete="current-password" required maxlength="1024">
+        </label>
+        <button type="submit">Sign in</button>
+      </form>
+
+      <section class="prep-region" aria-labelledby="prep-heading">
+        <h2 id="prep-heading" class="sr-only">Schedule prep</h2>
+        <pre id="prep"></pre>
+        <button type="button" id="copy" disabled>Copy prep</button>
+      </section>
+
+      <section id="fill-approval" aria-label="Synthetic fill" hidden>
+        <h2>Review fill</h2>
+        <p role="status"></p>
+        <ol id="fill-fields"></ol>
+        <div class="fill-actions">
+          <button data-fill="open" hidden>Open invented form</button>
+          <button data-fill="approve" hidden>Approve fill</button>
+          <button data-fill="edit" hidden>Edit</button>
+          <button data-fill="save" hidden>Review edited fill</button>
+          <button data-fill="reject" hidden>Reject</button>
+          <button data-fill="retry" hidden>Retry fill</button>
+          <button data-fill="pause">Pause</button>
+          <button data-fill="takeover">Take over</button>
+          <button data-fill="kill">Stop fill for this session</button>
+        </div>
+      </section>
+
+      <details id="dev-tools">
+        <summary>Developer tools</summary>
+        <button type="button" id="connect">Check local Box</button>
+        <button type="button" id="read">Read invented schedule</button>
+        <button type="button" id="signout">Sign out</button>
+      </details>
+    </section>
+
+    <section role="tabpanel" id="tab-panel-recipes" aria-labelledby="tab-recipes" hidden>
+      <div class="recipes-toolbar">
+        <span class="badge badge-local" aria-label="Recipes stay local only">Local only</span>
+        <button type="button" id="recipes">Refresh recipes</button>
+      </div>
+      <ul id="recipe-list" aria-label="Recipe metadata"></ul>
+      <p id="recipe-empty" class="empty-state">No recipes yet. Start watching a synthetic screen to make one. Recipes list steps only, never patient details.</p>
+    </section>
+
+    <section role="tabpanel" id="tab-panel-verify" aria-labelledby="tab-verify" hidden>
+      <p id="patient-guard" class="guard-chip">Patient guard: waiting for snapshot</p>
+      <p id="verify-empty" class="empty-state">Open a synthetic chart screen to inspect verification receipts. Reads only — never types or clicks.</p>
+    </section>
+  </main>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

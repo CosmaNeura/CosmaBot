@@ -2,6 +2,11 @@
  * Static UI labels that survive PHI strip.
  * Exact match after whitespace collapse; case-insensitive.
  * Word vocabulary is every alphanumeric token in these labels.
+ *
+ * Audit (CB-05 / CB-02 review): keep chrome/field labels only. Dropped the
+ * long fixture prose strings that pulled common surname tokens into the word
+ * vocabulary (notably "page" from "…page for CosmaBot…"). Do not add given
+ * names or surnames as labels.
  */
 export const STATIC_LABEL_ALLOWLIST = Object.freeze([
   'Save',
@@ -17,8 +22,10 @@ export const STATIC_LABEL_ALLOWLIST = Object.freeze([
   'Allergies',
   'Patient Summary',
   'Medications',
+  'Medical Problems',
   'Problems',
   'Vitals',
+  'Vital Signs',
   'Chart',
   'Messages',
   'Schedule',
@@ -28,14 +35,34 @@ export const STATIC_LABEL_ALLOWLIST = Object.freeze([
   'New visit',
   'Follow-up',
   'Notes',
+  'Clinical Notes',
   'Free text',
   'Visit type',
   'Agree to synthetic recording demo',
   'Invented OpenEMR',
   'Invented clinic nav',
   'Invented patient lookup',
-  'Synthetic OpenEMR page for CosmaBot watch-mode recording. No PHI.',
   'Invented OpenEMR watch fixture',
+  'Dose',
+  'Route',
+  'Frequency',
+  'Status',
+  'Substance',
+  'Reaction',
+  'Active',
+  'Inactive',
+]);
+
+/** Surnames / given names that must never enter the word vocabulary. */
+export const SURNAME_RISK_WORDS = Object.freeze([
+  'page',
+  'chase',
+  'hunter',
+  'morgan',
+  'reed',
+  'lane',
+  'king',
+  'rose',
 ]);
 
 const NORMALIZED = new Set(
@@ -44,7 +71,8 @@ const NORMALIZED = new Set(
 
 const WORD_VOCAB = new Set();
 for (const label of STATIC_LABEL_ALLOWLIST) {
-  for (const word of String(label).toLowerCase().match(/[a-z0-9]+/g) || []) {
+  // Letter-only tokens — digit-bearing tokens never enter the allowlist vocab.
+  for (const word of String(label).toLowerCase().match(/[a-z]+/g) || []) {
     WORD_VOCAB.add(word);
   }
 }

@@ -27,7 +27,18 @@ test('manifest identity, bundled scripts, permissions and profile agree', () => 
     'http://127.0.0.1:8765/*', 'http://localhost:8765/*', 'http://openemr/*',
   ]);
   assert.equal(manifest.content_scripts[0].all_frames, true);
-  assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'; object-src 'none'/);
+  assert.match(
+    manifest.content_security_policy.extension_pages,
+    /script-src 'self' 'wasm-unsafe-eval'; object-src 'none'/,
+  );
+  assert.match(manifest.content_security_policy.extension_pages, /default-src 'self'/);
+  assert.match(manifest.content_security_policy.extension_pages, /frame-src 'none'/);
+  assert.match(manifest.content_security_policy.extension_pages, /form-action 'none'/);
+  assert.match(manifest.content_security_policy.extension_pages, /base-uri 'none'/);
+  // Bare unsafe-eval/unsafe-inline stay forbidden; wasm-unsafe-eval is the only eval-like token.
+  assert.equal(/\bunsafe-eval\b/.test(manifest.content_security_policy.extension_pages.replace(/'wasm-unsafe-eval'/g, '')), false);
+  assert.equal(manifest.content_security_policy.extension_pages.includes('unsafe-inline'), false);
+  assert.equal(manifest.content_security_policy.extension_pages.includes('https://'), false);
   assert.equal(manifest.externally_connectable, undefined);
 });
 
@@ -94,6 +105,28 @@ test('build accepts matched development configuration only and errors never echo
     {...env, COSMABOT_EXTENSION_CLERK_PUBLISHABLE_KEY: key.replace('test', 'live')}])
     assert.throws(() => resolveBuild(bad), {message: 'CosmaBot development Clerk configuration required'});
   assert.deepEqual(resolveBuild({}, true), {publishableKey: null, organization: null, issuer: null});
+});
+
+test('recipes-status is panel-only and returns metadata without recipe JSON', async () => {
+  const deps = {
+    getClerk: async () => clerk(),
+    fetcher: async () => assert.fail('recipes-status must not call the Box'),
+    recipesStatus: async () => ({
+      recipeCount: 1,
+      recipes: [{id: 'recipe-synth-1', created_at: 42, recipe: {secret: 'no'}}],
+    }),
+  };
+  const ok = await handleMessage({type: 'recipes-status'}, sender, deps);
+  assert.deepEqual(ok, {
+    state: 'ok',
+    recipeCount: 1,
+    recipes: [{id: 'recipe-synth-1', created_at: 42}],
+  });
+  assert.equal(JSON.stringify(ok).includes('secret'), false);
+  assert.equal(
+    (await handleMessage({type: 'recipes-status'}, {...sender, tab: {id: 1}}, deps)).state,
+    'request_refused',
+  );
 });
 
 test('password-complete sign-in activates configured org and calls the Box; extra steps remain blocked', async () => {

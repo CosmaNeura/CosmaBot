@@ -1,0 +1,49 @@
+{
+  "meds": {
+    "state": "found",
+    "items": [
+      {"name": "Lisinopril", "dose": "10 mg", "route": "PO", "frequency": "daily", "status": "Active"},
+      {"name": "Metformin", "dose": "500 mg", "route": "PO", "frequency": "twice daily", "status": "Active"},
+      {"name": "Atorvastatin", "dose": "20 mg", "route": "PO", "frequency": "nightly", "status": "Active"},
+      {"name": "Amlodipine", "dose": "5 mg", "route": "PO", "frequency": "daily", "status": "Active"},
+      {"name": "Aspirin", "dose": "81 mg", "route": "PO", "frequency": "daily", "status": "Active"},
+      {"name": "Omeprazole", "dose": "20 mg", "route": "PO", "frequency": "daily", "status": "Active"}
+    ],
+    "listUpdatedAt": "2026-12-01"
+  },
+  "allergies": {
+    "state": "found",
+    "items": [
+      {"substance": "Penicillin", "reaction": "Rash"},
+      {"substance": "Sulfa", "reaction": "Hives"}
+    ],
+    "listUpdatedAt": null
+  },
+  "problems": {
+    "state": "found",
+    "items": [
+      {"name": "Type 2 diabetes mellitus", "status": "Active"},
+      {"name": "Essential hypertension", "status": "Active"},
+      {"name": "Hyperlipidemia", "status": "Active"}
+    ],
+    "listUpdatedAt": null
+  },
+  "lastNote": {
+    "state": "found",
+    "note": {
+      "text": "Synthetic visit. BP and weight reviewed. Continues lisinopril and metformin. Quotes BP and Weight from vitals.",
+      "date": "2026-11-28"
+    }
+  },
+  "vitals": {
+    "state": "found",
+    "items": [
+      {"kind": "BP", "value": "132/84", "unit": "mmHg", "date": "2026-11-28"},
+      {"kind": "Weight", "value": "188", "unit": "lb", "date": "2026-11-28"},
+      {"kind": "HR", "value": "72", "unit": "bpm", "date": "2026-11-28"},
+      {"kind": "BP", "value": "138/88", "unit": "mmHg", "date": "2026-09-15"},
+      {"kind": "Weight", "value": "191", "unit": "lb", "date": "2026-09-15"}
+    ],
+    "listUpdatedAt": null
+  }
+}

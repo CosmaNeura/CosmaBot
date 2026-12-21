@@ -4,16 +4,41 @@ import {boxCall, handleMessage, panelSender} from './worker-core.mjs';
 import {createFillWorker} from './approval/worker.mjs';
 import {openMacRawSession} from './recorder/raw-port.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
+import {
+  createStubEmbedder,
+  listRecipeMetadata,
+  openExtensionRecipeStore,
+  persistWatchDump,
+} from './recipes/index.mjs';
 
 const config = __CLERK_CONFIG__;
 // Register tab listeners synchronously at worker startup. On macOS the host
 // must confirm custody before the worker broadcasts recording consent.
 let mac = true;
 const platform = chrome.runtime.getPlatformInfo().then(info => { mac = info.os === 'mac'; });
+
+/** Lazily opened local recipe store (sql.js + chrome.storage.local). */
+let recipeStorePromise = null;
+function getRecipeStore() {
+  if (!recipeStorePromise) {
+    recipeStorePromise = openExtensionRecipeStore().catch((error) => {
+      recipeStorePromise = null;
+      throw error;
+    });
+  }
+  return recipeStorePromise;
+}
+
+const embedder = createStubEmbedder();
+
 const watch = createWatchWorker({
   extensionId: profile.extensionId, tabs: chrome.tabs,
   requiresRawSession: () => mac,
   openRawSession: (expiresAt, lost) => openMacRawSession(chrome.runtime, expiresAt, lost),
+  async finishSession(dump) {
+    const store = await getRecipeStore();
+    return persistWatchDump(dump, {store, embedder});
+  },
 });
 
 async function getClerk() {
@@ -38,10 +63,26 @@ const fill = createFillWorker({
   }
 });
 chrome.runtime.onConnect.addListener(fill.connect);
+
+async function recipesStatus() {
+  try {
+    const store = await getRecipeStore();
+    const meta = await listRecipeMetadata(store);
+    return {state: 'ok', ...meta};
+  } catch {
+    return {state: 'ok', recipeCount: 0, recipes: []};
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.watch === true) {
-    platform.then(() => watch.ingest(message, sender)).then(result => reply(result ?? {state: 'request_refused'}),
-      () => reply({state: 'needs_consent', custodyUnavailable: true}));
+    platform.then(() => watch.ingest(message, sender)).then(
+      result => reply(result ?? {state: 'request_refused', storage: mac ? 'mac-host' : 'memory'}),
+      () => reply({
+        state: 'needs_consent',
+        custodyUnavailable: true,
+        storage: mac ? 'mac-host' : 'memory',
+      }));
     return true;
   }
   if (message?.type === 'synthetic-fill') {
@@ -50,7 +91,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   const handle = async () => {
     if (message?.type === 'sign-out' && panelSender(sender)) await fill.request({action: 'pause'}, sender);
-    return handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture});
+    return handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture, recipesStatus});
   };
   handle().then(reply, () => reply({state: 'request_refused'}));
   return true;
@@ -59,3 +100,4 @@ chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true}).catch(() => {}
 
 // Test/dev hook (service worker global). Synthetic sessions only.
 globalThis.__cosmabotWatchDump = (tabId, origin) => watch.dump(tabId, origin);
+globalThis.__cosmabotRecipeStatus = () => recipesStatus();

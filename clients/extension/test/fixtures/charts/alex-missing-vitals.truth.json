@@ -1,0 +1,33 @@
+{
+  "meds": {
+    "state": "found",
+    "items": [
+      {"name": "Cetirizine", "dose": "10 mg", "route": "PO", "frequency": "daily", "status": "Active"}
+    ],
+    "listUpdatedAt": null
+  },
+  "allergies": {
+    "state": "found",
+    "items": [
+      {"substance": "Latex", "reaction": "Itching"}
+    ],
+    "listUpdatedAt": null
+  },
+  "problems": {
+    "state": "found",
+    "items": [
+      {"name": "Allergic rhinitis", "status": "Active"}
+    ],
+    "listUpdatedAt": null
+  },
+  "lastNote": {
+    "state": "found",
+    "note": {
+      "text": "Synthetic note. Vitals panel intentionally absent from this invented chart page.",
+      "date": "2026-08-12"
+    }
+  },
+  "vitals": {
+    "state": "not-found"
+  }
+}

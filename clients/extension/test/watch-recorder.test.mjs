@@ -51,7 +51,7 @@ test('pause stops DOM and action capture; resume restarts; state is visible via 
   assert.deepEqual(bucket.session.snapshot(), {state: STATES.RECORDING, capturing: true});
   worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender);
   const afterPause = worker.ingest({watch: true, t: 'watch-control', action: 'pause'}, sender);
-  assert.deepEqual(afterPause, {state: STATES.PAUSED, capturing: false});
+  assert.deepEqual(afterPause, {state: STATES.PAUSED, capturing: false, storage: 'memory'});
   const before = {rr: bucket.rr.length, acts: bucket.acts.length};
   worker.ingest({watch: true, t: 'rr', events: [{type: 3}]}, sender);
   worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 2}}, sender);
@@ -264,6 +264,28 @@ test('mutation fence: removing pause would keep capturing — pause clears captu
   assert.equal(session.state, STATES.PAUSED);
 });
 
+test('watch replies carry storage mac-host vs memory from requiresRawSession', () => {
+  const macWorker = createWatchWorker({
+    extensionId: profile.extensionId,
+    requiresRawSession: () => true,
+  });
+  const memWorker = createWatchWorker({
+    extensionId: profile.extensionId,
+    requiresRawSession: () => false,
+  });
+  const sender = watchSender();
+  assert.equal(macWorker.ingest({watch: true, t: 'watch-hello'}, sender).storage, 'mac-host');
+  assert.equal(memWorker.ingest({watch: true, t: 'watch-hello'}, sender).storage, 'memory');
+  assert.equal(
+    memWorker.ingest({watch: true, t: 'watch-control', action: 'accept'}, sender).storage,
+    'memory',
+  );
+  assert.equal(
+    memWorker.ingest({watch: true, t: 'watch-control', action: 'pause'}, sender).storage,
+    'memory',
+  );
+});
+
 test('rrweb is a runtime dependency from npm (MIT), not a committed bundle', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
   assert.equal(pkg.dependencies.rrweb, '2.4.0');
@@ -306,10 +328,75 @@ test('expiry, navigation, tab close and replacement discard data and consent', a
   assert.equal(worker.buckets.has('6\u0000' + origin), false);
   seed(6);
   send(6, {t: 'watch-control', action: 'pause'});
-  send(6, {t: 'watch-control', action: 'stop'});
+  await send(6, {t: 'watch-control', action: 'stop'});
   assert.deepEqual(worker.dump(6, origin), {state: 'needs_consent', rr: [], acts: []});
   seed(6);
   assert.equal(worker.dump(6, origin).rr.length, 1);
+});
+
+test('explicit stop persists via finishSession then discards buffers', async () => {
+  const dumps = [];
+  const worker = createWatchWorker({
+    extensionId: profile.extensionId,
+    async finishSession(dump) {
+      dumps.push({
+        rr: dump.rr.length,
+        acts: dump.acts.length,
+        typed: JSON.stringify(dump).includes('INVENTED-TYPED'),
+      });
+      return {stored: true, recipeCount: 1, recipes: [{id: 'recipe-synth-1', created_at: 1}]};
+    },
+  });
+  const sender = watchSender();
+  worker.ingest({watch: true, t: 'watch-control', action: 'accept'}, sender);
+  worker.ingest({watch: true, t: 'act', a: {type: 'type', value: {masked: true, length: 8}}}, sender);
+  worker.ingest({watch: true, t: 'rr', events: [{type: 2}]}, sender);
+  const stopped = await worker.ingest({watch: true, t: 'watch-control', action: 'stop'}, sender);
+  assert.equal(stopped.state, STATES.NEEDS_CONSENT);
+  assert.equal(stopped.recipe.stored, true);
+  assert.equal(stopped.recipe.recipeCount, 1);
+  assert.deepEqual(dumps, [{rr: 1, acts: 1, typed: false}]);
+  assert.deepEqual(worker.dump(7, 'http://127.0.0.1:8765'), {state: 'needs_consent', rr: [], acts: []});
+});
+
+test('duplicate stop persists at most once; post-stop events are dropped', async () => {
+  let releasePersist;
+  const persistGate = new Promise((resolve) => { releasePersist = resolve; });
+  const dumps = [];
+  const worker = createWatchWorker({
+    extensionId: profile.extensionId,
+    async finishSession(dump) {
+      dumps.push({rr: dump.rr.length, acts: dump.acts.length});
+      await persistGate;
+      return {stored: true, recipeCount: dumps.length};
+    },
+  });
+  const sender = watchSender();
+  worker.ingest({watch: true, t: 'watch-control', action: 'accept'}, sender);
+  worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender);
+  worker.ingest({watch: true, t: 'rr', events: [{type: 2}]}, sender);
+
+  const first = worker.ingest({watch: true, t: 'watch-control', action: 'stop'}, sender);
+  // While finishSession is awaiting, session must already be non-capturing.
+  assert.equal(worker.bucketFor(7, 'http://127.0.0.1:8765')?.session?.capturing, false);
+  assert.equal(
+    worker.ingest({watch: true, t: 'act', a: {type: 'click', ts: 99}}, sender).ignored,
+    true,
+  );
+  assert.equal(
+    worker.ingest({watch: true, t: 'rr', events: [{type: 3}]}, sender).ignored,
+    true,
+  );
+
+  const second = worker.ingest({watch: true, t: 'watch-control', action: 'stop'}, sender);
+  releasePersist();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.state, STATES.NEEDS_CONSENT);
+  assert.equal(b.state, STATES.NEEDS_CONSENT);
+  assert.equal(dumps.length, 1, 'finishSession must run once');
+  assert.deepEqual(dumps[0], {rr: 1, acts: 1});
+  assert.equal(a.recipe.stored, true);
+  assert.equal(b.recipe.stored, true);
 });
 
 test('durable capture waits for custody, drops pending consent on navigation and fails closed on loss', async () => {
