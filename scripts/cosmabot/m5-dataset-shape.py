@@ -1,7 +1,8 @@
 """Print the layout, key names and value types of 3 capture episodes. Never a value.
 
 For docs/cosmabot/m5-gate-runbook.md. Files and keys can carry data too, so any path part or
-key that is not a plain word is replaced. An episode is described only when its patient number
+key that is not a plain word is replaced. So is a key seen for fewer than 3 patients, because a
+real field name repeats and a name or drug used as a key mostly does not. An episode is described only when its patient number
 can be read and is not locked (OpenEMR pids 2, 7 and 10).
 
   uv run python scripts/cosmabot/m5-dataset-shape.py DATASET --out dataset-shape.json
@@ -46,19 +47,25 @@ def safe_path(path: Path) -> str:
     return "/".join(part(piece) for piece in pieces) + suffix
 
 
-def safe_key(key: str) -> str:
-    return key if re.fullmatch(r"[a-z_][A-Za-z_]{0,40}\d?", key) else "<key>"
+def key_names(value: Any) -> set[str]:
+    """Every plain-word key at any depth."""
+    if isinstance(value, dict):
+        own = {key for key in value if re.fullmatch(r"[a-z_][A-Za-z_]{0,40}\d?", key)}
+        return own.union(*(key_names(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(key_names(item) for item in value))
+    return set()
 
 
-def shape(value: Any) -> Any:
+def shape(value: Any, shown: set[str]) -> Any:
     """Key names and types only. List items are merged into one shape."""
     if isinstance(value, dict):
         merged: dict[str, list[Any]] = {}
         for key, item in value.items():
-            merged.setdefault(safe_key(key), []).append(item)
-        return {key: merge([shape(item) for item in items]) for key, items in sorted(merged.items())}
+            merged.setdefault(key if key in shown else "<key>", []).append(item)
+        return {key: merge([shape(item, shown) for item in items]) for key, items in sorted(merged.items())}
     if isinstance(value, list):
-        return [merge([shape(item) for item in value])] if value else []
+        return [merge([shape(item, shown) for item in value])] if value else []
     return "null" if value is None else type(value).__name__
 
 
@@ -130,7 +137,8 @@ def episodes(root: Path) -> Iterator[dict[str, Any]]:
 
 def describe(root: Path) -> dict[str, Any]:
     layout = Counter(safe_path(path.relative_to(root)) for path in sorted(root.rglob("*")) if path.is_file())
-    shapes: list[Any] = []
+    chosen: list[dict[str, Any]] = []
+    patients_by_key: dict[str, set[frozenset[int]]] = {}
     skipped: Counter[str] = Counter()
     total = 0
     for episode in episodes(root):
@@ -140,14 +148,20 @@ def describe(root: Path) -> dict[str, Any]:
             skipped["patient_number_not_found"] += 1
         elif numbers & LOCKED:
             skipped["locked_patient"] += 1
-        elif len(shapes) < 3:
-            shapes.append({name: shape(body) for name, body in episode.items() if name})
+        else:
+            for key in key_names(list(episode.values())):
+                patients_by_key.setdefault(key, set()).add(frozenset(numbers))
+            if len(chosen) < 3:
+                chosen.append(episode)
+    shown = {key for key, patients in patients_by_key.items() if len(patients) >= 3}
     return {
         "files": dict(layout.most_common(200)),
         "file_total": layout.total(),
         "episodes_found": total,
         "episodes_skipped": dict(skipped),
-        "episode_shapes": shapes,
+        "episode_shapes": [
+            {name: shape(body, shown) for name, body in episode.items() if name} for episode in chosen
+        ],
     }
 
 

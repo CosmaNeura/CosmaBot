@@ -4,7 +4,7 @@
  *
  *   run      extension in Chrome for Testing -> stored recipe -> native host -> local model
  *   control  the same page steps with no extension, to name Chrome's own background traffic
- *   capture  read `tcpdump -k NP` text and list where the watched processes sent packets
+ *   capture  read `tcpdump -k` text and list where the watched processes sent packets
  *   host     (started by `run`) the native runtime host, paired, with the Ollama adapter
  *
  * No product code joins recipe -> host -> model yet (g1-spine-verdict.md, Finding A), so
@@ -12,9 +12,9 @@
  */
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
-import {tmpdir} from 'node:os';
+import {homedir, tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
@@ -59,7 +59,8 @@ export function readNetLog(log, extensionOrigin) {
   const search = Object.entries({...MARKERS, ...CONTROLS}).map(([name, value]) => [name, needles(value)]);
   const hosts = {};
   const hits = {};
-  const extensionRequests = [];
+  const pageOrExtensionRequests = [];
+  const ours = [extensionOrigin, FIXTURE_ORIGIN];
   let sentBytes = 0;
   for (const event of log.events) {
     const name = names[event.type] ?? 'UNKNOWN';
@@ -68,7 +69,9 @@ export function readNetLog(log, extensionOrigin) {
       const {hostname} = new URL(params.url);
       if (!isLoopbackHost(hostname)) {
         hosts[hostname] = (hosts[hostname] ?? 0) + 1;
-        if (JSON.stringify(params).includes(extensionOrigin)) extensionRequests.push(hostname);
+        // The fixture page asks for nothing outside itself, and a content script's requests carry the
+        // page's origin. So any such request is a leak, even when its bytes are masked or packed.
+        if (ours.some(origin => JSON.stringify(params).includes(origin))) pageOrExtensionRequests.push(hostname);
       }
     }
     const haystack = [Buffer.from(JSON.stringify(params))];
@@ -93,16 +96,16 @@ export function readNetLog(log, extensionOrigin) {
     events: log.events.length,
     sent_bytes: sentBytes,
     external_hosts: hosts,
-    external_requests_naming_the_extension: extensionRequests,
+    external_requests_by_page_or_extension: pageOrExtensionRequests,
     marker_hits: found,
     controls_seen: controls,
     pass: controls.url && controls.body && log.events.length > 0
-      && Object.keys(found).length === 0 && extensionRequests.length === 0,
+      && Object.keys(found).length === 0 && pageOrExtensionRequests.length === 0,
   };
 }
 
-/** Summarise `tcpdump -nn -r FILE -k NP` text. Unreadable or control-free captures never pass. */
-export function readCapture(text, {pids = [], names = ['ollama'], control = 'curl'} = {}) {
+/** Summarise `tcpdump -nn -r FILE -k INPSD` text. Unreadable or control-free captures never pass. */
+export function readCapture(text, {pids = [], names = ['ollama'], quiet = ['watch-raw'], control = 'curl'} = {}) {
   const flows = {};
   let packets = 0;
   let unattributed = 0;
@@ -113,18 +116,20 @@ export function readCapture(text, {pids = [], names = ['ollama'], control = 'cur
     const owners = [...line.matchAll(/\be?proc ([^:(),]+):(\d+)/g)].map(m => [m[1].trim(), Number(m[2])]);
     if (!owners.length) { unattributed += 1; continue; }
     const ends = route.slice(1).map(end => end.replace(/\.\d+$/, ''));
-    const remote = ends.find(end => !isLoopbackHost(end));
+    const outside = ends.some(end => !isLoopbackHost(end));
+    const inbound = /[(,]\s*in[,)]/.test(line);
     for (const [name, pid] of new Map(owners.map(owner => [owner.join(':'), owner])).values()) {
       const flow = flows[`${name}:${pid}`] ??= {name, pid, loopback: 0, external: 0, external_ends: []};
-      if (!remote) { flow.loopback += 1; continue; }
+      if (!outside) { flow.loopback += 1; continue; }
       flow.external += 1;
-      const pair = ends.join(' > ');
-      if (!flow.external_ends.includes(pair) && flow.external_ends.length < 20) flow.external_ends.push(pair);
+      const far = ends[inbound ? 0 : 1]; // the other side only, so this Mac's address stays out
+      if (!flow.external_ends.includes(far) && flow.external_ends.length < 20) flow.external_ends.push(far);
     }
   }
   const all = Object.values(flows);
   const named = prefix => all.filter(flow => flow.name.toLowerCase().startsWith(prefix.toLowerCase()));
-  const watched = new Set([...names.flatMap(named), ...all.filter(flow => pids.includes(flow.pid))]);
+  // `quiet` processes are watched too, but a healthy one sends no packets at all.
+  const watched = new Set([...[...names, ...quiet].flatMap(named), ...all.filter(flow => pids.includes(flow.pid))]);
   const chrome = named('Google Chrome fo');
   const controls = {
     external_control_seen: named(control).some(flow => flow.external > 0),
@@ -141,6 +146,50 @@ export function readCapture(text, {pids = [], names = ['ollama'], control = 'cur
     pass: controls.external_control_seen && controls.every_watched_name_seen
       && [...watched].every(flow => flow.external === 0),
   };
+}
+
+const markersIn = text => Object.entries(MARKERS).filter(([, value]) => text.includes(value)).map(([name]) => name);
+
+/** What the watch steps showed. `custody` is null where there is no Mac raw store (dry runs). */
+export function judgeWatch({steps, dumpMarkers, fillStates, custody}) {
+  const empty = step => step.dom_events === 0 && step.actions === 0;
+  const checks = {
+    nothing_recorded_before_consent: empty(steps.before_consent),
+    recorded_after_consent: steps.recording.actions > 0 && steps.recording.dom_events > 0,
+    nothing_recorded_while_paused: steps.paused.state === 'paused' && empty(steps.paused),
+    nothing_recorded_after_stop: empty(steps.after_stop),
+    // Page text may sit in the local raw store. Typed text may not, even there.
+    no_typed_text_in_raw_store: dumpMarkers.every(name => name === 'page_text'),
+    fill_locked_out: fillStates.before !== 'killed' && fillStates.stop === 'killed' && fillStates.open_after === 'killed',
+    raw_file_encrypted_and_private: custody === null || (custody.files === 1 && custody.bytes > 0
+      && custody.mode === '600' && custody.markers.length === 0),
+    raw_file_gone_after_stop: custody === null || custody.files_after_stop === 0,
+  };
+  return {pass: Object.values(checks).every(Boolean), checks};
+}
+
+/** Memory limits for the next model try, or null to stop. */
+export function nextLimits(attempts) {
+  // Product limits first: one cold try, one warm. If the 2 GiB model-memory limit stopped the
+  // warm one, try once with it raised, so the egress check still sees a real model reply.
+  if (attempts.length < 2) return 'product';
+  return attempts.length === 2 && attempts[1].code === 'rss_limit' ? 'raised' : null;
+}
+
+export function judgeModel(attempts, refused) {
+  return {
+    model_replied: attempts.some(attempt => attempt.ok),
+    model_replied_within_product_limits: attempts.some(attempt => attempt.ok && attempt.limits === 'product'),
+    free_text_prompt_refused: refused.ok === false && refused.error.code === 'bad_request',
+  };
+}
+
+/** The joint run passes only when every part ran and every part held. */
+export function judgeRun({dry_run, error, watch, recipes, model, chrome_network}) {
+  return !error && chrome_network?.pass === true && watch?.pass === true
+    && (dry_run === true || watch.custody !== null)
+    && recipes?.stored > 0 && recipes.marker_hits.length === 0
+    && model?.model_replied === true && model.free_text_prompt_refused === true;
 }
 
 async function serveFixture() {
@@ -324,6 +373,12 @@ async function recordSession(send, extensionId) {
   };
   const banner = async id => Boolean(await page.find('data-cosmabot-watch', id));
 
+  const store = join(homedir(), 'Library/Application Support/com.cosmasos.watch-raw');
+  const rawFiles = async () => (await readdir(store).catch(() => [])).filter(name => /^[0-9A-F-]{36}$/.test(name));
+  const mac = process.platform === 'darwin';
+  const older = mac ? await rawFiles() : [];
+  const newFiles = async () => (await rawFiles()).filter(name => !older.includes(name));
+
   const steps = {};
   await waitFor('the consent banner', () => banner('accept'));
   await page.type('q', MARKERS.typed_before_consent);
@@ -334,6 +389,13 @@ async function recordSession(send, extensionId) {
   });
   await page.type('q', MARKERS.typed_recording);
   await page.type('secret', MARKERS.password);
+  let custody = null;
+  if (mac) {
+    const files = await newFiles(); // read before the dump, which empties the file
+    const bytes = files.length ? await readFile(join(store, files[0])) : Buffer.alloc(0);
+    const mode = files.length ? ((await stat(join(store, files[0]))).mode & 0o777).toString(8) : null;
+    custody = {files: files.length, bytes: bytes.length, mode, markers: markersIn(bytes.toString('latin1'))};
+  }
   steps.recording = await dump();
   await page.click('data-cosmabot-watch', 'pause');
   await waitFor('paused', () => banner('resume'));
@@ -343,10 +405,18 @@ async function recordSession(send, extensionId) {
   steps.paused = await dump();
   await page.click('data-cosmabot-watch', 'resume');
   await waitFor('recording again', () => banner('pause'));
+  // Each dump above emptied the raw store, so the recipe is made from what follows. The
+  // password goes in again, with no dump before Stop, so the recipe check can miss it only if
+  // the product dropped it.
   await page.type('q', MARKERS.typed_resumed);
+  await page.type('secret', MARKERS.password);
   await page.click('id', 'search-btn');
   await page.click('data-cosmabot-watch', 'stop'); // the watch-mode kill switch
   await waitFor('stopped', () => banner('accept'));
+  if (custody) {
+    await waitFor('the raw file to go', async () => (await newFiles()).length === 0, 5_000).catch(() => {});
+    custody.files_after_stop = (await newFiles()).length;
+  }
   await page.type('q', MARKERS.typed_after_stop);
   await page.click('id', 'nested-btn');
   steps.after_stop = await dump();
@@ -354,22 +424,12 @@ async function recordSession(send, extensionId) {
   const bytes = await waitFor('the stored recipe', () => inWorker(
     `chrome.storage.local.get('cosmabot_recipe_sqlite_v1').then(r => r.cosmabot_recipe_sqlite_v1 ?? null)`));
 
-  const fillStop = await stopFill(send, extensionId);
-  const holds = text => Object.entries(MARKERS).filter(([, value]) => text.includes(value)).map(([name]) => name);
-  const empty = step => step.dom_events === 0 && step.actions === 0;
-  const dumpHits = [...new Set(dumps.flatMap(holds))];
+  const fillStates = await stopFill(send, extensionId);
+  const dumpMarkers = [...new Set(dumps.flatMap(markersIn))];
   return {
     sqlite: Uint8Array.from(bytes),
-    report: {
-      steps,
-      nothing_recorded_before_consent: empty(steps.before_consent),
-      recorded_after_consent: steps.recording.actions > 0 && steps.recording.dom_events > 0,
-      nothing_recorded_while_paused: empty(steps.paused) && steps.paused.state === 'paused',
-      nothing_recorded_after_stop: empty(steps.after_stop),
-      fill_kill_switch: fillStop,
-      // Page text may sit in the local raw store; typed text may not, even there.
-      typed_text_in_local_raw_dump: dumpHits.filter(name => name !== 'page_text'),
-    },
+    report: {steps, fill_states: fillStates, custody, raw_store_markers: dumpMarkers,
+      ...judgeWatch({steps, dumpMarkers, fillStates, custody})},
   };
 }
 
@@ -391,8 +451,7 @@ async function stopFill(send, extensionId) {
       `chrome.runtime.sendMessage({type: 'synthetic-fill', action: '${action}'})`}, sessionId);
     return reply.result.value?.state ?? null;
   };
-  const states = {before: await ask('probe'), stop: await ask('kill'), open_after: await ask('open')};
-  return {states, locked_out: states.before !== 'killed' && states.stop === 'killed' && states.open_after === 'killed'};
+  return {before: await ask('probe'), stop: await ask('kill'), open_after: await ask('open')};
 }
 
 async function readRecipes(sqlite) {
@@ -450,10 +509,7 @@ async function runModel({recipe, url, dryRun, pids}) {
   const infer = (id, prompt) => ({version: 1, id, kind: 'model.infer', payload: {prompt}});
   const base = ['--ollama-url', url, ...(dryRun ? ['--dry-run'] : [])];
   const attempts = [];
-  // Product limits first: one cold try, one warm. If the 2 GiB model-memory limit stops both,
-  // try once with the limit raised, so the egress check still sees a real model reply.
-  for (const limits of ['product', 'product', 'raised']) {
-    if (limits === 'raised' && attempts.at(-1).code !== 'rss_limit') break;
+  for (let limits; (limits = nextLimits(attempts));) {
     const before = await memory(url);
     const started = performance.now();
     const [reply] = await askHost([infer('m5-recipe', JSON.stringify(recipe))],
@@ -462,15 +518,9 @@ async function runModel({recipe, url, dryRun, pids}) {
       limits, ok: reply.ok, code: reply.error?.code ?? null, reply_characters: reply.result?.text.length ?? 0,
       milliseconds: Math.round(performance.now() - started), memory_before: before, memory_after: await memory(url),
     });
-    if (reply.ok && attempts.length > 1) break;
   }
   const [refused] = await askHost([infer('m5-free-text', `Summarise: ${MARKERS.typed_recording}`)], base, pids);
-  return {
-    attempts,
-    model_replied: attempts.some(attempt => attempt.ok),
-    model_replied_within_product_limits: attempts.some(attempt => attempt.ok && attempt.limits === 'product'),
-    free_text_prompt_refused: refused.ok === false && refused.error.code === 'bad_request',
-  };
+  return {attempts, ...judgeModel(attempts, refused)};
 }
 
 async function hostMain(options) {
@@ -556,12 +606,8 @@ async function main() {
       dry_run: Boolean(options['dry-run']), error: failure?.message ?? null,
       watch, recipes: recipes && {stored: recipes.recipes.length, marker_hits: recipes.hits, list: recipes.recipes},
       model, chrome_network: netlog,
-      pass: !failure && netlog.pass && recipes.recipes.length > 0 && recipes.hits.length === 0
-        && watch.nothing_recorded_before_consent && watch.recorded_after_consent
-        && watch.nothing_recorded_while_paused && watch.nothing_recorded_after_stop
-        && watch.typed_text_in_local_raw_dump.length === 0 && watch.fill_kill_switch.locked_out
-        && model.model_replied && model.free_text_prompt_refused,
     };
+    report.pass = judgeRun(report);
     await save('joint-egress.json', report);
     console.log(`joint-egress: ${report.pass ? 'PASS' : 'NOT PASSED'}${failure ? ` (${failure.message})` : ''}`);
     return report.pass ? 0 : 1;

@@ -67,17 +67,23 @@ def test_collect_hashes_every_file_and_lists_what_is_missing(run_folder: Path) -
     assert packed == {f"results/{name}" for name in expected | {"manifest.json"}}
 
 
-@pytest.mark.parametrize("kind", ["absolute", "dotdot", "file_link", "folder_link", "sibling_prefix", "raw", "gone"])
+@pytest.mark.parametrize("kind", ["absolute", "dotdot", "file_link", "folder_link", "sibling_prefix", "raw", "raw_upper", "hard_link", "gone"])
 def test_collect_refuses_files_outside_the_run_folder(run_folder: Path, tmp_path: Path, kind: str) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text("outside")
+    (outside / "linked.txt").write_text("outside")
     sibling = tmp_path / "run-other"
     sibling.mkdir()
     (sibling / "secret.txt").write_text("outside")
     (run_folder / "link.txt").symlink_to(outside / "secret.txt")
     (run_folder / "folder").symlink_to(outside)
+    (run_folder / "RAW").mkdir(exist_ok=True)
+    (run_folder / "RAW" / "egress.txt").write_text("packets")
+    (run_folder / "hard.txt").hardlink_to(outside / "linked.txt")
     paths = {
+        "raw_upper": run_folder / "RAW" / "egress.txt",
+        "hard_link": run_folder / "hard.txt",
         "absolute": outside / "secret.txt",
         "dotdot": f"{run_folder}/../outside/secret.txt",
         "file_link": run_folder / "link.txt",
@@ -221,10 +227,12 @@ def test_shape_prints_no_value_and_skips_locked_or_unknown_patients(tmp_path: Pa
     rows.append({"url": "/interface/patient.php?set_pid=10", "locked_only_key": True})
     rows.append({"unknown_only_key": "Invented Person"})
     rows += [
-        {"meta": {"pid": 4}, "steps": [{"name": "Zed Canary"}, {"name": None, "x": 1.5}], "Zed Canary": 1},
-        {"meta": {"pid": 5}, "steps": []},
-        {"meta": {"pid": 6}, "steps": [], "note": "Zed Canary"},
+        {"meta": {"pid": 4}, "steps": [{"name": "Zed"}, {"name": None, "x": 1.5}], "Zed Canary": 1, "zedcanaryol": 1},
+        {"meta": {"pid": 5}, "steps": [{"name": "a", "x": 1.5}]},
+        {"meta": {"pid": 6}, "steps": [{"name": "a", "x": 1.5}], "note": "Zed Canary"},
         {"meta": {"pid": 8}, "fourth_only_key": 1},
+        # A value used as a key: seen for two patients only, however often.
+        *({"meta": {"pid": pid}, "steps": [], "zedcanaryol": 1} for pid in (4, 6, 6)),
     ]
     (folder / "episodes.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
     (tmp_path / "shots").mkdir()
@@ -233,9 +241,10 @@ def test_shape_prints_no_value_and_skips_locked_or_unknown_patients(tmp_path: Pa
     text = json.dumps(report)
     for hidden in ("Zed", "zed", "canary", "44", "Invented", "locked_only_key", "unknown_only_key", "fourth_only_key"):
         assert hidden not in text
-    assert report["episodes_found"] == 9
+    assert report["episodes_found"] == 12
     assert report["episodes_skipped"] == {"locked_patient": 4, "patient_number_not_found": 1}
     assert report["files"] == {"dataset/episodes.jsonl": 1, "<w>/<w>-<w>-<w>-<n>.png": 1}
+    assert len(report["episode_shapes"]) == 3
     assert report["episode_shapes"][0] == {
         "dataset/episodes.jsonl": {"<key>": "int", "meta": {"pid": "int"}, "steps": [{"name": "null | str", "x?": "float"}]}
     }
@@ -243,13 +252,13 @@ def test_shape_prints_no_value_and_skips_locked_or_unknown_patients(tmp_path: Pa
 
 def test_shape_reads_the_patient_number_from_an_episode_folder_name(tmp_path: Path) -> None:
     module = load("m5-dataset-shape")
-    for name in ("run_pid-10_lab", "run_pid-11_lab"):
+    for name in ("run_pid-10_lab", "run_pid-11_lab", "run_pid-12_lab", "run_pid-13_lab"):
         folder = tmp_path / "episodes" / name
         folder.mkdir(parents=True)
         (folder / "trace.json").write_text(json.dumps({"kind": "click"}))
     report = module.describe(tmp_path)
     assert report["episodes_skipped"] == {"locked_patient": 1}
-    assert report["episode_shapes"] == [{"run_<w>-<n>_<w>/trace.json": {"kind": "str"}}]
+    assert report["episode_shapes"] == [{"run_<w>-<n>_<w>/trace.json": {"kind": "str"}}] * 3
 
 
 # --- egress readers -------------------------------------------------------------------------
@@ -268,15 +277,18 @@ def node(expression: str, value: Any) -> Any:
 
 
 EXTENSION = "chrome-extension://synthetic"
+PAGE = "http://127.0.0.1:8765"
 TYPED = "ZZM5WHILERECORDING7302"
 
 
-def netlog(*extra: dict[str, Any], body: str = "ZZM5CONTROLBODY7309") -> dict[str, Any]:
+def netlog(
+    *extra: dict[str, Any], body: str = "ZZM5CONTROLBODY7309", url: str = "ZZM5CONTROLURL7308"
+) -> dict[str, Any]:
     sent = base64.b64encode(body.encode()).decode()
     return {
         "constants": {"logEventTypes": {"REQUEST": 1, "SOCKET_BYTES_SENT": 2}},
         "events": [
-            {"type": 1, "params": {"url": "http://127.0.0.1:8765/?control=ZZM5CONTROLURL7308"}},
+            {"type": 1, "params": {"url": f"http://127.0.0.1:8765/?control={url}", "initiator": PAGE}},
             {"type": 2, "params": {"byte_count": len(body), "bytes": sent}},
             {"type": 1, "params": {"url": "https://browser-vendor.example/ping", "initiator": "not an origin"}},
             *extra,
@@ -312,11 +324,14 @@ def test_netlog_finds_a_typed_marker_in_sent_bytes(shift: str, form: str) -> Non
 def test_netlog_fails_on_a_marker_in_a_url_an_extension_request_or_a_missing_control() -> None:
     in_url = {"type": 1, "params": {"url": f"https://elsewhere.example/?q={TYPED}"}}
     assert read_netlog(netlog(in_url))["pass"] is False
-    by_extension = {"type": 1, "params": {"url": "https://elsewhere.example/", "initiator": EXTENSION}}
-    report = read_netlog(netlog(by_extension))
-    assert (report["pass"], report["external_requests_naming_the_extension"]) == (False, ["elsewhere.example"])
+    # A content script's request carries the page's origin; a WebSocket hides what it sends.
+    for scheme, origin in (("https", EXTENSION), ("https", PAGE), ("wss", PAGE)):
+        request = {"type": 1, "params": {"url": f"{scheme}://elsewhere.example/", "initiator": origin}}
+        report = read_netlog(netlog(request))
+        assert (report["pass"], report["external_requests_by_page_or_extension"]) == (False, ["elsewhere.example"])
     # The log was not taken with sent bytes, so silence proves nothing.
     assert read_netlog(netlog(body="other"))["pass"] is False
+    assert read_netlog(netlog(url="other"))["pass"] is False
 
 
 CAPTURE = [
@@ -336,7 +351,7 @@ def test_capture_passes_when_only_unwatched_processes_leave_the_mac() -> None:
     report = read_capture(*CAPTURE)
     assert report["pass"] is True
     assert report["watched_pids_with_no_packets"] == [71]
-    assert report["chrome_for_testing"][0]["external_ends"] == ["192.0.2.5 > 198.51.100.9"]
+    assert report["chrome_for_testing"][0]["external_ends"] == ["198.51.100.9"]
 
 
 @pytest.mark.parametrize(
@@ -345,6 +360,7 @@ def test_capture_passes_when_only_unwatched_processes_leave_the_mac() -> None:
         "10:00:01 (en0, proc ollama:50, svc BE, out) IP 192.0.2.5.6000 > 198.51.100.1.443: Flags [S], length 0",
         "10:00:01 (en0, proc node:70, svc BE, out) IP6 2001:db8::5.6000 > 2001:db8::1.443: Flags [S], length 0",
         "10:00:01 (en0, proc mDNSResponder:9, eproc ollama:50, out) IP 192.0.2.5.6000 > 192.0.2.1.53: 1+ A? x. (9)",
+        "10:00:01 (en0, proc watch-raw:90, svc BE, out) IP 192.0.2.5.6000 > 198.51.100.1.443: Flags [S], length 0",
         "10:00:01 (en0, proc ollama:50, svc BE, in) IP 198.51.100.1.443 > 192.0.2.5.6000: Flags [S.], length 0",
     ],
 )
@@ -352,7 +368,124 @@ def test_capture_fails_when_a_watched_process_leaves_the_mac(line: str) -> None:
     assert read_capture(*CAPTURE, line)["pass"] is False
 
 
+def test_capture_lists_only_the_far_side() -> None:
+    inbound = "10:00:01 (en0, proc ollama:50, svc BE, in) IP 198.51.100.1.443 > 192.0.2.5.6000: Flags [S.], length 0"
+    ends = {flow["name"]: flow["external_ends"] for flow in read_capture(*CAPTURE, inbound)["watched"]}
+    assert ends["ollama"] == ["198.51.100.1"]
+
+
 def test_capture_without_its_controls_proves_nothing() -> None:
     assert read_capture(*CAPTURE[1:])["pass"] is False  # the model service was never seen
     assert read_capture(CAPTURE[0], *CAPTURE[2:])["pass"] is False  # outside traffic was never seen
     assert read_capture("")["pass"] is False
+
+
+# --- joint verdict --------------------------------------------------------------------------
+
+
+def step(state: str, dom: int = 0, actions: int = 0) -> dict[str, Any]:
+    return {"state": state, "dom_events": dom, "actions": actions}
+
+
+def watch_inputs() -> dict[str, Any]:
+    return {
+        "steps": {
+            "before_consent": step("needs_consent"), "recording": step("recording", 5, 2),
+            "paused": step("paused"), "after_stop": step("needs_consent"),
+        },
+        "dumpMarkers": ["page_text"],
+        "fillStates": {"before": "disabled", "stop": "killed", "open_after": "killed"},
+        "custody": {"files": 1, "bytes": 900, "mode": "600", "markers": [], "files_after_stop": 0},
+    }
+
+
+def test_watch_passes_with_and_without_a_mac_store() -> None:
+    assert node("m.judgeWatch(v)", watch_inputs())["pass"] is True
+    assert node("m.judgeWatch(v)", watch_inputs() | {"custody": None})["pass"] is True
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "failed"),
+    [
+        ("steps.before_consent.dom_events", 1, "nothing_recorded_before_consent"),
+        ("steps.before_consent.actions", 1, "nothing_recorded_before_consent"),
+        ("steps.recording.dom_events", 0, "recorded_after_consent"),
+        ("steps.recording.actions", 0, "recorded_after_consent"),
+        ("steps.paused.actions", 1, "nothing_recorded_while_paused"),
+        ("steps.paused.state", "recording", "nothing_recorded_while_paused"),
+        ("steps.after_stop.dom_events", 1, "nothing_recorded_after_stop"),
+        ("dumpMarkers", ["page_text", "password"], "no_typed_text_in_raw_store"),
+        ("fillStates.before", "killed", "fill_locked_out"),
+        ("fillStates.stop", None, "fill_locked_out"),
+        ("fillStates.open_after", "disabled", "fill_locked_out"),
+        ("custody.files", 0, "raw_file_encrypted_and_private"),
+        ("custody.bytes", 0, "raw_file_encrypted_and_private"),
+        ("custody.mode", "644", "raw_file_encrypted_and_private"),
+        ("custody.markers", ["page_text"], "raw_file_encrypted_and_private"),
+        ("custody.files_after_stop", 1, "raw_file_gone_after_stop"),
+    ],
+)
+def test_watch_fails_on_each_broken_step(path: str, value: Any, failed: str) -> None:
+    inputs = watch_inputs()
+    *parents, last = path.split(".")
+    target = inputs
+    for name in parents:
+        target = target[name]
+    target[last] = value
+    report = node("m.judgeWatch(v)", inputs)
+    assert report["pass"] is False
+    assert [name for name, ok in report["checks"].items() if not ok] == [failed]
+
+
+def run_report() -> dict[str, Any]:
+    return {
+        "dry_run": False, "error": None, "watch": {"pass": True, "custody": {}},
+        "recipes": {"stored": 1, "marker_hits": []},
+        "model": {"model_replied": True, "free_text_prompt_refused": True}, "chrome_network": {"pass": True},
+    }
+
+
+def test_joint_run_passes_only_when_every_part_ran_and_held() -> None:
+    assert node("m.judgeRun(v)", run_report()) is True
+    broken: list[dict[str, Any]] = [
+        {"error": "Chrome crashed"}, {"watch": None}, {"watch": {"pass": False, "custody": {}}},
+        {"watch": {"pass": True, "custody": None}},  # a real run must have looked at the Mac store
+        {"recipes": None}, {"recipes": {"stored": 0, "marker_hits": []}},
+        {"recipes": {"stored": 1, "marker_hits": ["password"]}}, {"model": None},
+        {"model": {"model_replied": False, "free_text_prompt_refused": True}},
+        {"model": {"model_replied": True, "free_text_prompt_refused": False}},
+        {"chrome_network": {"pass": False}}, {"chrome_network": None},
+    ]
+    assert node("v.map(report => m.judgeRun(report))", [run_report() | change for change in broken]) == [False] * 12
+    dry = run_report() | {"dry_run": True, "watch": {"pass": True, "custody": None}}
+    assert node("m.judgeRun(v)", dry) is True
+
+
+def test_model_limits_are_raised_only_after_two_product_tries_and_a_memory_stop() -> None:
+    ok, stopped, slow = ({"code": code} for code in (None, "rss_limit", "timeout"))
+    histories = [[], [stopped], [ok, ok], [stopped, slow], [slow, stopped], [stopped, stopped, ok]]
+    assert node("v.map(m.nextLimits)", histories) == ["product", "product", None, None, "raised", None]
+
+
+def test_model_verdict_separates_product_limits_and_needs_the_right_refusal() -> None:
+    refused = {"ok": False, "error": {"code": "bad_request"}}
+    raised_only = [{"ok": False, "limits": "product"}, {"ok": True, "limits": "raised"}]
+    assert node("m.judgeModel(v[0], v[1])", [raised_only, refused]) == {
+        "model_replied": True, "model_replied_within_product_limits": False, "free_text_prompt_refused": True,
+    }
+    for answer in ({"ok": True}, {"ok": False, "error": {"code": "transport"}}):
+        assert node("m.judgeModel(v[0], v[1])", [[], answer]) == {
+            "model_replied": False, "model_replied_within_product_limits": False, "free_text_prompt_refused": False,
+        }
+
+
+# --- runbook --------------------------------------------------------------------------------
+
+
+def test_runbook_pins_every_helper_script_as_it_is_now() -> None:
+    page = (SCRIPTS.parents[1] / "docs" / "cosmabot" / "m5-gate-runbook.md").read_text(encoding="utf-8")
+    pins = {line[66:]: line[:64] for line in page.splitlines() if line[64:].startswith("  scripts/cosmabot/m5-")}
+    actual = {
+        f"scripts/cosmabot/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest() for path in SCRIPTS.glob("m5-*")
+    }
+    assert len(actual) == 4 and pins == actual

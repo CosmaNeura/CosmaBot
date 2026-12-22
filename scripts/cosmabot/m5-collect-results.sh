@@ -5,7 +5,7 @@
 # which holds packet captures and browser logs and stays on the Mac. Works on macOS bash 3.2.
 set -euo pipefail
 
-EXPECTED="preflight.txt fit-check.json gpu-limit.txt joint-egress.json egress-chrome-control.json
+EXPECTED="preflight.txt fit-check.json gpu-limit.txt raw-custody.txt joint-egress.json egress-chrome-control.json
 egress-processes.json speech.txt dataset-shape.json e1-harness.json notes.md"
 
 refuse() { echo "refused: $1" >&2; exit 1; }
@@ -24,8 +24,13 @@ inside() {
   [ ! -L "$file" ] || refuse "symbolic link: $file"
   folder=$(cd "$(dirname "$file")" && pwd -P)
   file="$folder/$(basename "$file")"
+  # A hard link could be a second name for a file elsewhere.
+  [ -z "$(find "$file" -links +1)" ] || refuse "hard link: $file"
+  # Mac disks ignore letter case, so RAW/ is raw/.
+  case "$(printf '%s' "${file#"$run"/}" | tr '[:upper:]' '[:lower:]')" in
+    raw/*) refuse "raw captures stay on the Mac: $file" ;;
+  esac
   case "$file" in
-    "$run"/raw/*) refuse "raw captures stay on the Mac: $file" ;;
     "$run"/*) printf '%s\n' "${file#"$run"/}" ;;
     *) refuse "outside the run folder: $file" ;;
   esac
