@@ -249,6 +249,31 @@ They require explicit tests and recovery behavior. Agents carry that work
 through under the October 30, 2026 decision, subject to `DL-20261117-01`
 for this workstream.
 
+## Landing bashboard cards
+
+This section applies to cards worked through bashboard. For their workers and
+reviewers it replaces every instruction in this file to push a branch or open a
+pull request. All other rules in this file still apply to them and to the
+lander. Agents working outside bashboard, including Cursor cloud agents, keep
+following those instructions.
+
+- The bashboard lander may push card branches, open PRs and turn on auto-merge
+  for CosmaBot.
+- Workers and reviewers never push and never open PRs. Workers commit on the
+  card branch and stop when the card is ready to land. No other bashboard role
+  pushes without the owner's explicit word.
+- `main` changes only by PR with the required checks green. This means GitHub's
+  `main`; a local `main` may be fast-forwarded from it.
+- No force-push.
+- CI, Trivy scanning and the main branch ruleset stay intact.
+- The lander turns on auto-merge only as `docs/review-policy.md` section 7b
+  allows, at the exact head that will merge. A PR that misses its conditions
+  needs John's yes for that PR first. A new commit or a rebase resets this.
+  This section grants no exception to that policy or to `DL-20261117-01`.
+- Commit with the git identity configured on the machine (John's GitHub
+  noreply address) and sign commits with its SSH key. Never set another author
+  or committer, and never change the git config.
+
 ## Install, lint, and tests
 
 From the repository root. These commands match `.github/workflows/synth-ci.yml`.
