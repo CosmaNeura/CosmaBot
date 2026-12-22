@@ -1202,11 +1202,12 @@ def test_shared_words_no_longer_hold_and_bytes_stay_fixed(session, seeded, case_
         lambda q: q + " J",  # too short for any token search
         lambda q: q + " jordan",
         lambda q: q + " Order",  # a second copy of a word the question already has
-        lambda q: q + " life",  # in the closed vocabulary, so the outbound scan allows it
+        lambda q: q + " life",  # a closed-vocabulary word, which a word-list check alone would allow
         lambda q: q.replace("ordered", "Order"),  # swapped in, same number of matches
         lambda q: q.replace("teaching", "Teaching"),  # differs by case only
         lambda q: q + " ",
         lambda q: "",
+        lambda q: _FORMERLY_HELD["A09"]["WITHDRAWAL"],  # fixed text, but another topic's
     ],
 )
 @pytest.mark.parametrize("raw_note", ["Order screening for Jordan Synth 1984-03-17 SYN-99102", None])

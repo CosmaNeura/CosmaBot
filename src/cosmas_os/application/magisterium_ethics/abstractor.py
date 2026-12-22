@@ -79,8 +79,8 @@ def deidentify_and_abstract(
 ) -> tuple[AbstractRecord, str]:
     """Build the internal record and rendered abstract question.
 
-    ``raw_note`` is never read: the question depends on the template alone.
-    Callers pass the note so tests can show that it changes nothing.
+    ``raw_note`` is never read: the question depends on the template alone. The
+    parameter stays so callers need no change and tests can show it has no effect.
     """
     _ = raw_note
     if topic_code not in TOPIC_DEFAULT_TEMPLATE:
