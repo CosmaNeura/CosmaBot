@@ -148,7 +148,7 @@ test('E0-1: the recipe scan itself reports planted text in every kind of field',
 
 // --- Criterion 2: only the allowlisted chart fields, and the preview shows exactly them ---
 
-test('E0-2: chart payload drops extra fields at every depth and the preview equals what would be sent', () => {
+test('E0-2: chart payload drops extra snapshot, section and item fields and the preview equals what would be sent', () => {
   const extra = {note: 'zqcanary', patient: 'zqcanary', html: '<b>zqcanary</b>', screenshot: 'zqcanary'};
   const section = item => ({state: 'found', items: [{...item, ...extra}], ...extra});
   const snapshot = {

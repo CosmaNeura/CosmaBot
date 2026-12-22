@@ -16,7 +16,7 @@ This sheet is evidence for John's decision. It is not the go/no-go. Every result
 | 6 | Kill switch tested | **PASS on synthetic fixtures, for form fill only.** It does not stop watch recording (Finding C) | A recheck during the joint Mac run; John's call on Finding C |
 | 7 | No audio leaves the Mac in the local speech arm | **NOT RUN HERE.** This repository has no real local speech arm to run. Linux proves the scoring code opens no network connection | A speech run on the Mac with traffic captured |
 
-**What this means for the gate.** No leak was seen on any path that is wired today. Two criteria are not fully met by the code as written (2 and 3), and one has no evidence from this host (7). The gate's own rule is that nothing proceeds to E1 until it is fixed, so John decides whether the open items block E1 or are accepted for the synthetic alpha.
+**What this means for the gate.** No leak was seen on any path that is wired today. "Wired today" has one exception by design: sign-in traffic to Clerk, which carries no page data (Finding F). Two criteria are not fully met by the code as written (2 and 3), and one has no evidence from this host (7). The gate's own rule is that nothing proceeds to E1 until it is fixed, so John decides whether the open items block E1 or are accepted for the synthetic alpha.
 
 ## 1. Zero typed values and zero PHI in recipes: PASS on synthetic fixtures
 
@@ -32,7 +32,7 @@ Limit: the browser is mocked and the pages are invented fixtures. "100%" means a
 What passes:
 
 - New: [e0-privacy.test.mjs:151](../../clients/extension/test/e0-privacy.test.mjs#L151) checks that the chart payload is exactly the §9.5 fields. A note, patient name, HTML and screenshot planted beside the allowed fields at the top, section and item levels are dropped, unquoted vitals are dropped, and a section the reader is unsure of sends nothing. The preview lists exactly what the payload holds.
-- Existing: `data-flow-egress.test.mjs` runs capture to stored recipe with network calls intercepted and sees none. `cb05-egress.test.mjs` checks that the recipe and chart modules contain no network code and pins the manifest's host list to loopback plus one test host, `http://openemr`, which is not a loopback address. The extension's own pages may connect only to `http://127.0.0.1:8766`. Same command and CI step as criterion 1.
+- Existing: `data-flow-egress.test.mjs` runs capture to stored recipe with network calls intercepted and sees none. `cb05-egress.test.mjs` checks that the recipe and chart modules contain no network code and pins the manifest's host list to loopback plus one test host, `http://openemr`, which is not a loopback address. The source manifest lets the extension's own pages connect only to `http://127.0.0.1:8766`; a build that can sign in adds one outside host (Finding F). Same command and CI step as criterion 1.
 - The native model host refuses non-loopback addresses and redirects: runtime-host tests, **101 tests, 100 pass, 0 fail, 1 Mac-only skip**. CI: `desktop-recorder-neutral`, step "CosmaBot runtime-host lint typecheck build test" ([synth-ci.yml:650](../../.github/workflows/synth-ci.yml#L650)). Ticket transport: **12 pass**, step "CosmaBot ticket-transport schema and loopback e2e" ([synth-ci.yml:644](../../.github/workflows/synth-ci.yml#L644)).
 
 What does not:
@@ -72,7 +72,7 @@ Limits: it covers form fill only (Finding C). The kill is remembered for the bro
 
 ## 7. No audio leaves the Mac: NOT RUN HERE
 
-The repository has scoring code for the speech arms, but no code that runs a real local recognizer. The harness takes "bytes of audio sent" as a number reported to it; it does not measure traffic.
+The repository has scoring code for the speech arms, but no code that runs the real local recognizers in those arms (Parakeet, MedASR, Whisper). The Apple app has a separate on-device speech plugin, which is not one of the arms and was not tested here. The harness takes "bytes of audio sent" as a number reported to it; it does not measure traffic.
 
 What Linux does prove:
 
@@ -91,6 +91,8 @@ What Linux does prove:
 **D. Some page text goes to the local Box API.** The extension posts schedule rows from the invented fixture ([worker-core.mjs:28](../../clients/extension/src/worker-core.mjs#L28)) and the fill form's current values ([worker.mjs:113](../../clients/extension/src/approval/worker.mjs#L113)). Both work on fixture pages only, and the address is this machine, `127.0.0.1:8766` ([local-profile.json:4](../../clients/extension/local-profile.json#L4)). It would become egress if that address were ever changed to a hosted one. *Suggested fix:* treat any change to that address as an E0 re-test.
 
 **E. Four ethics cases are held by an over-strict check, not sent.** In A05 (one of its two topics), A09, A17 and B07, a note word such as "Order", "Refer" or "Withdraw" also appears inside the fixed question, so [abstractor.py:101](../../src/cosmas_os/application/magisterium_ethics/abstractor.py#L101) treats the question as a leak. This is safe, but a clinician would see a hold and get no ruling. *Suggested fix:* a card before gate ET (Dec 30), which measures rulings on the full set.
+
+**F. A build that can sign in talks to one outside host: Clerk's development service.** [build.mjs:9](../../clients/extension/build.mjs#L9) adds a `https://<name>.clerk.accounts.dev` address to the allowed connections. Sign-in sends what the user types into the CosmaBot sign-in form, their identifier and password, to Clerk ([worker-core.mjs:50](../../clients/extension/src/worker-core.mjs#L50)), and each Box call first fetches a session token ([worker-core.mjs:11](../../clients/extension/src/worker-core.mjs#L11)). From reading the code, no page text, chart field or recipe is passed to Clerk. That traffic was not captured here. *Suggested fix:* list the Clerk host as expected traffic in the joint Mac egress run and check that nothing else is in it. John should confirm that typing a CosmaBot login is not what the "typed text" rule means.
 
 ## New tests and the mutations they catch
 
@@ -155,6 +157,8 @@ A fresh, read-only review by Claude Opus 5.5 at high effort is required under [r
 - Finding C: whether the kill switch should also stop recording.
 - Finding D: page text sent to the local Box API, safe only while that address is this machine.
 - Finding E: four ethics cases held instead of ruled on.
+- Finding F: sign-in traffic to Clerk's development host, not yet captured or checked.
+- Backend shard 1 is not green on this host because `shellcheck` and a Swift compiler are missing. CI has to show it green.
 
 Decision (accept / do not accept / accept with conditions): ______________________________
 
