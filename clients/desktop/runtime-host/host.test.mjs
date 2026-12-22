@@ -5,7 +5,12 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {PROTOCOL_VERSION} from './constants.mjs';
 import {createRuntimeHost} from './host.mjs';
+import {createPairingState} from './pairing.mjs';
+import {createMlxProvider} from './providers/mlx.mjs';
+import {createOllamaProvider} from './providers/ollama.mjs';
+import {ProviderError} from './providers/provider.mjs';
 import {createStubModelProvider} from './providers/stub.mjs';
+import {RECIPE_PROMPT} from './test-fixtures/recipe-prompt.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 
@@ -112,4 +117,138 @@ test('paired non-stub model receives only action kinds from validated recipes', 
   };
   assert.equal((await infer(JSON.stringify(recipe))).ok, true);
   assert.deepEqual(calls, [{actions: ['click']}]);
+});
+
+test('unexpected errors never relay their text; known errors keep their code', async () => {
+  const failing = (error) =>
+    createRuntimeHost({
+      pairingEnabled: true,
+      readMemory: () => ({rssBytes: 1, swapUsedBytes: 0}),
+      provider: {
+        id: 'failing',
+        complete: async () => {
+          throw error;
+        },
+      },
+    }).handle(request({kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}));
+
+  const unknown = await failing(new Error('synthetic prompt text at /synthetic/path'));
+  assert.deepEqual(unknown.error, {code: 'internal', message: 'request failed'});
+  const known = await failing(new ProviderError('http', 'local model HTTP 500'));
+  assert.deepEqual(known.error, {code: 'http', message: 'local model HTTP 500'});
+});
+
+const quiet = {pairingEnabled: true, readMemory: () => ({rssBytes: 1, swapUsedBytes: 0})};
+const infer = {kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}};
+
+/** Provider that ignores its signal and returns only when released. */
+function stubbornProvider() {
+  const started = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  return {
+    started: started.promise,
+    release: released.resolve,
+    provider: {
+      id: 'stubborn',
+      async complete() {
+        started.resolve();
+        await released.promise;
+        return {text: 'should-not-surface'};
+      },
+    },
+  };
+}
+
+test('pairing accepts only real booleans', () => {
+  for (const value of ['true', 1, {}, null]) {
+    const host = createRuntimeHost({pairingEnabled: value});
+    assert.equal(host.pairing.isEnabled(), false);
+    assert.throws(() => host.pairing.setEnabled(value), {code: 'bad_type'});
+    assert.equal(createPairingState({enabled: value}).isEnabled(), false);
+  }
+  assert.throws(() => createPairingState().assertAllows(undefined), {code: 'bad_type'});
+});
+
+test('turning pairing off revokes a running job, even if pairing comes back on', async () => {
+  const job = stubbornProvider();
+  const host = createRuntimeHost({...quiet, provider: job.provider});
+  const reply = host.handle(request(infer));
+  await job.started;
+  host.pairing.setEnabled(false);
+  host.pairing.setEnabled(true);
+  job.release();
+  assert.equal((await reply).error.code, 'pairing_disabled');
+  assert.equal((await host.handle(request(infer))).ok, true);
+});
+
+test('closing the host revokes running jobs and refuses new ones', async () => {
+  const job = stubbornProvider();
+  const host = createRuntimeHost({...quiet, provider: job.provider});
+  const reply = host.handle(request(infer));
+  await job.started;
+  host.close();
+  job.release();
+  assert.equal((await reply).error.code, 'closed');
+  assert.equal((await host.handle(request(infer))).error.code, 'closed');
+});
+
+test('a provider without text is refused, not reported as success', async () => {
+  for (const result of [{}, null, undefined, {text: 5}]) {
+    const host = createRuntimeHost({...quiet, provider: {id: 'empty', complete: async () => result}});
+    assert.equal((await host.handle(request(infer))).error.code, 'bad_response');
+  }
+});
+
+test('adapter failures do not relay prompt text or paths', async () => {
+  for (const create of [createOllamaProvider, createMlxProvider]) {
+    const provider = create({
+      transport: async () => {
+        throw new Error('synthetic prompt at /synthetic/path');
+      },
+    });
+    const {error} = await createRuntimeHost({...quiet, provider}).handle(request(infer));
+    assert.deepEqual(error, {code: 'transport', message: `${provider.id} transport failed`});
+  }
+});
+
+test('turning pairing off in the same tick as a request revokes it', async () => {
+  const host = createRuntimeHost(quiet);
+  const reply = host.handle(request(infer));
+  host.pairing.setEnabled(false);
+  assert.equal((await reply).error.code, 'pairing_disabled');
+});
+
+test('host refuses an invalid model provider at creation', () => {
+  for (const provider of [{}, 'stub', {id: '', complete() {}}, {id: 'x'}, {complete() {}}]) {
+    assert.throws(() => createRuntimeHost({provider}), {code: 'bad_provider'});
+  }
+});
+
+test('host passes its poll interval to the watchdog', () => {
+  assert.throws(() => createRuntimeHost({pollIntervalMs: 0}), {code: 'bad_config'});
+});
+
+test('every provider but the stub is behind the recipe filter', async () => {
+  for (const id of ['ollama', 'mlx', 'unknown', 'STUB']) {
+    const prompts = [];
+    const provider = {
+      id,
+      async complete({prompt}) {
+        prompts.push(prompt);
+        return {text: 'ok'};
+      },
+    };
+    const host = createRuntimeHost({...quiet, provider});
+    const free = await host.handle(request({kind: 'model.infer', payload: {prompt: 'INVENTED-FREE-TEXT'}}));
+    assert.equal(free.error.code, 'bad_request', id);
+    assert.equal((await host.handle(request(infer))).ok, true, id);
+    assert.deepEqual(prompts, ['{"actions":["click"]}'], id);
+  }
+});
+
+test('host applies its message size limit', async () => {
+  const host = createRuntimeHost({maxMessageBytes: 120});
+  assert.equal((await host.handle(request({}))).ok, true);
+  const large = await host.handle(request({kind: 'model.infer', payload: {prompt: 'x'.repeat(120)}}));
+  assert.equal(large.error.code, 'oversize');
 });

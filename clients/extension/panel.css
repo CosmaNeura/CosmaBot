@@ -309,3 +309,12 @@ summary:focus-visible,
     scroll-behavior: auto !important;
   }
 }
+
+#fill-approval { border-top: 1px solid #cbd5e1; margin-top: 1rem; }
+#fill-approval h2 { font-size: 1.15rem; }
+#fill-approval #fill-fields { padding-inline-start: 1.5rem; }
+#fill-approval #fill-fields li { margin-block: .75rem; overflow-wrap: anywhere; }
+#fill-approval #fill-fields p { margin-block: .25rem; white-space: pre-wrap; }
+#fill-approval #fill-fields input { display: block; width: 100%; box-sizing: border-box; }
+#fill-approval .fill-source { background: #e2e8f0; color: #0f172a; border-radius: .25rem; padding: .15rem .4rem; }
+#fill-approval .fill-actions { display: flex; flex-wrap: wrap; gap: .4rem; }

@@ -4,7 +4,7 @@ export function panelSender(sender) {
   return sender?.id === profile.extensionId && sender?.url === `${profile.extensionOrigin}/panel.html` && !sender.tab;
 }
 export async function boxCall(getClerk, fetcher, path, body) {
-  if (!['/workspace/extension-session', '/workspace/screen-observations'].includes(path)) return denied();
+  if (!['/workspace/extension-session', '/workspace/screen-observations', '/workspace/synthetic-fill'].includes(path)) return denied();
   try {
     const clerk = await getClerk();
     if (!clerk?.session || clerk.session.status !== 'active' || clerk.organization?.id !== clerk.proofOrganization) return {state: 'sign_in_required'};

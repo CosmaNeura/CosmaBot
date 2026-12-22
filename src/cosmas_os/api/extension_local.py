@@ -37,7 +37,7 @@ class ScreenBody(BaseModel):
 
 
 def create_app(profile: LocalExtensionProfile, session_factory: Callable[[], Session],
-               verifier: TokenVerifier | None = None) -> FastAPI:
+               verifier: TokenVerifier | None = None, *, enable_fill: bool = False) -> FastAPI:
     runtime = profile.auth_settings()
     selected_verifier = verifier or ClerkTokenVerifier(runtime)
     app = FastAPI(title="CosmaBot local extension proof", docs_url=None, redoc_url=None,
@@ -111,13 +111,17 @@ def create_app(profile: LocalExtensionProfile, session_factory: Callable[[], Ses
         return observe(PostgresObservationStore(session), actor.box_id, actor.principal_id,
                        [row.model_dump() for row in body.rows], recheck)
 
+    if enable_fill:
+        from cosmas_os.api.extension_local_fill import install_synthetic_fill
+        install_synthetic_fill(app, get_session, identity)
+
     return app
 
 
-def local_app() -> FastAPI:
+def local_app(*, enable_fill: bool = False) -> FastAPI:
     profile = LocalExtensionProfile.from_env()
     # Do not enable SQL statement/parameter logging on the local evidence path.
     from sqlalchemy import create_engine
 
     engine = create_engine(profile.database_url, echo=False, hide_parameters=True, pool_pre_ping=True)
-    return create_app(profile, make_session_factory(engine))
+    return create_app(profile, make_session_factory(engine), enable_fill=enable_fill)

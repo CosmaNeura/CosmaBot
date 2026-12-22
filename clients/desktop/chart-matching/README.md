@@ -1,0 +1,9 @@
+# Local chart matching
+
+This package compares a bound chart snapshot with speaker-labelled visit turns. The result is reviewable evidence and a proposed medication list for the desktop. The package has no EHR write path, cloud transport, model weights or live integration.
+
+1. Create a session with `createChartMatcher({catalog})` and call `capture({snapshot, visitId, patientGuardToken})` from the trusted chart reader. The reviewed draft shape is CB-05 at `30437da8`, in `clients/extension/src/chart/types.mjs`.
+2. Call `reconcile({visitId, patientGuardToken}, {visitId, turns})` with the current context. Each turn has an `id`, a `speaker` of `patient`, `clinician` or `unknown`, and verbatim `text`. Use `invalidate()` on session changes. The caller must discard results for a stale visit or chart generation.
+3. Present chart and visit evidence with every conflict or proposed edit. The verifier recognizes only the full-turn forms defined in [match.mjs](match.mjs). Related or fuzzy drug names, duplicate rows, conditional statements, unknown coverage and unresolved starts require review. The optional loopback proposal adapter corroborates a deterministic candidate and is disabled unless a caller explicitly passes it as `propose`.
+
+Run `npm test` from this folder or run the extension package’s `pnpm test` command, which collects these tests in `web-test-build`. Run `npm run score` for the fixed invented corpus. Strict X1 scores count chart-list rows. Paired X1 lift includes pending starts with the same scoring rule in both arms. X2 prints the aligned reference and hypothesis terms and reports exact and assisted results. X3 includes an unsupported paraphrase to show where the literal verifier misses a genuine conflict. These scores describe the bundled examples and do not measure clinical or model accuracy.

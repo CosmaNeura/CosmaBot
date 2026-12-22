@@ -11,7 +11,7 @@ if (config.issuer) manifest.content_security_policy.extension_pages =
 await mkdir(new URL('./dist/', import.meta.url), {recursive: true});
 // sql.js references Node fs/path/crypto in dead branches; stub them for Chrome.
 const sqlJsNodeStub = './sqljs-node-stub.mjs';
-const application = await build({absWorkingDir: import.meta.dirname, entryPoints: ['src/worker.mjs', 'src/panel.mjs'],
+const application = await build({absWorkingDir: import.meta.dirname, entryPoints: {worker: 'src/worker.mjs', panel: 'src/panel.mjs', 'fill-fixture': 'src/executor/fixture.mjs'},
   outdir: 'dist', bundle: true, platform: 'browser', format: 'esm', target: 'chrome120',
   minify: true, sourcemap: false, metafile: true,
   alias: {fs: sqlJsNodeStub, path: sqlJsNodeStub, crypto: sqlJsNodeStub},
@@ -25,7 +25,7 @@ for (const result of [application, content])
 await writeFile(new URL('./dist/bundle-audit.json', import.meta.url), JSON.stringify({
   bundled: true, externalImports: [], inputs: Object.keys(application.metafile.inputs)
 }, null, 2) + '\n');
-for (const file of ['panel.html', 'panel.css']) await copyFile(new URL(`./${file}`, import.meta.url), new URL(`./dist/${file}`, import.meta.url));
+for (const file of ['panel.html', 'panel.css', 'fill-fixture.html']) await copyFile(new URL(`./${file}`, import.meta.url), new URL(`./dist/${file}`, import.meta.url));
 // Ship sql.js WASM next to the worker so sql.js never fetches a remote binary.
 await copyFile(
   new URL('./node_modules/sql.js/dist/sql-wasm.wasm', import.meta.url),

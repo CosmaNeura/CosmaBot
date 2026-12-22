@@ -1,0 +1,58 @@
+{
+  "dataset_kind": "primock57_synthetic_calibration_v1",
+  "hardware_note": "Synthetic mock-GP calibration corpus verifying Omi WER & formulary drug-term scorer parity on Linux CI. Live 55-file PriMock57 audio execution on Apple M5 32 GB runs via `uv run python -m cosmas_os.eval_harness run-speech --bundle <m5-bundle.json>`.",
+  "held_out_consult_ids": [
+    "primock-heldout-01",
+    "primock-heldout-02"
+  ],
+  "scored_consults": [
+    {
+      "consult_id": "primock-synth-01",
+      "reference_text": "Good morning I am Doctor Patel. Let us review your lisinopril ten milligrams daily and your metformin five hundred milligrams twice daily for blood pressure and glucose."
+    },
+    {
+      "consult_id": "primock-synth-02",
+      "reference_text": "We will continue atorvastatin twenty milligrams nightly and check a routine lipid panel next week. Please report any muscle soreness."
+    },
+    {
+      "consult_id": "primock-synth-03",
+      "reference_text": "For your seasonal wheeze keep using albuterol two puffs as needed and continue omeprazole twenty milligrams before breakfast."
+    },
+    {
+      "consult_id": "primock-synth-04",
+      "reference_text": "Your thyroid check looks stable so stay on levothyroxine fifty micrograms every morning on an empty stomach and continue amlodipine five milligrams."
+    }
+  ],
+  "arms": {
+    "scribe_cloud": {
+      "audio_egress_bytes": 1920000,
+      "peak_memory_gb": 0.18,
+      "hypotheses": {
+        "primock-synth-01": "Good morning I'm Doctor Patel. Let's review your lisinopril ten milligrams daily and your metformin five hundred milligrams twice daily for blood pressure and glucose.",
+        "primock-synth-02": "We will continue atorvastatin twenty milligrams nightly and check a routine lipid panel next week. Please report any muscle pain.",
+        "primock-synth-03": "For your seasonal wheeze keep using albuterol two puffs as needed and continue omeprazole twenty milligrams before breakfast.",
+        "primock-synth-04": "Your thyroid test looks stable so stay on levothyroxine fifty micrograms every morning on an empty stomach and continue amlodipine five milligrams."
+      }
+    },
+    "whisper_large_v3_turbo": {
+      "audio_egress_bytes": 0,
+      "peak_memory_gb": 1.74,
+      "hypotheses": {
+        "primock-synth-01": "Good morning I am Doctor Patel. Let us review your lisinopril 10 milligrams daily and your metformin five hundred milligrams twice daily for blood pressure and glucose.",
+        "primock-synth-02": "We will continue atorvastatin twenty milligrams nightly and order a routine lipid panel next week. Please report any muscle soreness.",
+        "primock-synth-03": "For your seasonal wheeze keep using albuterol two puffs as needed and continue omeprazol twenty milligrams before breakfast.",
+        "primock-synth-04": "Your thyroid check looks stable so stay on levothyroxine fifty micrograms each morning on an empty stomach and continue amlodipine five milligrams."
+      }
+    },
+    "parakeet_tdt_0_6b_v2": {
+      "audio_egress_bytes": 0,
+      "peak_memory_gb": 1.38,
+      "hypotheses": {
+        "primock-synth-01": "Good morning I'm Doctor Patel. Let's review your lisinopril ten milligrams daily and your metforman five hundred milligrams twice daily for blood pressure and glucose.",
+        "primock-synth-02": "We will continue atorvastatin twenty milligrams nightly and check a routine lipid panel next week. Please report any muscle soreness.",
+        "primock-synth-03": "For your seasonal wheeze keep using albuterol two puffs as needed and continue omeprazole twenty milligrams before breakfast.",
+        "primock-synth-04": "Your thyroid check looks stable so stay on levothyroxin fifty micrograms every morning on an empty stomach and continue amlodipine five milligrams."
+      }
+    }
+  }
+}

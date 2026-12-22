@@ -29,10 +29,11 @@ export function encodeFrame(message, options = {}) {
 }
 
 /**
- * Decode the next frame from a buffer. Returns null if incomplete.
+ * Split the next frame off a buffer. Returns null if incomplete.
+ * The body stays raw: the strict schema is the only JSON parser for requests.
  * @param {Buffer} buffer
  * @param {{maxMessageBytes?: number}} [options]
- * @returns {{message: object, rest: Buffer} | null}
+ * @returns {{body: Buffer, rest: Buffer} | null}
  */
 export function tryDecodeFrame(buffer, options = {}) {
   const maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
@@ -48,12 +49,5 @@ export function tryDecodeFrame(buffer, options = {}) {
     throw new FramingError('oversize', `frame length ${length} exceeds ${maxMessageBytes}`);
   }
   if (buffer.byteLength < 4 + length) return null;
-  const body = buffer.subarray(4, 4 + length);
-  let message;
-  try {
-    message = JSON.parse(body.toString('utf8'));
-  } catch {
-    throw new FramingError('bad_type', 'frame body is not valid JSON');
-  }
-  return {message, rest: buffer.subarray(4 + length)};
+  return {body: buffer.subarray(4, 4 + length), rest: buffer.subarray(4 + length)};
 }

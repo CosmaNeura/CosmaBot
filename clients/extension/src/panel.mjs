@@ -1,3 +1,4 @@
+import {attachApprovalPanel} from './approval/panel.mjs';
 import {
   bindTabs,
   focusSignIn,
@@ -14,7 +15,10 @@ async function send(message) {
   renderResult(document, {state: 'loading'});
   try {
     const response = await chrome.runtime.sendMessage(message);
-    if (revision === current) renderResult(document, response);
+    if (revision === current) {
+      renderResult(document, response);
+      if (['connect', 'sign-in', 'sign-out'].includes(message.type)) void refreshApproval?.();
+    }
   } catch {
     if (revision === current) renderResult(document, {state: 'box_unavailable'});
   }
@@ -86,6 +90,8 @@ bindTabs(document, {
   },
 });
 selectTab(document, 'today');
+
+const refreshApproval = attachApprovalPanel(document, (message) => chrome.runtime.sendMessage(message));
 
 void send({type: 'connect'});
 void sendRecipes();

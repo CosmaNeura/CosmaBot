@@ -1,0 +1,10 @@
+{
+  "name": "@cosmasos/chart-matching",
+  "private": true,
+  "type": "module",
+  "exports": "./match.mjs",
+  "scripts": {
+    "test": "node test.mjs",
+    "score": "node score.mjs"
+  }
+}

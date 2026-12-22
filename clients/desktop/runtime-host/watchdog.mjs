@@ -8,6 +8,7 @@ import {promisify} from 'node:util';
 import {
   DEFAULT_MAX_RSS_BYTES,
   DEFAULT_MAX_SWAP_GROWTH_BYTES,
+  DEFAULT_POLL_INTERVAL_MS,
 } from './constants.mjs';
 
 export class WatchdogError extends Error {
@@ -64,7 +65,7 @@ const runFileDefault = promisify(execFile);
 export function createMemoryWatchdog(options = {}) {
   const maxRssBytes = options.maxRssBytes ?? DEFAULT_MAX_RSS_BYTES;
   const maxSwapGrowthBytes = options.maxSwapGrowthBytes ?? DEFAULT_MAX_SWAP_GROWTH_BYTES;
-  const pollIntervalMs = options.pollIntervalMs ?? 25;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const readMemory = options.readMemory ?? defaultReadMemory;
 
   if (!Number.isFinite(maxRssBytes) || maxRssBytes < 1) {
@@ -72,6 +73,9 @@ export function createMemoryWatchdog(options = {}) {
   }
   if (!Number.isFinite(maxSwapGrowthBytes) || maxSwapGrowthBytes < 1) {
     throw new WatchdogError('bad_config', 'maxSwapGrowthBytes must be a positive number');
+  }
+  if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1 || pollIntervalMs > 10_000) {
+    throw new WatchdogError('bad_config', 'pollIntervalMs must be an integer from 1 to 10000');
   }
   if (typeof readMemory !== 'function') {
     throw new WatchdogError('bad_config', 'readMemory must be a function');
@@ -97,28 +101,33 @@ export function createMemoryWatchdog(options = {}) {
 
   /**
    * Run async work while polling memory. Aborts via AbortController when limits trip.
+   * Settles only once the work settles, so the caller's in-flight slot stays honest.
+   * A tripped limit or outer abort always wins, even if the work ignored it and returned.
    * @template T
    * @param {(signal: AbortSignal) => Promise<T>} work
+   * @param {{signal?: AbortSignal}} [runOptions] outer abort (request timeout)
    * @returns {Promise<T>}
    */
-  async function run(work) {
+  async function run(work, {signal: outer} = {}) {
     if (typeof work !== 'function') {
       throw new WatchdogError('bad_type', 'work must be a function');
     }
-    const baseline = await Promise.resolve(readMemory());
-    assertSnapshot(baseline, 'baseline');
+    const baseline = await readMemory();
     // Fail closed on the starting sample too.
     evaluate(baseline, baseline);
+    outer?.throwIfAborted();
 
     const controller = new AbortController();
-    let lastError = null;
+    const onOuterAbort = () => controller.abort(outer.reason);
+    outer?.addEventListener('abort', onOuterAbort, {once: true});
+
+    let tripped = null;
     const poll = async () => {
       while (!controller.signal.aborted) {
         try {
-          const current = await Promise.resolve(readMemory());
-          evaluate(baseline, current);
+          evaluate(baseline, await readMemory());
         } catch (error) {
-          lastError = error;
+          tripped = error;
           controller.abort(error);
           return;
         }
@@ -127,22 +136,21 @@ export function createMemoryWatchdog(options = {}) {
     };
 
     const poller = poll();
+    let result;
+    let failure = null;
     try {
-      return await work(controller.signal);
+      result = await work(controller.signal);
     } catch (error) {
-      if (controller.signal.aborted && lastError) {
-        throw lastError;
-      }
-      if (controller.signal.aborted && error?.name === 'AbortError') {
-        throw lastError ?? new WatchdogError('aborted', 'model job aborted by memory watchdog');
-      }
-      throw error;
-    } finally {
-      if (!controller.signal.aborted) {
-        controller.abort();
-      }
-      await poller.catch(() => {});
+      failure = {error};
     }
+    // Let a sample already under way finish, so its verdict still counts.
+    controller.abort();
+    outer?.removeEventListener('abort', onOuterAbort);
+    await poller;
+    if (tripped) throw tripped;
+    outer?.throwIfAborted();
+    if (failure) throw failure.error;
+    return result;
   }
 
   return {
@@ -185,19 +193,15 @@ function sleep(ms, signal) {
   });
 }
 
-/** Conservative default reader for Linux; tests should inject their own. */
-export function defaultReadMemory() {
-  try {
-    const usage = process.memoryUsage();
-    return {
-      rssBytes: usage.rss,
-      // Process-level swap is not portable; default reports zero so production
-      // hosts must inject a platform reader. Zero growth never trips the fence.
-      swapUsedBytes: 0,
-    };
-  } catch {
-    throw new WatchdogError('bad_snapshot', 'unable to read process memory');
+const UNIT_BYTES = {K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4};
+
+/** System-wide swap in use, from macOS `sysctl -n vm.swapusage` text. */
+export function parseDarwinSwapUsed(text) {
+  const used = /\bused\s*=\s*(\d+(?:\.\d+)?)([KMGT])\b/.exec(text);
+  if (!used) {
+    throw new WatchdogError('bad_snapshot', 'swap usage missing from sysctl output');
   }
+  return Math.round(Number(used[1]) * UNIT_BYTES[used[2]]);
 }
 
 /**
@@ -570,3 +574,46 @@ export function createMacModelMemoryReader(options = {}) {
 export async function readMacModelMemory(options = {}) {
   return createMacModelMemoryReader(options)();
 }
+
+/**
+ * Default reader: the local model process group's RSS plus system-wide swap.
+ * The model runs in a separate Ollama/MLX process, so its RSS (and every child's)
+ * is summed from the process table, not this host's. Only macOS is read: it makes
+ * swap on demand, so growth shows. Elsewhere model work is refused; a fixed-size
+ * swap area (Linux) can be off or full, and then growth never shows. Error text is
+ * fixed and carries no path or command output, since it reaches the extension.
+ * Limit: growth between two samples can be missed.
+ */
+export function createPlatformMemoryReader({
+  platform = process.platform,
+  run = promisify(execFile),
+  modelPid,
+  processNames,
+} = {}) {
+  return async () => {
+    if (platform !== 'darwin') {
+      throw new WatchdogError('bad_snapshot', `no swap reader for platform ${platform}`);
+    }
+    let text;
+    try {
+      const {stdout} = await run('/usr/sbin/sysctl', ['-n', 'vm.swapusage'], {
+        timeout: 2_000,
+        env: {LC_ALL: 'C'},
+      });
+      text = stdout;
+    } catch {
+      throw new WatchdogError('bad_snapshot', 'unable to read swap usage');
+    }
+    const swapUsedBytes = parseDarwinSwapUsed(text);
+    let rssBytes;
+    try {
+      rssBytes = await readModelProcessGroupRssBytes({modelPid, processNames, runFile: run});
+    } catch {
+      throw new WatchdogError('bad_snapshot', 'unable to read model process memory');
+    }
+    return {rssBytes, swapUsedBytes};
+  };
+}
+
+/** Platform is looked up per sample, so a test can stand in for another system. */
+export const defaultReadMemory = () => createPlatformMemoryReader()();

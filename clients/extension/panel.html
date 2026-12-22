@@ -13,7 +13,7 @@
         <h1>CosmaBot</h1>
         <span class="badge badge-synthetic" aria-label="Synthetic environment">Synthetic</span>
       </div>
-      <p class="capability">Watches this synthetic screen and builds step-only recipes. Never types or clicks for you.</p>
+      <p class="capability">Watches this synthetic screen and builds step-only recipes. Never types or clicks unless you approve it.</p>
       <div class="status-pills" aria-label="Connection status">
         <span id="pill-account" class="pill" data-tone="checking">… Account: checking</span>
         <span id="pill-box" class="pill" data-tone="checking">… Box: checking</span>
@@ -49,6 +49,23 @@
         <h2 id="prep-heading" class="sr-only">Schedule prep</h2>
         <pre id="prep"></pre>
         <button type="button" id="copy" disabled>Copy prep</button>
+      </section>
+
+      <section id="fill-approval" aria-label="Synthetic fill" hidden>
+        <h2>Review fill</h2>
+        <p role="status"></p>
+        <ol id="fill-fields"></ol>
+        <div class="fill-actions">
+          <button data-fill="open" hidden>Open invented form</button>
+          <button data-fill="approve" hidden>Approve fill</button>
+          <button data-fill="edit" hidden>Edit</button>
+          <button data-fill="save" hidden>Review edited fill</button>
+          <button data-fill="reject" hidden>Reject</button>
+          <button data-fill="retry" hidden>Retry fill</button>
+          <button data-fill="pause">Pause</button>
+          <button data-fill="takeover">Take over</button>
+          <button data-fill="kill">Stop fill for this session</button>
+        </div>
       </section>
 
       <details id="dev-tools">

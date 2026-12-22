@@ -1,9 +1,9 @@
 /**
  * Embedder interface for recipe retrieval.
- * Production models are NOT selected or wired here. Only a deterministic stub.
+ * The deterministic stub has no runtime or network dependencies.
  */
 
-/** @typedef {{ embed(recipe: object): number[] }} Embedder */
+/** @typedef {{ embed(recipe: object, options?: {signal?: AbortSignal}): number[] | Promise<number[]> }} Embedder */
 
 /**
  * Deterministic stub: hashes the structure-only recipe JSON into a fixed vector.

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from datetime import UTC, date, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -22,6 +25,17 @@ from cosmas_os.application.fill_ticket.constants import (
     BINDING_NOT_OBSERVED,
     BINDING_PATIENT_CHANGED,
     BINDING_RECORD_UNAVAILABLE,
+)
+from cosmas_os.application.fill_ticket.producer import (
+    _MAX_PAGE_SLOTS,
+    _PAGE_READ_VERSION,
+    _PAGE_SCREEN_KINDS,
+    _PAGE_SLOT,
+    _PAGE_WORK_REF,
+    CurrentPageReadWork,
+    issue_page_read_work,
+    produce_fill_ticket_from_page_read,
+    recompute_fill_ticket_hash,
 )
 from cosmas_os.ports.ehr_reads import PrivateAppointment, PrivateItem, PrivatePatient
 
@@ -339,3 +353,161 @@ def test_propose_refuses_deleted_verified_visit(session, seeded) -> None:
             item_handle=handle,
         )
     assert raised.value.code == BINDING_RECORD_UNAVAILABLE
+
+
+def _page_work(**changes):
+    visit, handle = _visit()
+    initial = CurrentPageReadWork(
+        encounter=_encounter(visit),
+        item_handle=handle,
+        transcript_version=3,
+        fields={"slot_lab_test": "Invented CMP Panel", "slot_dx_text": "Invented screening"},
+        verified_visit=visit,
+    )
+    expected = issue_page_read_work(initial)
+    handoff = {
+        "version": 1,
+        "work_ref": expected.work_ref,
+        "page_read": {
+            "patient_id": initial.encounter.patient_id,
+            "visit_id": initial.encounter.visit_id,
+            "screen_kind": "lab_order",
+            "tree_shape_hash": "a" * 64,
+        },
+        "slots": ["slot_lab_test", "slot_dx_text"],
+    }
+    handoff.update(changes)
+    return initial, expected, handoff
+
+
+def test_page_handoff_resolves_authoritative_work_and_uses_exact_values():
+    initial, expected, handoff = _page_work()
+    reads = []
+
+    def read_current(encounter_id, handle):
+        reads.append((encounter_id, handle))
+        return replace(initial, fields=dict(reversed(list(initial.fields.items()))))
+
+    ticket = produce_fill_ticket_from_page_read(
+        handoff=handoff, expected=expected, read_current=read_current,
+    )
+    assert reads == [(initial.encounter.encounter_id, initial.item_handle)]
+    assert ticket.fields == initial.fields
+    assert ticket.screen_read == handoff["page_read"]
+    assert ticket.transcript_version == 3
+    assert ticket.fill_ticket_hash == recompute_fill_ticket_hash(ticket)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "code"),
+    [
+        ("patient_id", "synth-wrong-patient", BINDING_PATIENT_CHANGED),
+        ("visit_id", "synth-wrong-visit", BINDING_APPOINTMENT_CHANGED),
+        ("patient_id", "", "page_read_invalid"),
+        ("visit_id", None, "page_read_invalid"),
+        ("screen_kind", [], "page_read_invalid"),
+        ("screen_kind", "unknown", "page_read_invalid"),
+        ("tree_shape_hash", "b" * 63, "page_read_invalid"),
+        ("tree_shape_hash", "G" * 64, "page_read_invalid"),
+        ("patient_id", "a" * 257, "page_read_invalid"),
+    ],
+)
+def test_page_handoff_refuses_invalid_or_wrong_page_identity(name, value, code):
+    initial, expected, handoff = _page_work()
+    handoff["page_read"][name] = value
+    with pytest.raises(FillTicketBindingError) as raised:
+        produce_fill_ticket_from_page_read(
+            handoff=handoff, expected=expected, read_current=lambda *_: initial,
+        )
+    assert raised.value.code == code
+
+
+@pytest.mark.parametrize("mutation", [
+    {"version": True},
+    {"version": 2},
+    {"work_ref": "not-issued"},
+    {"unexpected": "Invented"},
+    {"slots": "slot_lab_test"},
+    {"slots": []},
+    {"slots": ["slot_lab_test", "slot_lab_test"]},
+    {"slots": ["raw_input"]},
+    {"slots": ["slot_" + "a" * 56]},
+    {"slots": [f"slot_field_{index}" for index in range(33)]},
+    {"page_read": {}},
+])
+def test_page_handoff_malformed_contract_refuses_before_lookup(mutation):
+    _initial, expected, handoff = _page_work(**mutation)
+
+    def unexpected_lookup(*_):
+        pytest.fail("malformed handoff reached the authoritative lookup")
+
+    with pytest.raises(FillTicketBindingError) as raised:
+        produce_fill_ticket_from_page_read(
+            handoff=handoff, expected=expected, read_current=unexpected_lookup,
+        )
+    assert raised.value.code == "page_read_invalid"
+
+
+@pytest.mark.parametrize("change", ["missing", "encounter", "handle", "version", "value", "slots"])
+def test_page_handoff_rejects_stale_work_even_with_original_page_identity(change):
+    initial, expected, handoff = _page_work()
+    changed = {
+        "missing": None,
+        "encounter": replace(initial, encounter=replace(initial.encounter, encounter_id="synth-moved")),
+        "handle": replace(initial, item_handle="synth-other-handle"),
+        "version": replace(initial, transcript_version=4),
+        "value": replace(initial, fields={**initial.fields, "slot_dx_text": "Invented screening "}),
+        "slots": initial,
+    }[change]
+    if change == "slots":
+        handoff["slots"] = ["slot_lab_test", "slot_unexpected"]
+    with pytest.raises(FillTicketBindingError) as raised:
+        produce_fill_ticket_from_page_read(
+            handoff=handoff, expected=expected, read_current=lambda *_: changed,
+        )
+    assert raised.value.code == "page_read_stale"
+
+
+@pytest.mark.parametrize("state", ["cancelled", "deleted", "different_visit"])
+def test_page_handoff_reverifies_current_private_item(state):
+    initial, expected, handoff = _page_work()
+    updated_visit, _ = _visit(
+        handle=initial.verified_visit.handle,
+        **{
+            "cancelled": {"status": "Cancelled"},
+            "deleted": {"deleted_appointment": True},
+            "different_visit": {"visit_id": "1002"},
+        }[state],
+    )
+    with pytest.raises(FillTicketBindingError) as raised:
+        produce_fill_ticket_from_page_read(
+            handoff=handoff,
+            expected=expected,
+            read_current=lambda *_: replace(initial, verified_visit=updated_visit),
+        )
+    expected_code = BINDING_RECORD_UNAVAILABLE if state == "deleted" else BINDING_APPOINTMENT_CHANGED
+    assert raised.value.code == expected_code
+
+
+def test_page_handoff_shared_validators_are_in_parity():
+    root = Path(__file__).resolve().parents[2]
+    module = (root / "clients/extension/src/understand/map-screen.mjs").read_text()
+    assert int(re.search(r"^const PAGE_READ_VERSION = (\d+);$", module, re.M)[1]) == _PAGE_READ_VERSION
+    assert int(re.search(r"^const MAX_PAGE_SLOTS = (\d+);$", module, re.M)[1]) == _MAX_PAGE_SLOTS
+    assert set(re.findall(r"'([^']+)'", re.search(r"^const KINDS = new Set\(\[(.+)\]\);$", module, re.M)[1])) == _PAGE_SCREEN_KINDS
+    assert re.search(r"^const WORK_REF = /\^(.+)\$/;$", module, re.M)[1] == _PAGE_WORK_REF.pattern
+    assert re.search(r"^const SLOT = /\^(.+)\$/;$", module, re.M)[1] == _PAGE_SLOT.pattern
+
+
+def test_page_handoff_cannot_be_rebound_to_a_new_work_context():
+    initial, _, handoff = _page_work()
+    newer_work = issue_page_read_work(initial)
+
+    def unexpected_lookup(*_):
+        pytest.fail("a handoff issued for different work reached the lookup")
+
+    with pytest.raises(FillTicketBindingError) as raised:
+        produce_fill_ticket_from_page_read(
+            handoff=handoff, expected=newer_work, read_current=unexpected_lookup,
+        )
+    assert raised.value.code == "page_read_stale"

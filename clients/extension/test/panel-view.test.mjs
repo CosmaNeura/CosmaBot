@@ -18,6 +18,84 @@ import {
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BANNED = /\b(sync|upload|cloud|apply|fill)\b/i;
 
+// The one exemption from BANNED: the word 'fill', only inside the approval section
+// of panel.html and only in CSS rules whose every selector starts with that section.
+const EXEMPT_SECTION_ID = 'fill-approval';
+const EXEMPT_WORD = /\bfill\b/gi;
+const VIEW_LITERAL_SKIP = /actionType|data-action|read-fixture|go_to_sign_in/;
+const PANEL_LITERAL_SKIP = /actionType|read-fixture|go_to_sign_in|sign-in|sign-out|recipes-status/;
+
+/** Banned-word problems in panel.html and panel.css; [] when clean. */
+function scanPanelCopy(html, css) {
+  const problems = [];
+  // Comments could hide or fake section boundaries; neither file may carry one that does.
+  if (/<!--/.test(html)) problems.push('html: comments are not allowed');
+  if ([...css.matchAll(/\/\*[\s\S]*?\*\//g)].some((comment) => /[{}]/.test(comment[0]))) {
+    problems.push('css: comments may not contain braces');
+  }
+  const idCount = (html.match(/\bid\s*=\s*["']?fill-approval\b/gi) ?? []).length;
+  const opens = [...html.matchAll(/<section\b[^>]*\bid="fill-approval"[^>]*>/gi)];
+  if (idCount !== 1 || opens.length !== 1) {
+    problems.push('html: the approval section must appear exactly once');
+    if (BANNED.test(html)) problems.push('html: banned word');
+    return problems;
+  }
+  const start = opens[0].index;
+  const close = /<\/section\s*>/gi;
+  close.lastIndex = start;
+  const closeMatch = close.exec(html);
+  const section = closeMatch ? html.slice(start, closeMatch.index + closeMatch[0].length) : '';
+  if (!section || /<section\b/i.test(section.slice(opens[0][0].length))) {
+    problems.push('html: the approval section must be one closed, unnested section');
+    return problems;
+  }
+  // Blank quoted values first, so the word hidden inside an attribute value never counts.
+  const openTag = opens[0][0].replace(/"[^"]*"|'[^']*'/g, '""');
+  if (!/\shidden(?=[\s>=/])/i.test(openTag)) {
+    problems.push('html: the approval section must be hidden by default');
+  }
+  if (BANNED.test(section.replace(EXEMPT_WORD, ''))) {
+    problems.push('html: banned word other than fill inside the approval section');
+  }
+  if (BANNED.test(html.slice(0, start) + ' ' + html.slice(start + section.length))) {
+    problems.push('html: banned word outside the approval section');
+  }
+
+  let rest = '';
+  let last = 0;
+  for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = rule[1].trim().split(',').map((selector) => selector.trim());
+    // Own rules style the section or its descendants only: no sibling combinators, no comments.
+    const own = selectors.every((selector) =>
+      new RegExp(`^#${EXEMPT_SECTION_ID}(?![\\w-])`).test(selector) && !/[~+]|\/\*|\*\//.test(selector));
+    if (!own) continue;
+    const ruleText = rule[0];
+    if (selectors.some((selector) => /^#fill-approval(?![\w-])[^\s]*$/.test(selector))
+        && /(^|[\s;{])(display|visibility)\s*:/i.test(rule[2])) {
+      problems.push('css: the approval section rule may not change display or visibility');
+    }
+    if (BANNED.test(ruleText.replace(EXEMPT_WORD, ''))) {
+      problems.push(`css: banned word other than fill in ${rule[1].trim()}`);
+    }
+    rest += css.slice(last, rule.index);
+    last = rule.index + ruleText.length;
+  }
+  rest += css.slice(last);
+  if (BANNED.test(rest)) problems.push('css: banned word outside the approval section rules');
+  return problems;
+}
+
+/** #467's literal scan, unchanged: every quoted string not matching skip must avoid BANNED. */
+function scanStringLiterals(source, skip) {
+  const problems = [];
+  for (const match of source.matchAll(/['`]([^'`]{0,120})['`]/g)) {
+    const sample = match[1];
+    if (skip.test(sample)) continue;
+    if (BANNED.test(sample)) problems.push(sample);
+  }
+  return problems;
+}
+
 function fakePanelDoc({
   status = '',
   prep = 'keep-prep',
@@ -356,25 +434,18 @@ test('panel HTML and view copy contain no banned words and no inline script', ()
   assert.doesNotMatch(html, /<script(?![^>]*src=)/i);
   assert.doesNotMatch(html, /\son\w+\s*=/i);
 
-  for (const [name, text] of [
-    ['panel.html', html],
-    ['panel.css', css],
-    ['panel-view labels/errors', JSON.stringify(labels) + JSON.stringify(ERROR_STATES) + EMPTY_RECIPES],
-  ]) {
-    assert.doesNotMatch(text, BANNED, name);
-  }
+  // 'fill' is allowed only inside the hidden #fill-approval section and its own
+  // CSS rules (owner, 2026-12-21, msg ffbedcd66b). Everything else as #467 wrote it.
+  assert.deepEqual(scanPanelCopy(html, css), []);
+  assert.doesNotMatch(
+    JSON.stringify(labels) + JSON.stringify(ERROR_STATES) + EMPTY_RECIPES,
+    BANNED,
+    'panel-view labels/errors',
+  );
 
   // Source may mention action type ids; user-facing string literals must stay clean.
-  for (const match of view.matchAll(/['`]([^'`]{0,120})['`]/g)) {
-    const sample = match[1];
-    if (/actionType|data-action|read-fixture|go_to_sign_in/.test(sample)) continue;
-    assert.doesNotMatch(sample, BANNED, `panel-view string: ${sample}`);
-  }
-  for (const match of panel.matchAll(/['`]([^'`]{0,120})['`]/g)) {
-    const sample = match[1];
-    if (/actionType|read-fixture|go_to_sign_in|sign-in|sign-out|recipes-status/.test(sample)) continue;
-    assert.doesNotMatch(sample, BANNED, `panel string: ${sample}`);
-  }
+  assert.deepEqual(scanStringLiterals(view, VIEW_LITERAL_SKIP), []);
+  assert.deepEqual(scanStringLiterals(panel, PANEL_LITERAL_SKIP), []);
 
   assert.match(html, /role="tablist"/);
   assert.match(html, /id="pill-account"/);
@@ -384,4 +455,110 @@ test('panel HTML and view copy contain no banned words and no inline script', ()
   assert.match(css, /outline:\s*3px solid #0b57d0/);
   assert.match(css, /min-height:\s*44px/);
   assert.doesNotMatch(css, /#status\s*\{[^}]*min-height:\s*3em/);
+});
+
+const GUARD_HTML = [
+  '<main><h1>CosmaBot</h1>',
+  '<section id="fill-approval" aria-label="Synthetic fill" hidden>',
+  '<h2>Review fill</h2><button data-fill="approve" hidden>Approve fill</button>',
+  '</section></main>',
+].join('\n');
+const GUARD_CSS = 'main { padding: 1px; }\n#fill-approval { margin: 0; }\n#fill-approval .fill-actions { gap: 1px; }\n';
+
+test('copy guard accepts fill only inside the hidden approval section and its rules', () => {
+  assert.deepEqual(scanPanelCopy(GUARD_HTML, GUARD_CSS), []);
+});
+
+test('copy guard refuses fill anywhere outside the approval section or its rules', () => {
+  const outside = GUARD_HTML.replace('<h1>CosmaBot</h1>', '<h1>CosmaBot fill</h1>');
+  assert.deepEqual(scanPanelCopy(outside, GUARD_CSS), ['html: banned word outside the approval section']);
+  const after = GUARD_HTML.replace('</section></main>', '</section><p>Fill</p></main>');
+  assert.deepEqual(scanPanelCopy(after, GUARD_CSS), ['html: banned word outside the approval section']);
+  for (const css of [
+    GUARD_CSS + '.fill-actions { gap: 1px; }\n',
+    GUARD_CSS + 'main, #fill-approval { gap: 1px; }\n',
+    GUARD_CSS + '#fill-approval-extra { gap: 1px; }\n',
+    GUARD_CSS + '/* fill */\n',
+    GUARD_CSS + 'main { content: "fill"; }\n',
+    GUARD_CSS + '@media (min-width: 1px) { .fill-source { gap: 1px; } }\n',
+  ]) {
+    assert.deepEqual(scanPanelCopy(GUARD_HTML, css), ['css: banned word outside the approval section rules'], css);
+  }
+});
+
+test('copy guard refuses the other four words even inside the approval section', () => {
+  for (const word of ['sync', 'upload', 'cloud', 'apply', 'Apply']) {
+    const html = GUARD_HTML.replace('<h2>Review fill</h2>', `<h2>Review fill</h2><p>${word}</p>`);
+    assert.deepEqual(scanPanelCopy(html, GUARD_CSS),
+      ['html: banned word other than fill inside the approval section'], word);
+    const css = GUARD_CSS.replace('margin: 0;', `margin: 0; /* ${word} */`);
+    assert.deepEqual(scanPanelCopy(GUARD_HTML, css),
+      ['css: banned word other than fill in #fill-approval'], word);
+  }
+});
+
+test('copy guard refuses an approval section that is not hidden by default', () => {
+  for (const open of [
+    '<section id="fill-approval" aria-label="Synthetic fill">',
+    '<section id="fill-approval" aria-label="Synthetic fill" data-hidden>',
+  ]) {
+    const html = GUARD_HTML.replace('<section id="fill-approval" aria-label="Synthetic fill" hidden>', open);
+    assert.deepEqual(scanPanelCopy(html, GUARD_CSS), ['html: the approval section must be hidden by default'], open);
+  }
+  const html = GUARD_HTML.replace('Synthetic fill" hidden>', 'Synthetic fill" hidden="">');
+  assert.deepEqual(scanPanelCopy(html, GUARD_CSS), []);
+});
+
+test('copy guard refuses a widened exemption: a second section or another file', () => {
+  const second = GUARD_HTML.replace('</main>',
+    '<section id="fill-approval" hidden><p>fill</p></section></main>');
+  assert.ok(scanPanelCopy(second, GUARD_CSS).includes('html: the approval section must appear exactly once'));
+  const lookalike = GUARD_HTML.replace('</main>', '<section id="fill-approval-2" hidden><p>fill</p></section></main>');
+  assert.ok(scanPanelCopy(lookalike, GUARD_CSS).includes('html: the approval section must appear exactly once'));
+  const other = GUARD_HTML.replace('</main>', '<section id="other" hidden><p>fill</p></section></main>');
+  assert.deepEqual(scanPanelCopy(other, GUARD_CSS), ['html: banned word outside the approval section']);
+  const nested = GUARD_HTML.replace('<h2>', '<section id="inner"><p>x</p></section><h2>');
+  assert.deepEqual(scanPanelCopy(nested, GUARD_CSS), ['html: the approval section must be one closed, unnested section']);
+  const missing = GUARD_HTML.replace('id="fill-approval"', 'id="approval"');
+  assert.ok(scanPanelCopy(missing, GUARD_CSS).length > 0);
+  // panel-view and panel.mjs strings get no exemption at all.
+  for (const skip of [VIEW_LITERAL_SKIP, PANEL_LITERAL_SKIP]) {
+    assert.deepEqual(scanStringLiterals("const a = 'Approve fill';", skip), ['Approve fill']);
+    assert.deepEqual(scanStringLiterals('const a = `fill-approval`;', skip), ['fill-approval']);
+    assert.deepEqual(scanStringLiterals("const a = 'Apply';", skip), ['Apply']);
+  }
+});
+
+test('copy guard closes the review gaps: spoofed hidden, odd closing tags, comments, siblings, joins', () => {
+  const titled = GUARD_HTML.replace('aria-label="Synthetic fill" hidden>', 'title="not hidden yet">');
+  assert.deepEqual(scanPanelCopy(titled, GUARD_CSS), ['html: the approval section must be hidden by default']);
+  const upper = GUARD_HTML.replace(' hidden>', ' HIDDEN>');
+  assert.deepEqual(scanPanelCopy(upper, GUARD_CSS), []);
+  for (const close of ['</SECTION>', '</section >']) {
+    const html = [
+      '<section id="today">',
+      '<section id="fill-approval" hidden><h2>Review fill</h2>' + close,
+      '<p>Fill now</p></section>',
+    ].join('\n');
+    assert.deepEqual(scanPanelCopy(html, GUARD_CSS), ['html: banned word outside the approval section'], close);
+  }
+  const commented = '<!-- <section id="fill-approval" hidden> --><p>Fill</p></section>';
+  assert.ok(scanPanelCopy(commented, GUARD_CSS).includes('html: comments are not allowed'));
+  assert.ok(scanPanelCopy(GUARD_HTML.replace('<main>', '<main><!-- note -->'), GUARD_CSS)
+    .includes('html: comments are not allowed'));
+  const braceComment = GUARD_CSS + '/* }#fill-approval */ .fill-x { color: red; }\n';
+  assert.ok(scanPanelCopy(GUARD_HTML, braceComment).includes('css: comments may not contain braces'));
+  assert.ok(scanPanelCopy(GUARD_HTML, braceComment).includes('css: banned word outside the approval section rules'));
+  for (const sibling of ['#fill-approval ~ p::after', '#fill-approval + p::after']) {
+    const css = GUARD_CSS + `${sibling} { content: "Fill"; }\n`;
+    assert.deepEqual(scanPanelCopy(GUARD_HTML, css), ['css: banned word outside the approval section rules'], sibling);
+  }
+  for (const decl of ['display: block !important;', 'visibility: visible;']) {
+    const css = GUARD_CSS + `#fill-approval { ${decl} }\n`;
+    assert.deepEqual(scanPanelCopy(GUARD_HTML, css),
+      ['css: the approval section rule may not change display or visibility'], decl);
+  }
+  assert.deepEqual(scanPanelCopy(GUARD_HTML, GUARD_CSS + '#fill-approval .fill-actions { display: flex; }\n'), []);
+  const joined = GUARD_HTML.replace('<section', 'Fill<section').replace('</section>', '</section>ed');
+  assert.deepEqual(scanPanelCopy(joined, GUARD_CSS), ['html: banned word outside the approval section']);
 });

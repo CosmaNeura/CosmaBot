@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-fixture="cosmabot-synthetic-fill">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Invented fill fixture</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body><main>
+<h1>Invented form</h1>
+<p>Review proposed changes in the CosmaBot side panel.</p>
+<label>Subject <input data-slot="slot_subject" type="text" maxlength="256" autocomplete="off"></label>
+<label for="category">Category</label>
+<select id="category" data-slot="slot_category"><option value="">Choose a category</option><option value="review">Review</option><option value="practice">Practice</option></select>
+<section aria-label="Teach a recipe">
+<button id="teach">Watch me</button>
+<button id="finish" disabled>Save demonstration</button>
+<button id="discard" disabled>Discard demonstration</button>
+<p id="teaching-status" role="status"></p>
+</section>
+</main><script type="module" src="fill-fixture.js"></script></body>
+</html>

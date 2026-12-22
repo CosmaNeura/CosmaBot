@@ -18,6 +18,7 @@ export class PairingError extends Error {
  */
 export function createPairingState(options = {}) {
   let enabled = options.enabled === true;
+  let binding = new AbortController();
   return {
     isEnabled() {
       return enabled;
@@ -26,7 +27,16 @@ export function createPairingState(options = {}) {
       if (typeof next !== 'boolean') {
         throw new PairingError('bad_type', 'pairing enabled must be boolean');
       }
+      if (enabled && !next) {
+        // Revoke work already running under the old binding, not just new requests.
+        binding.abort(new PairingError('pairing_disabled', 'pairing was turned off'));
+        binding = new AbortController();
+      }
       enabled = next;
+    },
+    /** Aborts when the current pairing is turned off; stays aborted if it is re-enabled. */
+    bindingSignal() {
+      return binding.signal;
     },
     /**
      * Refuse pairing-required kinds when the flag is off.

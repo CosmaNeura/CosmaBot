@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
 import {createStubModelProvider} from './stub.mjs';
 import {createOllamaProvider} from './ollama.mjs';
 import {createMlxProvider} from './mlx.mjs';
-import {ProviderError, assertLocalhostUrl} from './provider.mjs';
+import {ProviderError, assertLocalhostUrl, postLoopbackJson} from './provider.mjs';
 
 test('stub model provider returns the synthetic text and refuses empty prompts', async () => {
   const stub = createStubModelProvider({text: 'synthetic-stub-inference-ok'});
@@ -119,4 +122,193 @@ test('adapters reject empty model output', async () => {
     const provider = create({transport: async () => ({response: ' ', text: ''})});
     await assert.rejects(provider.complete({prompt: 'synthetic'}), {code: 'bad_response'});
   }
+});
+
+test('adapters accept only the exact allow-listed tag', () => {
+  for (const create of [createOllamaProvider, createMlxProvider]) {
+    for (const modelTag of [
+      'deepseek-r1:8b',
+      'synthetic:cloud',
+      'synthetic:120b-cloud',
+      'local-runtime:cloud',
+      'LOCAL-RUNTIME',
+      '',
+      7,
+    ]) {
+      assert.throws(() => create({modelTag}), {code: 'bad_config'}, String(modelTag));
+    }
+    assert.ok(create({modelTag: 'local-runtime'}));
+    assert.throws(() => create({transport: 'http'}), {code: 'bad_config'});
+  }
+});
+
+test('loopback fence refuses other schemes, hosts and credentials', () => {
+  for (const url of [
+    'https://127.0.0.1:1',
+    'ftp://127.0.0.1',
+    'http://user:pw@127.0.0.1',
+    'http://user@127.0.0.1',
+    'http://127.0.0.1.evil.invalid',
+    'http://0.0.0.0',
+    `http://127.0.0.1/${'x'.repeat(256)}`,
+    'not a url',
+    '',
+    undefined,
+  ]) {
+    assert.throws(() => assertLocalhostUrl(url), {code: 'bad_url'}, String(url));
+  }
+  for (const url of ['http://127.0.0.1:1', 'http://localhost', 'http://[::1]:1']) {
+    assert.ok(assertLocalhostUrl(url));
+  }
+});
+
+async function listen(t, handler) {
+  const server = createServer(handler).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test('default transport posts JSON, refuses redirects and reports HTTP errors', async (t) => {
+  let target = 0;
+  const elsewhere = await listen(t, (_, res) => {
+    target += 1;
+    res.end('{"response":"leaked","text":"leaked"}');
+  });
+  const good = await listen(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const text = JSON.parse(body).prompt;
+    res.end(JSON.stringify({response: text, text}));
+  });
+  const redirecting = await listen(t, (_, res) => {
+    res.writeHead(307, {location: `${elsewhere}/next`}).end();
+  });
+  const broken = await listen(t, (_, res) => {
+    res.writeHead(500).end('{"response":"no","text":"no"}');
+  });
+  for (const create of [createOllamaProvider, createMlxProvider]) {
+    assert.equal((await create({baseUrl: good}).complete({prompt: 'echo'})).text, 'echo');
+    await assert.rejects(create({baseUrl: redirecting}).complete({prompt: 'p'}), {
+      code: 'http',
+    });
+    await assert.rejects(create({baseUrl: broken}).complete({prompt: 'p'}), {code: 'http'});
+  }
+  assert.equal(target, 0);
+});
+
+test('default transport refuses a non-loopback URL itself', async () => {
+  await assert.rejects(postLoopbackJson({url: 'http://example.invalid/', body: {}}), {code: 'bad_url'});
+});
+
+test('an abort closes the real connection to the model server', {timeout: 5_000}, async (t) => {
+  const arrived = Promise.withResolvers();
+  const dropped = Promise.withResolvers();
+  const baseUrl = await listen(t, (req, res) => {
+    req.resume();
+    res.on('close', dropped.resolve);
+    arrived.resolve();
+  });
+  const controller = new AbortController();
+  const reply = createOllamaProvider({baseUrl}).complete({prompt: 'p', signal: controller.signal});
+  const refused = assert.rejects(reply, {name: 'AbortError'});
+  await arrived.promise;
+  controller.abort();
+  await refused;
+  await dropped.promise;
+});
+
+test('unusable server replies are refused without quoting them', async (t) => {
+  const garbled = await listen(t, (_, res) => res.end('synthetic prompt echoed'));
+  const huge = await listen(t, (_, res) => res.end(JSON.stringify({response: 'x'.repeat(1_100_000)})));
+  await assert.rejects(createOllamaProvider({baseUrl: garbled}).complete({prompt: 'p'}), {
+    code: 'bad_response',
+    message: 'invalid local model JSON',
+  });
+  await assert.rejects(createOllamaProvider({baseUrl: huge}).complete({prompt: 'p'}), {
+    code: 'bad_response',
+  });
+});
+
+test('an environment proxy never sees the prompt', async (t) => {
+  let proxied = 0;
+  let direct = 0;
+  const proxy = createServer((_, res) => {
+    proxied += 1;
+    res.end('{}');
+  });
+  proxy.on('connect', (_, socket) => {
+    proxied += 1;
+    socket.destroy();
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const target = await listen(t, (_, res) => {
+    direct += 1;
+    res.end('{}');
+  });
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+  const script = `
+    const {postLoopbackJson} = await import(${JSON.stringify(new URL('./provider.mjs', import.meta.url).href)});
+    await postLoopbackJson({url: ${JSON.stringify(`${target}/`)}, body: {prompt: 'synthetic'}});`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    stdio: 'inherit',
+    env: {NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl},
+  });
+  const [code] = await once(child, 'close');
+  assert.deepEqual({code, proxied, direct}, {code: 0, proxied: 0, direct: 1});
+});
+
+test('a protocol-switch reply is refused instead of hanging', {timeout: 5_000}, async (t) => {
+  const dropped = Promise.withResolvers();
+  const baseUrl = await listen(t, (req) => {
+    req.socket.on('close', dropped.resolve);
+    // Left open, so only the client can end it.
+    req.socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n');
+  });
+  await assert.rejects(createOllamaProvider({baseUrl}).complete({prompt: 'p'}), {code: 'http'});
+  await dropped.promise;
+});
+
+test('an error reply with an unfinished body drops the connection', {timeout: 5_000}, async (t) => {
+  const dropped = Promise.withResolvers();
+  const baseUrl = await listen(t, (_, res) => {
+    res.on('close', dropped.resolve);
+    res.writeHead(500);
+    res.write('unfinished');
+  });
+  await assert.rejects(createOllamaProvider({baseUrl}).complete({prompt: 'p'}), {code: 'http'});
+  await dropped.promise;
+});
+
+test('localhost is pinned to the numeric loopback address', async (t) => {
+  let host;
+  const baseUrl = await listen(t, (req, res) => {
+    host = req.headers.host;
+    res.end('{"response":"ok"}');
+  });
+  const {port} = new URL(baseUrl);
+  await createOllamaProvider({baseUrl: `http://localhost:${port}`}).complete({prompt: 'p'});
+  assert.equal(host, `127.0.0.1:${port}`);
+});
+
+test('ollama requests turn streaming and thinking off', async () => {
+  let sent;
+  const transport = async ({body}) => {
+    sent = body;
+    return {response: 'ok'};
+  };
+  await createOllamaProvider({transport}).complete({prompt: 'p'});
+  assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', stream: false, think: false});
+});
+
+test('mlx requests turn streaming off and bound the reply length', async () => {
+  let sent;
+  const transport = async ({body}) => {
+    sent = body;
+    return {text: 'ok'};
+  };
+  await createMlxProvider({transport}).complete({prompt: 'p'});
+  assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', max_tokens: 256, stream: false});
 });

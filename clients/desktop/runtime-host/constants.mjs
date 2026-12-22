@@ -17,8 +17,21 @@ export const DEFAULT_MAX_RSS_BYTES = 2 * 1024 * 1024 * 1024;
 /** Default allowed swap growth from job start before abort. */
 export const DEFAULT_MAX_SWAP_GROWTH_BYTES = 256 * 1024 * 1024;
 
+/** Default gap between watchdog samples (macOS spawns sysctl for each one). */
+export const DEFAULT_POLL_INTERVAL_MS = 500;
+
 export const HOST_NAME = 'com.cosmasos.desktop.runtime_host.loopback';
 
 export const ALLOWED_KINDS = Object.freeze(['health', 'handshake', 'model.infer']);
 
 export const PAIRING_REQUIRED_KINDS = Object.freeze(['model.infer']);
+
+/**
+ * Exact model tags the HTTP adapters accept. Only a placeholder until John picks
+ * the on-device model; adding a real tag here is that decision, so it needs his yes.
+ * A tag is a local name: it cannot prove which weights sit behind it.
+ */
+export const ALLOWED_MODEL_TAGS = Object.freeze(['local-runtime']);
+
+/** Largest JSON body accepted back from a local model server. */
+export const MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024;
