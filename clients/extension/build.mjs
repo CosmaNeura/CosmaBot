@@ -1,11 +1,13 @@
 import {build} from 'esbuild';
 import {mkdir, readFile, writeFile, copyFile} from 'node:fs/promises';
 import {resolveBuild} from './build-config.mjs';
+import {assertBoxApi, assertBuiltBoxApi} from './loopback.mjs';
 
 // Read only the explicitly selected local env file; never discover another app's keys.
 if (process.env.COSMABOT_EXTENSION_ENV_FILE) process.loadEnvFile(process.env.COSMABOT_EXTENSION_ENV_FILE);
 const config = resolveBuild(process.env, process.argv.includes('--unconfigured'));
 const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url)));
+const boxApi = assertBoxApi(JSON.parse(await readFile(new URL('./local-profile.json', import.meta.url))).apiOrigin);
 if (config.issuer) manifest.content_security_policy.extension_pages =
   manifest.content_security_policy.extension_pages.replace('; base-uri', ` ${config.issuer}; base-uri`);
 await mkdir(new URL('./dist/', import.meta.url), {recursive: true});
@@ -22,6 +24,10 @@ const content = await build({absWorkingDir: import.meta.dirname, entryPoints: ['
 for (const result of [application, content])
   if (Object.values(result.metafile.outputs).some(output => output.imports.length))
     throw new Error('Extension bundle contains an unbundled runtime import');
+const bundles = {};
+for (const file of ['worker.js', 'panel.js', 'fill-fixture.js', 'content.js'])
+  bundles[file] = await readFile(new URL(`./dist/${file}`, import.meta.url), 'utf8');
+assertBuiltBoxApi({origin: boxApi, issuer: config.issuer, bundles, manifest});
 await writeFile(new URL('./dist/bundle-audit.json', import.meta.url), JSON.stringify({
   bundled: true, externalImports: [], inputs: Object.keys(application.metafile.inputs)
 }, null, 2) + '\n');

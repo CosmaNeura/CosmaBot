@@ -6,7 +6,7 @@ import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 
-from cosmas_os.extension_local_profile import EXTENSION_ID, EXTENSION_ORIGIN
+from cosmas_os.extension_local_profile import API_ORIGIN, EXTENSION_ID, EXTENSION_ORIGIN
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,6 +25,7 @@ def test_extension_worker_fences_and_unconfigured_bundle():
     profile = json.loads((client / "local-profile.json").read_text())
     assert profile["extensionId"] == EXTENSION_ID
     assert profile["extensionOrigin"] == EXTENSION_ORIGIN
+    assert profile["apiOrigin"] == API_ORIGIN
     manifest = json.loads((client / "dist" / "manifest.json").read_text())
     for file in [manifest["background"]["service_worker"], "panel.js", "content.js"]:
         assert (client / "dist" / file).is_file()
