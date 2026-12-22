@@ -3,6 +3,7 @@ import json
 import re
 from dataclasses import fields
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
@@ -52,6 +53,8 @@ def check(text, subject=NOBODY, encounter=None):
     "started in March 2024", "she may take two", "born at 32 weeks", "a newborn", "do B vitamins help", "take 2 tablets and do not drive",
     "patient reports nausea", "the drug name Synthorin", "Brand name Synthorin", "MS Contin 15 mg", "insurance denied it",
     "PID treated last year", "plan: raise to 3 units", "Assessment: stable", "I am taking Synthorin", "ICD E11.9", "take 1 at 8 and 2 at 9",
+    "WBC 12000", "give 15000 units", "PLT 15000", "SYN 15000 units", "MR angiogram", "drug name: Synthorin", "seen at 8.5 weeks",
+    "5 mg @ bedtime", "case of flu 2 days ago", "no 2 tablets", "at rest. Compare", "in 2019, 10-20 mg", "patient BP 120/80",
 ])
 def test_clean_clinical_text_still_goes(text):
     assert check(text) is None
@@ -89,6 +92,15 @@ def test_shared_samples_cover_every_shape_kind():
     ("9 9 1 0 2 3", "record_id"), ("nine nine one oh two", "record_id"), ("account is ZX-88121", "record_id"),
     ("555-0142", "phone"), ("+44 20 7946 0958", "phone"), ("15550142233", "phone"), ("\uff15\uff15\uff15-0142", "phone"),
     ("quillon at example dot com", "email"), ("quillon%40example.invalid", "email"), ("quillon@localhost", "email"),
+    # Forms found by the merge review.
+    ("ID# 99102", "record_id"), ("ID 99102", "record_id"), ("id number 99102", "record_id"), ("record number 99102", "record_id"),
+    ("Med Rec No 99102", "record_id"), ("EMR 99102", "record_id"), ("hospital number 99102", "record_id"),
+    ("SYN 99102", "record_id"), ("A-12345", "record_id"),
+    ("quillon @ example.invalid", "email"), ("quillon at example.invalid", "email"), ("quillon at gmail.com", "email"),
+    ("quillon(at)example(dot)invalid", "email"), ("q at mail.example.com", "email"),
+    ("02 03 1901", "date"), ("3 2 1901", "date"), ("1901 2 3", "date"), ("02, 03, 1901", "date"), ("02/03 1901", "date"),
+    ("555.0142", "phone"), ("555 0142", "phone"),
+    ("Dr. MARROWBY", "name"), ("MR QUILLON", "name"), ("Ms. O'Marrowby", "name"), ("Name: quillon", "name"), ("name=quillon", "name"),
     ("900 12 3456", "ssn"), ("ssn is 9", "ssn"),
     ("my name is quillon", "name"), ("I am Quillon Marrowby", "name"), ("I\u2019m Quillon Marrowby", "name"), ("Dr. Marrowby", "name"), ("mrs Marrowby", "name"),
     ("12 5th Ave", "address"), ("9 marrow court", "address"),
@@ -134,8 +146,13 @@ def test_known_names_match_whole_words_only():
     subject = VisitDenyList(names=("Rose Ina Lee Sr", "Al IV"))
     for text in ("rosemary and sclerosed", "in a sleeve", "Bupropion SR and vancomycin IV", "also alone"):
         assert check(text, subject) is None
-    for text in ("Rose", "ina", "Lee", "al"):
+    for text in ("Rose", "ina", "Lee", "al", "the Lees", "roseina", "InaLee"):
         assert check(text, subject) == "known_name"
+
+
+@pytest.mark.parametrize("text", ["delacruz", "de la cruz", "AnneMarie", "annemariedelacruz", "delacruzes", "Anne - Marie", "the Cruzes"])
+def test_compound_names_match_run_together_and_plural(text):
+    assert check(text, VisitDenyList(names=("Anne-Marie De La Cruz",))) == "known_name"
 
 
 @pytest.mark.parametrize("names", [(), ("",), ("  ",), ("X",), ("Jr",), ("Quillon Marrowby", "X"), ("7",)])
@@ -187,6 +204,17 @@ def test_numbers_are_compared_with_known_values_except_line_numbers(change, kind
 @pytest.mark.parametrize("raw", [b"", b"{", b"\xff\xfe", b"Synthorin"])
 def test_bytes_that_cannot_be_read_are_refused(raw):
     assert refusal(raw, SUBJECT, None) == "unreadable"
+
+
+def test_a_repeated_key_cannot_hide_a_value():
+    assert refusal(b'{"text": "Quillon", "text": "clean"}', SUBJECT, None) == "known_name"
+
+
+@pytest.mark.parametrize("unbroken", ["a.", "a-", "1 ", "id-", "at ", "a", "9", "born "])
+def test_long_text_is_checked_quickly(unbroken):
+    began = monotonic()
+    check(unbroken * 20_000)
+    assert monotonic() - began < 5
 
 
 def test_refusal_kinds_hold_no_payload_text():

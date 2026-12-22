@@ -85,7 +85,7 @@ const edit = (file, from, to) => copy => {
 test('the real build passes as shipped, with and without a development sign-in host', () => {
   const plain = buildCopy(() => {});
   assert.equal(plain.status, 0, plain.stderr);
-  assert.ok(plain.manifest);
+  assert.ok(plain.manifest && plain.bundled);
   const issuer = 'https://invented-extension.clerk.accounts.dev';
   const signedIn = buildCopy(() => {}, {
     COSMABOT_EXTENSION_CLERK_PUBLISHABLE_KEY: ['pk', 'test', Buffer.from('invented-extension.clerk.accounts.dev$').toString('base64')].join('_'),
@@ -95,7 +95,6 @@ test('the real build passes as shipped, with and without a development sign-in h
 });
 
 test('the real build refuses a hosted address in the profile, the source or the manifest', () => {
-  assert.equal(buildCopy(edit('local-profile.json', origin, hosted)).bundled, false, 'refused before anything is built');
   for (const change of [
     edit('local-profile.json', origin, hosted),
     edit('src/worker-core.mjs', "import profile from '../local-profile.json' with {type: 'json'};", `const profile = {apiOrigin: '${hosted}'};`),
@@ -105,5 +104,6 @@ test('the real build refuses a hosted address in the profile, the source or the 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /gate E0 re-test/);
     assert.equal(result.manifest, null);
+    assert.equal(result.bundled, false, 'a refused build leaves nothing in dist');
   }
 });

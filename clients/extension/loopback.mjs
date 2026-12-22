@@ -12,7 +12,8 @@ export function assertBoxApi(origin) {
   return origin;
 }
 
-/** Check what was built: every compiled address, and the only hosts Chrome will let the extension's pages reach. */
+/** Check what was built: every compiled `apiOrigin` literal, and the only hosts Chrome lets the worker and panel reach.
+ * The connect-src rule is the fence that holds; the literal check catches a mismatch early. */
 export function assertBuiltBoxApi({origin, issuer, bundles, manifest}) {
   assertBoxApi(origin);
   for (const [name, code] of Object.entries(bundles)) {

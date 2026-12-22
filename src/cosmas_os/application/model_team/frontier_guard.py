@@ -5,8 +5,9 @@ returns or logs the matched text. The caller holds the item on any refusal.
 
 When unsure it refuses, so some clean text is held (any full date, a bare count such as "250000").
 What it cannot see, so the caller must not rely on it for: a third person's name that is neither listed
-in ``subject.names`` nor introduced by a cue ("my name is", "Dr."), look-alike letters from another
-script, and an unknown identifier stored as a number rather than text.
+in ``subject.names`` nor introduced by a cue ("my name is", "Name:", "Dr. Capitalised"), look-alike
+letters from another script, a bare unlabelled number under 6 digits, and an unknown identifier stored
+as a number rather than text.
 """
 
 from __future__ import annotations
@@ -40,6 +41,9 @@ _NOT_A_HOUSE_NUMBER = (
     r"minutes?|min|hours?|hrs?|days?|weeks?|months?|years?)\b)"
 )
 
+# Laboratory counts written before a 5-digit result.
+_COUNTS = r"(?:WBC|RBC|PLT|ANC|ALC|CK|CPK|BNP|CRP|HCG|AFP|HIV|HCV|HBV|CMV|EBV|DNA|RNA|VL)"
+
 _YEAR = r"(?:19|20)\d{2}"
 _MONTH = (
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
@@ -52,7 +56,11 @@ _DAY_WORD = (
 )
 _DAY = rf"(?:\d{{1,2}}(?:st|nd|rd|th)?|(?:{_DAY_WORD}))"
 _YEAR_SAID = rf"(?:{_YEAR}|'\d{{2}}|nineteen|twenty|two[\s-]thousand)(?!\d)"
+_DOMAIN_END = r"(?:com|org|net|edu|gov|io|co|us|uk|health|invalid|example)"
 _DIGIT_WORD = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+
+
+_NOT_A_DRUG_NAME = r"(?<!brand )(?<!drug )(?<!generic )(?<!trade )(?<!medication )(?<!medicine )"
 
 
 def _any(*patterns: str, flags: int = re.IGNORECASE) -> re.Pattern[str]:
@@ -62,8 +70,10 @@ def _any(*patterns: str, flags: int = re.IGNORECASE) -> re.Pattern[str]:
 # Order matters only for which kind is reported. Any match refuses.
 _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", _any(
-        r"[^\s@]+@[^\s@]+",
-        r"\b[\w.-]+\s+at\s+[\w-]+(?:\s+[\w-]+)?\s+dot\s+(?:com|org|net|edu|gov|io|invalid|example)\b",
+        # The part before the sign is not matched, so a long unbroken token costs linear time.
+        r"[^\s@]@[^\s@]",
+        r"@\s*[\w-]{1,63}\s*\.\s*[a-z]",
+        rf"\bat\b\W{{0,3}}[\w-]{{1,63}}(?:[ .][\w-]{{1,63}})?(?:\.|\W{{1,3}}dot\W{{1,3}}){_DOMAIN_END}\b",
     )),
     ("ssn", _any(
         r"(?<!\d)\d{3}[- ]\d{2}[- ]\d{4}(?!\d)",
@@ -71,6 +81,8 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     )),
     ("date", _any(
         rf"(?<!\d){_YEAR}\s?[-/.]\s?\d{{1,2}}\s?[-/.]\s?\d{{1,2}}(?!\d)",
+        rf"(?<!\d){_YEAR}\s+\d{{1,2}}\s+\d{{1,2}}(?!\d)",
+        rf"(?<![\d.])\d{{1,2}}[\s,./-]+\d{{1,2}}[\s,./-]+{_YEAR}(?!\d)",
         r"(?<![\d.])\d{1,2}\s?([-/.])\s?\d{1,2}\s?\1\s?(?:\d{4}|\d{2})(?!\d)",
         rf"\b{_MONTH}[\s,-]*(?:the\s+)?{_DAY}[\s,-]+(?:of\s+)?{_YEAR_SAID}",
         rf"(?<![a-z0-9]){_DAY}[\s-]*(?:of\s+)?{_MONTH}[\s,-]*{_YEAR_SAID}",
@@ -82,21 +94,26 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("phone", _any(
         r"(?<!\d)(?:\+?1[\s.-]*)?\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}(?!\d)",
         r"\+\d[\d\s().-]{6,}\d",
-        rf"(?<![\d.,/-])[2-9]\d{{2}}[- ]\d{{4}}(?!\d)(?!{_UNIT})",
+        rf"(?<![\d.,/-])[2-9]\d{{2}}[-. ]\d{{4}}(?!\d)(?!{_UNIT})",
     )),
     ("record_id", _any(
         r"(?<![a-z0-9])(?:mrn|m\.\s?r\.\s?n|m r n)(?![a-z])",
         # An explicit id label refuses on any value; a bare noun needs an id-shaped value.
-        r"\b(?:medical[\s_-]*record|chart|account|acct|patient|member|subscriber|policy|beneficiary|insurance)"
-        r"\.?[\s_-]*(?:id|identifier|number|num|no|#)\b[\s:=#.-]*(?:is\s+)?[a-z-]*\d",
+        r"\b(?:record|rec|chart|account|acct|patient|member|subscriber|policy|beneficiary|insurance|hospital|"
+        r"clinic|health|file|case|visit|encounter|claim|emr|ehr|id)"
+        r"\.?[\s_-]{0,3}(?:(?:id|identifier|number|num|no)\b|#)[\s:=#.-]{0,5}(?:is\s+)?[a-z-]{0,10}\d",
         r"\bpid\b[\s:=#.-]*(?:is\s+)?\d",
-        r"\b(?:medical[\s_-]*record|account|acct|member|subscriber|policy|beneficiary|insurance)\b"
-        r"[\s:=#.-]*(?:is\s+)?(?=[a-z0-9-]*\d)[a-z0-9][a-z0-9-]{2,}",
-        r"(?<![a-z0-9])[a-z]{2,6}[-_]\d{4,}",
+        r"\b(?:medical[\s_-]*record|id|identifier|emr|ehr|account|acct|member|subscriber|policy|beneficiary|insurance)\b"
+        r"[\s:=#.-]*(?:is\s+)?(?=[a-z0-9-]{0,40}\d)[a-z0-9][a-z0-9-]{2}",
+        r"(?<![a-z0-9])[a-z]{1,6}[-_]\d{4,}",
         r"(?<![a-z0-9])[a-z]{1,6}\d{5,}",
         rf"(?<!\d)(?<!\d[.,])\d{{6,}}(?!\d)(?!{_UNIT})",
         r"(?<!\d)\d(?:[ -]\d){5,}(?!\d)",
         rf"\b{_DIGIT_WORD}(?:[\s,-]+{_DIGIT_WORD}){{4,}}\b",
+    )),
+    ("record_id", _any(
+        rf"\b(?!{_COUNTS}\b)[A-Z]{{2,6}} \d{{5,}}(?!\d)(?!(?i:{_UNIT}))",
+        flags=0,
     )),
     ("address", _any(
         rf"(?<!\d)\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}(?:[\w.'-]+\s+){{1,5}}"
@@ -109,11 +126,13 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     )),
     ("name", _any(
         r"(?i:\bname(?:'s|\s+is)\s+)\w",
+        rf"(?i:{_NOT_A_DRUG_NAME}\bname\s*[:=]\s*)\w",
         # A label then a capitalised word, but not "brand name Synthorin".
-        r"(?i:(?<!brand )(?<!drug )(?<!generic )(?<!trade )(?<!medication )(?<!medicine )"
+        rf"(?i:{_NOT_A_DRUG_NAME}"
         r"(?<![a-z0-9])(?:patient(?:[\s_-]*name)?|full[\s_-]*name|first[\s_-]*name|last[\s_-]*name|name))"
         r"[\s:=#-]+[A-Z][a-z]+",
-        r"\b(?:[Mm]rs?|[Mm]s|[Mm]iss|[Mm]x|[Dd]r|[Dd]octor|[Nn]urse)\b\.?\s+[A-Z][a-z]+",
+        r"\b(?:[Mm]rs?|[Mm]s|[Mm]iss|[Mm]x|[Dd]r|[Dd]octor|[Nn]urse)\b\.?\s+[A-Z][\w'-]+",
+        r"\b(?:MRS?|DR)\b\.?\s+[A-Z]{3,}",
         r"(?i:\b(?:i am|i'm|this is)\s+)[A-Z][a-z'-]+\s+[A-Z][a-z'-]+",
         flags=0,
     )),
@@ -144,14 +163,17 @@ def _fold(text: str) -> str:
 
 
 def _name_patterns(name: str) -> list[str]:
-    """Each part as a whole word or fully spelled out, and the whole name run together."""
+    """Each part as a whole word (also plural) or fully spelled out, and neighbouring parts run together."""
     folded = _fold(name).casefold()
     parts = [part for part in re.findall(r"[^\W\d_]{2,}", folded) if part not in _NOT_NAME_PARTS]
     if not parts:
         return []
-    patterns = [f"{part}|{r'[\W_]+'.join(part)}" for part in parts]
-    patterns += [_GAP.join(re.findall(r"[^\W_]+", word)) for word in folded.split() if re.search(r"\w[^\w\s]\w", word)]
-    patterns.append(_GAP.join(re.findall(r"[^\W_]+", folded)))
+    patterns = [f"{part}(?:e?s)?|{r'[\W_]+'.join(part)}" for part in parts]
+    pieces = re.findall(r"[^\W_]+", folded)
+    for first in range(len(pieces)):
+        for last in range(first + 2, len(pieces) + 1):
+            if any(piece in parts for piece in pieces[first:last]):
+                patterns.append(_GAP.join(pieces[first:last]) + "(?:e?s)?")
     return patterns
 
 
@@ -171,8 +193,8 @@ def _whole(patterns: list[str]) -> re.Pattern[str] | None:
 
 def _leaves(value: object, path: tuple[str, ...] = ()) -> Iterator[str]:
     """Every string, and every number except the pipeline's own line numbers."""
-    if isinstance(value, dict):
-        for key, child in value.items():
+    if isinstance(value, _Object):
+        for key, child in value:
             yield from _leaves(child, (*path, key))
     elif isinstance(value, list):
         for child in value:
@@ -181,6 +203,10 @@ def _leaves(value: object, path: tuple[str, ...] = ()) -> Iterator[str]:
         yield value
     elif isinstance(value, int | float) and not isinstance(value, bool) and path not in _LINE_NUMBER_PATHS:
         yield _Number(value)
+
+
+class _Object(tuple[tuple[str, object], ...]):
+    """A JSON object as its pairs, so a repeated key cannot hide a value."""
 
 
 class _Number(str):
@@ -202,7 +228,7 @@ def refusal(outgoing: bytes, subject: VisitDenyList | None, encounter: Encounter
     )
     known_id = _whole([pattern for value in values for pattern in _id_patterns(value)])
     try:
-        payload = json.loads(outgoing.decode("utf-8"))
+        payload = json.loads(outgoing.decode("utf-8"), object_pairs_hook=_Object)
     except ValueError:
         return "unreadable"
     for leaf in _leaves(payload):
