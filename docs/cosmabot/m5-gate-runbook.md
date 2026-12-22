@@ -1,0 +1,303 @@
+# M5 gate runbook: E0 and E1 runs on John's Mac
+
+Paste this whole page as the prompt to the coding agent on the Mac, or follow it by hand. It runs the checks that only the M5 can run, and ends with one file, `m5-results.tgz`, to attach to the `m5-gate-runbook` card. John approved these runs on his Mac on December 22, 2026. The results are evidence for John's E0 and E1 decisions, not the decisions.
+
+## For John, before pasting
+
+1. **Restart the Mac**, so swap starts near zero. Open only a Terminal and the coding agent.
+2. **Quit the Ollama menu-bar app** if it starts by itself. The runbook starts its own copy.
+3. **Stay nearby.** Three short blocks marked **JOHN** need your password. Run them in your own Terminal window.
+4. **Answer this line.** The December 17 run deleted its temporary model import, so the 4-bit build may be gone. The weights should still be on the Mac.
+
+   > May the agent repeat the December 17 int4 import of the MedGemma 2 E4B weights already on this Mac, if no 4-bit build is found? **NO** (change to YES to allow it)
+
+## Rules for the agent
+
+- Synthetic data only. Never open OpenEMR patients 10, 2 or 7, or GNU Health 35 to 38.
+- Never download, choose or change a model. If a named model is missing, stop that step and say so.
+- Do not edit the repository, push, or sign in to anything. Do not change a script to make a step pass.
+- A step that prints `NOT PASSED` is a result. Keep its file and go on. If a step cannot run, write one line in `notes.md` saying why, and go on. Only steps 1 and 2 stop the whole run.
+- Nothing in `raw/` leaves the Mac. It holds packet captures and browser logs.
+- Run the blocks with `bash`, in order. Each one is safe to paste into a new shell.
+
+## 1. Preflight
+
+Use a fresh checkout of GitHub `main`.
+
+```bash
+RUN="$HOME/cosmabot-m5-run"
+[ ! -e "$RUN" ] || { echo "STOP: $RUN exists. Move it away first."; exit 1; }
+mkdir -p "$RUN/raw"
+git clone https://github.com/CosmaNeura/CosmaBot.git "$RUN/raw/CosmaBot"
+cat > "$RUN/env.sh" <<'ENV'
+RUN="$HOME/cosmabot-m5-run"
+REPO="$RUN/raw/CosmaBot"
+OLLAMA_URL="http://127.0.0.1:11434"
+cd "$REPO"
+start_ollama() {
+  OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 \
+    nohup ollama serve >>"$RUN/raw/ollama.log" 2>&1 &
+  echo $! >"$RUN/raw/ollama.pid"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fs "$OLLAMA_URL/api/version" >/dev/null && return; sleep 1; done
+  echo "Ollama did not start"; return 1
+}
+stop_ollama() { kill "$(cat "$RUN/raw/ollama.pid")"; sleep 3; }
+ENV
+touch "$RUN/notes.md"
+```
+
+The code under test must be the code this runbook was written for, commit `458b156be09f58f74c850e53e514699703e45ded`. Later commits are fine if they leave these paths alone.
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+TESTED="clients/extension/src clients/extension/fixture clients/extension/manifest.json
+clients/extension/build.mjs clients/extension/build-config.mjs clients/extension/local-profile.json
+clients/extension/package.json clients/extension/pnpm-lock.yaml clients/desktop/runtime-host
+clients/desktop/watch-raw src/cosmas_os/eval_harness src/cosmas_os/application/ticket_transport
+fixtures/synthetic/w1_eval"
+{
+  echo "head: $(git rev-parse HEAD)"
+  git diff --quiet 458b156be09f58f74c850e53e514699703e45ded HEAD -- $TESTED && echo "tested code: same as 458b156be" || echo "tested code: CHANGED"
+  echo "model: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string)"
+  echo "memory bytes: $(sysctl -n hw.memsize)"
+  echo "macOS: $(sw_vers -productVersion)"
+  echo "free disk: $(df -h "$HOME" | awk 'NR==2 {print $4}')"
+  echo "swap: $(sysctl -n vm.swapusage)"
+  echo "gpu limit: $(sysctl -n iogpu.wired_limit_mb)"
+  echo "ollama: $(ollama --version 2>&1 | tail -1)"
+  echo "node: $(node --version)  uv: $(uv --version)"
+} | tee "$RUN/preflight.txt"
+lsof -nP -iTCP:11434 -iTCP:8765 -sTCP:LISTEN && echo "STOP: a port is in use"
+```
+
+**Stop here** if it prints `tested code: CHANGED`, if a port is in use, if a tool is missing, if Node is older than 24, or if less than 20 GB of disk is free. For `CHANGED`, say so on the card: the runbook needs a new review, not a workaround.
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+uv sync --extra dev
+./scripts/install-client-deps.sh
+node clients/extension/build.mjs --unconfigured
+python3 clients/desktop/watch-raw/install-mac.py --chrome-for-testing
+CHROME=$(find "$HOME" /Applications -maxdepth 9 -type f -path '*Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' 2>/dev/null | head -1)
+echo "CHROME=\"$CHROME\"" >>"$RUN/env.sh"
+"$CHROME" --version | tee -a "$RUN/preflight.txt"
+```
+
+The last line must print a Chrome for Testing version. The December 17 run used this browser, because normal Chrome no longer loads an unpacked extension from the command line. If it is missing, run `npx @puppeteer/browsers install chrome@stable --path "$RUN/raw/chrome"` and repeat the block.
+
+## 2. Find the model
+
+The gates name **MedGemma 2 E4B, 4-bit** ([template line 478](cosmabot-build-template-v8.md#L478)).
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+start_ollama
+ollama list
+```
+
+- Pick the MedGemma 2 **E4B** entry. Do not use the 26B, a `cloud` tag, or plain Gemma.
+- If there is none and John's line above says YES, repeat the December 17 int4 import from the local weights. Copy the exact command and the weights folder into `notes.md`.
+- If there is none and the line says NO, or the weights are not on the Mac, **stop the whole run** and say so on the card.
+
+Put its full name, as `ollama list` prints it, in the first line below. If `ollama list` also shows **Gemma 4 E4B** (the E1 comparison arm), put that in the second line. If not, leave it empty.
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+MEDGEMMA_TAG="FILL IN"
+GEMMA4_TAG=""
+printf 'MEDGEMMA_TAG="%s"\nGEMMA4_TAG="%s"\n' "$MEDGEMMA_TAG" "$GEMMA4_TAG" >>"$RUN/env.sh"
+ollama show "$MEDGEMMA_TAG" | tee -a "$RUN/preflight.txt"
+stop_ollama
+```
+
+`quantization` must be a 4-bit build (Q4 or int4).
+
+## 3. 16 GB fit check
+
+This is [section 5 of the G1 sheet](g1-spine-verdict.md#5-16-gb-fit-check-not-run-here) as commands. The M5 has 32 GB, so a pass is a proxy, not proof for a 16 GB Mac.
+
+**JOHN**, in your own Terminal:
+
+```bash
+RUN="$HOME/cosmabot-m5-run"
+echo "before: $(sysctl -n iogpu.wired_limit_mb)" | tee "$RUN/gpu-limit.txt"
+sudo sysctl iogpu.wired_limit_mb=10700
+echo "during: $(sysctl -n iogpu.wired_limit_mb)" | tee -a "$RUN/gpu-limit.txt"
+```
+
+**Agent**, once John says it is set. This opens the invented OpenEMR page with the extension, then runs the MedGemma arm while sampling model size and swap every second:
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+start_ollama
+python3 -m http.server 8765 --bind 127.0.0.1 --directory clients/extension/fixture >/dev/null 2>&1 &
+PAGE=$!
+"$CHROME" --user-data-dir="$RUN/raw/fit-profile" --no-first-run --load-extension="$REPO/clients/extension/dist" \
+  http://127.0.0.1:8765/openemr-watch.html >/dev/null 2>&1 &
+BROWSER=$!
+sleep 10
+uv run python scripts/cosmabot/m5-fit-check.py --tag "$MEDGEMMA_TAG" --out "$RUN/fit-check.json"
+kill $BROWSER $PAGE
+stop_ollama
+```
+
+It passes when the model peaks at 7.5 GB or less, swap never rises above its starting value, and the median call takes 3 seconds or less. On December 17, Ollama reported 9.9 GB, so a miss here is a real possibility.
+
+**JOHN**, put the limit back. Do this even if the check failed:
+
+```bash
+RUN="$HOME/cosmabot-m5-run"
+sudo sysctl iogpu.wired_limit_mb="$(awk '/^before:/ {print $2}' "$RUN/gpu-limit.txt")"
+echo "after: $(sysctl -n iogpu.wired_limit_mb)" | tee -a "$RUN/gpu-limit.txt"
+```
+
+`before` and `after` must match. A restart also clears the limit.
+
+## 4. Joint E0 egress run, and no audio off the Mac
+
+One packet capture covers this whole step. macOS labels each packet with the process that sent it.
+
+**JOHN**, start the capture and leave the window open:
+
+```bash
+sudo tcpdump -i pktap,all -n -s 256 -w "$HOME/cosmabot-m5-run/raw/egress.pcapng"
+```
+
+**Agent**, run the extension, the native host and the model together:
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+start_ollama
+ollama cp "$MEDGEMMA_TAG" local-runtime   # a second name for the same files; the host accepts only this name
+curl -sS -o /dev/null https://example.com # known outside traffic, to prove the capture sees it
+node scripts/cosmabot/m5-joint-egress.mjs run --chrome "$CHROME" --out "$RUN" \
+  --watch-manifest "$HOME/Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts/com.cosmasos.watch_raw.json"
+node scripts/cosmabot/m5-joint-egress.mjs control --chrome "$CHROME" --out "$RUN"
+```
+
+A browser window opens and works by itself. Do not click in it. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
+
+Then the speech arm, with a made-up sentence spoken by the Mac. Use only a speech model that is already on the Mac:
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+export HF_HUB_OFFLINE=1
+HUB="$HOME/.cache/huggingface/hub"
+CLIP="$RUN/raw/clip.wav"
+say -o "$CLIP" --data-format=LEI16@16000 "This is an invented visit. The synthetic patient takes ten milligrams of lisinopril."
+if command -v parakeet-mlx >/dev/null && [ -d "$HUB/models--mlx-community--parakeet-tdt-0.6b-v2" ]; then
+  ARM="parakeet-tdt-0.6b-v2"
+  parakeet-mlx "$CLIP" --model mlx-community/parakeet-tdt-0.6b-v2 --output-dir "$RUN/raw/speech" --output-format txt &
+elif command -v mlx_whisper >/dev/null && [ -d "$HUB/models--mlx-community--whisper-large-v3-turbo" ]; then
+  ARM="whisper-large-v3-turbo"
+  mlx_whisper "$CLIP" --model mlx-community/whisper-large-v3-turbo --output-dir "$RUN/raw/speech" --output-format txt &
+else
+  ARM=""
+fi
+if [ -n "$ARM" ]; then
+  echo $! >"$RUN/raw/speech-pids.txt"
+  wait $! && CODE=0 || CODE=$?
+  { echo "arm: $ARM"; echo "exit: $CODE"; echo "transcript:"; cat "$RUN"/raw/speech/*.txt; } | tee "$RUN/speech.txt"
+else
+  : >"$RUN/raw/speech-pids.txt"
+  echo "NOT RUN: no local speech model on this Mac" | tee "$RUN/speech.txt"
+fi
+```
+
+Check that the transcript roughly matches the sentence. If it does not, the arm did not really run.
+
+**JOHN**, press Control-C in the capture window, then:
+
+```bash
+sudo chown "$USER" "$HOME/cosmabot-m5-run/raw/egress.pcapng"
+```
+
+**Agent**, read the capture:
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+stop_ollama
+tcpdump -nn -r "$RUN/raw/egress.pcapng" -k INPSD >"$RUN/raw/egress.txt"
+node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" --out "$RUN" \
+  --pids-file "$RUN/raw/joint-pids.txt" --pids-file "$RUN/raw/speech-pids.txt"
+```
+
+`NOT PASSED` with a `false` under `controls` means the capture itself cannot be trusted, not that something leaked. The process labels were not tested on a Mac before this run. If that happens, put the first three lines of `raw/egress.txt` in `notes.md`.
+
+**What a pass means**
+
+- Ollama, the native host and the speech process sent no packet to anything but this Mac.
+- None of the typed text, the password or the page text appeared in anything Chrome sent, and no outside request named the extension.
+- Nothing was recorded before consent, while paused or after Stop. "Stop fill for this session" locked fill out.
+- The stored recipe held none of the markers, and the model answered through the native host.
+- No chart fields left either. Section 9.5 allows some, but nothing in the extension sends them yet, so the allowance is not used.
+
+**What it does not show**
+
+- Chrome contacts Google by itself. Compare `external_hosts` in the two Chrome files. A host that appears only with the extension needs a person to look at it.
+- The search finds plain text, UTF-16 and base64. It would miss text that was compressed or encrypted before sending. It looks for text, so it does not recognise a screenshot. The extension has no permission to take one.
+- No product code joins the recipe to the host yet ([G1 sheet, Finding A](g1-spine-verdict.md#findings-with-suggested-fixes-no-product-code-changed)). The script makes that handoff, and turns on the pairing that ships off.
+- The fill button needs sign-in, so the script sends the side panel's stop message itself. Stopping a fill in progress is an E3 check.
+- The native host stops a model job above 2 GiB of model memory by default, and E4B may need more. If that happens, the script tries once more with a 12 GiB limit and records it. `model_replied_within_product_limits: false` then means the product as shipped could not run this model.
+
+## 5. Shape of the OpenEMR capture
+
+This prints the file layout, key names and value types of 3 episodes from the November 30 capture. It prints no values, and skips any episode whose patient is locked or cannot be read.
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+DATASET="/workspace/emr-openemr"
+[ -d "$DATASET" ] || DATASET="FILL IN: the folder holding the 226-episode capture"
+uv run python scripts/cosmabot/m5-dataset-shape.py "$DATASET" --out "$RUN/dataset-shape.json"
+cat "$RUN/dataset-shape.json"
+```
+
+Read the output before going on. If a key name looks like a person's name, delete the file and say so in `notes.md`. If the capture is not on this Mac, write that in `notes.md`.
+
+## 6. E1 harness on the synthetic episodes
+
+The command is from [the eval harness page](w1-eval-harness-and-second-app.md), with the Mac's own model names. The in-repo episodes have no pictures, so only the two accessibility-tree arms can run.
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+start_ollama
+if [ -n "$GEMMA4_TAG" ]; then
+  uv run python -m cosmas_os.eval_harness run-eval --provider ollama --base-url "$OLLAMA_URL" \
+    --medgemma-tag "$MEDGEMMA_TAG" --gemma4-tag "$GEMMA4_TAG" --tree-only >"$RUN/raw/e1.json" &&
+    sed "s#$HOME#~#g" "$RUN/raw/e1.json" >"$RUN/e1-harness.json"
+else
+  echo "E1: Gemma 4 E4B is not on this Mac, so the comparison arm was not run. The MedGemma arm is in fit-check.json." >>"$RUN/notes.md"
+fi
+stop_ollama
+```
+
+Check that `model_evidence` is `true`. Read `bad_reply_rate` before any score: a bad reply earns nothing. Low scores are a baseline, not a failure.
+
+## 7. Clean up and collect
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+start_ollama && ollama rm local-runtime; stop_ollama
+bash scripts/cosmabot/m5-collect-results.sh "$RUN"
+```
+
+`ollama rm local-runtime` removes only the second name; the model stays. The script copies the result files into `results/`, writes `manifest.json` with a sha256 for each, and prints the path of `m5-results.tgz`. It refuses anything outside the run folder or in `raw/`, and lists what is missing.
+
+Look through `results/`, then attach `m5-results.tgz` to the card, with one line for each step: passed, not passed or not run. Keep `raw/` on the Mac until John has decided E0, then delete the run folder.
+
+## What comes back and how it's read
+
+| File | Gate line it answers | Read it as |
+|---|---|---|
+| `preflight.txt` | All | Which Mac, code and model the rest applies to |
+| `fit-check.json`, `gpu-limit.txt` | E1 "16 GB fit check passes"; G1 "fit check started" | `pass`, then `checks` for the line that failed. `after` must equal `before` in the limit file |
+| `joint-egress.json` | E0 egress, consent and pause, kill switch, and 0 typed values in the stored recipe; G1 "native host runs MedGemma 2 E4B" | `pass`, then `error`, `watch`, `recipes`, `model` and `chrome_network` |
+| `egress-chrome-control.json` | E0 egress | Chrome's own hosts, to compare with `joint-egress.json` |
+| `egress-processes.json` | E0 egress for the host and model; E0 "no audio leaves the Mac" | `controls` first, then `pass`. The speech process ID must not be listed with outside packets |
+| `speech.txt` | E0 "no audio leaves the Mac" | Whether the arm ran, and its transcript. `NOT RUN` leaves this E0 line open |
+| `dataset-shape.json` | E1 "runs end to end on OpenEMR val" | Compare with [contracts.py](../../src/cosmas_os/eval_harness/contracts.py). Any difference means a converter is needed first |
+| `e1-harness.json` | E1 baseline numbers for the tree arms, synthetic episodes only | `model_evidence`, `bad_reply_rate`, then the scores |
+| `notes.md` | All | What could not run, and why |
+| `manifest.json` | All | Hashes, and the list of missing files |
+
+These runs do not cover the rest of E0 (the frontier and Magisterium payload checks) or E1 (the 226 episodes, the screenshot arms, X1, X2 and X4, and the 26B baseline). They also leave out the iPhone speech tests. E0 still needs John's own sign-off.

@@ -1,0 +1,576 @@
+#!/usr/bin/env node
+/**
+ * Joint E0 egress run for docs/cosmabot/m5-gate-runbook.md. Synthetic data only.
+ *
+ *   run      extension in Chrome for Testing -> stored recipe -> native host -> local model
+ *   control  the same page steps with no extension, to name Chrome's own background traffic
+ *   capture  read `tcpdump -k NP` text and list where the watched processes sent packets
+ *   host     (started by `run`) the native runtime host, paired, with the Ollama adapter
+ *
+ * No product code joins recipe -> host -> model yet (g1-spine-verdict.md, Finding A), so
+ * this script makes those handoffs itself. It never downloads or picks a model.
+ */
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+import {parseArgs} from 'node:util';
+
+const ROOT = resolve(import.meta.dirname, '../..');
+const EXTENSION = join(ROOT, 'clients/extension');
+const HOST = join(ROOT, 'clients/desktop/runtime-host');
+const FIXTURE_ORIGIN = 'http://127.0.0.1:8765';
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+
+/** Invented strings. None may appear in anything Chrome sends or in a stored recipe. */
+export const MARKERS = Object.freeze({
+  typed_before_consent: 'ZZM5BEFORECONSENT7301',
+  typed_recording: 'ZZM5WHILERECORDING7302',
+  typed_paused: 'ZZM5WHILEPAUSED7303',
+  typed_resumed: 'ZZM5AFTERRESUME7304',
+  typed_after_stop: 'ZZM5AFTERSTOP7305',
+  password: 'ZZM5PASSWORD7306',
+  page_text: 'ZZM5PAGETEXT7307',
+});
+/** Sent on purpose to the loopback fixture. If the log misses these, it proves nothing. */
+export const CONTROLS = Object.freeze({url: 'ZZM5CONTROLURL7308', body: 'ZZM5CONTROLBODY7309'});
+
+/** A marker as plain text, UTF-16, and base64 at each of the three byte alignments. */
+export function needles(marker) {
+  const list = [Buffer.from(marker), Buffer.from(marker, 'utf16le')];
+  for (const pad of [0, 1, 2]) {
+    const encoded = Buffer.concat([Buffer.alloc(pad), Buffer.from(marker)]).toString('base64');
+    list.push(Buffer.from(encoded.slice(pad ? 4 : 0, -4)));
+  }
+  return list;
+}
+
+export function isLoopbackHost(host) {
+  const name = host.replace(/^\[|\]$/g, '').replace(/%.*$/, '').toLowerCase();
+  return name === 'localhost' || name === '::1' || name === 'fe80::1' || /^127(\.\d{1,3}){3}$/.test(name);
+}
+
+/** Every request and every sent byte in a Chrome NetLog taken with capture mode Everything. */
+export function readNetLog(log, extensionOrigin) {
+  const names = Object.fromEntries(Object.entries(log.constants.logEventTypes).map(([k, v]) => [v, k]));
+  const search = Object.entries({...MARKERS, ...CONTROLS}).map(([name, value]) => [name, needles(value)]);
+  const hosts = {};
+  const hits = {};
+  const extensionRequests = [];
+  let sentBytes = 0;
+  for (const event of log.events) {
+    const name = names[event.type] ?? 'UNKNOWN';
+    const params = event.params ?? {};
+    if (typeof params.url === 'string' && /^(https?|wss?):/.test(params.url)) {
+      const {hostname} = new URL(params.url);
+      if (!isLoopbackHost(hostname)) {
+        hosts[hostname] = (hosts[hostname] ?? 0) + 1;
+        if (JSON.stringify(params).includes(extensionOrigin)) extensionRequests.push(hostname);
+      }
+    }
+    const haystack = [Buffer.from(JSON.stringify(params))];
+    if (/BYTES_SENT$/.test(name)) {
+      sentBytes += params.byte_count ?? 0;
+      if (typeof params.bytes === 'string') haystack.push(Buffer.from(params.bytes, 'base64'));
+    }
+    for (const [label, forms] of search) {
+      if (haystack.some(part => forms.some(form => part.includes(form)))) {
+        (hits[label] ??= new Set()).add(name);
+      }
+    }
+  }
+  const found = Object.fromEntries(Object.entries(hits).map(([k, v]) => [k, [...v].sort()]));
+  const controls = {
+    url: Boolean(found.url),
+    body: (found.body ?? []).some(event => /BYTES_SENT$/.test(event)),
+  };
+  delete found.url;
+  delete found.body;
+  return {
+    events: log.events.length,
+    sent_bytes: sentBytes,
+    external_hosts: hosts,
+    external_requests_naming_the_extension: extensionRequests,
+    marker_hits: found,
+    controls_seen: controls,
+    pass: controls.url && controls.body && log.events.length > 0
+      && Object.keys(found).length === 0 && extensionRequests.length === 0,
+  };
+}
+
+/** Summarise `tcpdump -nn -r FILE -k NP` text. Unreadable or control-free captures never pass. */
+export function readCapture(text, {pids = [], names = ['ollama'], control = 'curl'} = {}) {
+  const flows = {};
+  let packets = 0;
+  let unattributed = 0;
+  for (const line of text.split('\n')) {
+    const route = line.match(/\bIP6? (\S+) > (\S+?):(?: |$)/);
+    if (!route) continue;
+    packets += 1;
+    const owners = [...line.matchAll(/\be?proc ([^:(),]+):(\d+)/g)].map(m => [m[1].trim(), Number(m[2])]);
+    if (!owners.length) { unattributed += 1; continue; }
+    const ends = route.slice(1).map(end => end.replace(/\.\d+$/, ''));
+    const remote = ends.find(end => !isLoopbackHost(end));
+    for (const [name, pid] of new Map(owners.map(owner => [owner.join(':'), owner])).values()) {
+      const flow = flows[`${name}:${pid}`] ??= {name, pid, loopback: 0, external: 0, external_ends: []};
+      if (!remote) { flow.loopback += 1; continue; }
+      flow.external += 1;
+      const pair = ends.join(' > ');
+      if (!flow.external_ends.includes(pair) && flow.external_ends.length < 20) flow.external_ends.push(pair);
+    }
+  }
+  const all = Object.values(flows);
+  const named = prefix => all.filter(flow => flow.name.toLowerCase().startsWith(prefix.toLowerCase()));
+  const watched = new Set([...names.flatMap(named), ...all.filter(flow => pids.includes(flow.pid))]);
+  const chrome = named('Google Chrome fo');
+  const controls = {
+    external_control_seen: named(control).some(flow => flow.external > 0),
+    every_watched_name_seen: names.every(name => named(name).some(flow => flow.loopback > 0)),
+  };
+  return {
+    packets,
+    unattributed_packets: unattributed,
+    watched: [...watched],
+    // A quiet process leaves no packets. That is fine for speech, so it is listed, not failed.
+    watched_pids_with_no_packets: pids.filter(pid => !all.some(flow => flow.pid === pid)),
+    chrome_for_testing: chrome,
+    controls,
+    pass: controls.external_control_seen && controls.every_watched_name_seen
+      && [...watched].every(flow => flow.external === 0),
+  };
+}
+
+async function serveFixture() {
+  const page = await readFile(join(EXTENSION, 'fixture/openemr-watch.html'));
+  const server = createServer((request, response) => {
+    request.resume();
+    if (request.method === 'POST') { response.writeHead(204).end(); return; }
+    if (new URL(request.url, FIXTURE_ORIGIN).pathname !== '/openemr-watch.html') {
+      response.writeHead(404).end();
+      return;
+    }
+    response.writeHead(200, {'content-type': 'text/html; charset=utf-8'}).end(page);
+  });
+  server.listen(8765, '127.0.0.1');
+  await once(server, 'listening');
+  return server;
+}
+
+/** Minimal DevTools client: one browser socket, flat sessions. */
+async function devtools(url) {
+  const socket = new WebSocket(url);
+  await once(socket, 'open');
+  const pending = new Map();
+  let next = 0;
+  socket.addEventListener('message', ({data}) => {
+    const message = JSON.parse(data);
+    const job = pending.get(message.id);
+    if (!job) return;
+    pending.delete(message.id);
+    if (message.error) job.reject(new Error(`${job.method}: ${message.error.message}`));
+    else job.resolve(message.result);
+  });
+  socket.addEventListener('close', () => {
+    for (const job of pending.values()) job.reject(new Error(`${job.method}: browser closed`));
+    pending.clear();
+  });
+  return (method, params = {}, sessionId) => new Promise((resolve_, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) { reject(new Error(`${method}: browser closed`)); return; }
+    const id = ++next;
+    // An unanswered call would hang the whole run.
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`${method}: no reply from Chrome`));
+    }, 15_000);
+    const settle = done => value => { clearTimeout(timer); done(value); };
+    pending.set(id, {method, resolve: settle(resolve_), reject: settle(reject)});
+    socket.send(JSON.stringify({id, method, params, sessionId}));
+  });
+}
+
+async function waitFor(label, check, timeoutMs = 15_000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
+    await sleep(150);
+  }
+}
+
+async function openBrowser({chrome, dist, out, label, watchManifest, headless}) {
+  const profile = await mkdtemp(join(tmpdir(), 'cosmabot-m5-'));
+  if (watchManifest) {
+    await mkdir(join(profile, 'NativeMessagingHosts'), {recursive: true});
+    await copyFile(watchManifest, join(profile, 'NativeMessagingHosts/com.cosmasos.watch_raw.json'));
+  }
+  const netlog = join(out, 'raw', `${label}-netlog.json`);
+  const child = spawn(chrome, [
+    `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run',
+    '--no-default-browser-check', '--disable-quic', `--log-net-log=${netlog}`,
+    '--net-log-capture-mode=Everything', '--window-size=1200,900',
+    ...(dist ? [`--load-extension=${dist}`, `--disable-extensions-except=${dist}`] : ['--disable-extensions']),
+    ...(headless ? ['--headless=new', '--no-sandbox'] : []),
+    'about:blank',
+  ], {stdio: 'ignore'});
+  const [port, path] = await waitFor('Chrome', async () => {
+    if (child.exitCode !== null) throw new Error(`Chrome exited with ${child.exitCode}`);
+    const text = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+    return text.includes('\n') && text.trim().split('\n');
+  }, 30_000);
+  const send = await devtools(`ws://127.0.0.1:${port}${path}`);
+  return {
+    send,
+    async close() {
+      const running = () => child.exitCode === null && child.signalCode === null;
+      if (!running()) throw new Error('Chrome crashed during the run');
+      const gone = once(child, 'exit');
+      await send('Browser.close').catch(() => {});
+      const stop = setTimeout(() => child.kill('SIGKILL'), 20_000);
+      await gone;
+      clearTimeout(stop);
+      // Chrome finishes the log only on a clean exit; a cut-off log fails to parse below.
+      await rm(profile, {recursive: true, force: true, maxRetries: 5});
+      return JSON.parse(await readFile(netlog, 'utf8'));
+    },
+  };
+}
+
+async function openPage(send, url) {
+  const {targetId} = await send('Target.createTarget', {url});
+  const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
+  const call = (method, params) => send(method, params, sessionId);
+  const evaluate = async expression => {
+    const reply = await call('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true, userGesture: true});
+    if (reply.exceptionDetails) throw new Error(`page script failed: ${reply.exceptionDetails.text}`);
+    return reply.result.value;
+  };
+  await call('Page.bringToFront');
+  await call('Emulation.setFocusEmulationEnabled', {enabled: true});
+  await waitFor('the page', () => evaluate(
+    `document.readyState === 'complete' && location.href === ${JSON.stringify(url)}`).catch(() => false));
+
+  /** Search the full tree, closed shadow roots included, for an attribute value. */
+  async function find(attribute, value) {
+    const {root} = await call('DOM.getDocument', {depth: -1, pierce: true});
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      const list = node.attributes ?? [];
+      for (let i = 0; i < list.length; i += 2) if (list[i] === attribute && list[i + 1] === value) return node;
+      stack.push(...(node.children ?? []), ...(node.shadowRoots ?? []));
+    }
+    return null;
+  }
+  /** A real (trusted) mouse click, which is the only kind the banner accepts. */
+  async function click(attribute, value) {
+    const node = await waitFor(`${attribute}=${value}`, () => find(attribute, value));
+    await call('DOM.scrollIntoViewIfNeeded', {nodeId: node.nodeId});
+    const {model} = await call('DOM.getBoxModel', {nodeId: node.nodeId});
+    const [x1, y1, , , x2, y2] = model.content;
+    const at = {x: (x1 + x2) / 2, y: (y1 + y2) / 2, button: 'left', clickCount: 1};
+    await call('Input.dispatchMouseEvent', {type: 'mousePressed', ...at});
+    await call('Input.dispatchMouseEvent', {type: 'mouseReleased', ...at});
+    await sleep(400);
+  }
+  async function type(id, text) {
+    await click('id', id);
+    await evaluate(`document.getElementById(${JSON.stringify(id)}).select()`); // replace, not insert
+    for (const key of text) {
+      await call('Input.dispatchKeyEvent', {type: 'keyDown', key, text: key});
+      await call('Input.dispatchKeyEvent', {type: 'keyUp', key});
+    }
+    await sleep(600);
+    if (await evaluate(`document.getElementById(${JSON.stringify(id)}).value === ${JSON.stringify(text)}`) !== true) {
+      throw new Error(`typing into #${id} did not work`);
+    }
+  }
+  return {targetId, evaluate, click, find, type};
+}
+
+async function preparePage(send) {
+  const page = await openPage(send, `${FIXTURE_ORIGIN}/openemr-watch.html?control=${CONTROLS.url}`);
+  await page.evaluate(`document.getElementById('help').textContent = ${JSON.stringify(MARKERS.page_text)}`);
+  await page.evaluate(`fetch('/control', {method: 'POST', body: ${JSON.stringify(CONTROLS.body)}}).then(() => true)`);
+  return page;
+}
+
+/** Consent, pause, resume and stop, each checked by what the worker actually holds. */
+async function recordSession(send, extensionId) {
+  const page = await preparePage(send);
+  const {targetInfos} = await waitFor('the extension worker', async () => {
+    const targets = await send('Target.getTargets');
+    return targets.targetInfos.some(t => t.type === 'service_worker' && t.url.includes(extensionId)) && targets;
+  });
+  const worker = targetInfos.find(t => t.type === 'service_worker' && t.url.includes(extensionId));
+  const {sessionId} = await send('Target.attachToTarget', {targetId: worker.targetId, flatten: true});
+  const inWorker = async expression => {
+    const reply = await send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, sessionId);
+    if (reply.exceptionDetails) throw new Error('extension worker script failed');
+    return reply.result.value;
+  };
+  const dumps = [];
+  const dump = async () => {
+    const text = await inWorker(`(async () => {
+      const tabs = await chrome.tabs.query({url: '${FIXTURE_ORIGIN}/*'});
+      return JSON.stringify(await globalThis.__cosmabotWatchDump(tabs[0].id, '${FIXTURE_ORIGIN}'));
+    })()`);
+    dumps.push(text);
+    const {state, rr, acts} = JSON.parse(text);
+    return {state, dom_events: rr.length, actions: acts.length};
+  };
+  const banner = async id => Boolean(await page.find('data-cosmabot-watch', id));
+
+  const steps = {};
+  await waitFor('the consent banner', () => banner('accept'));
+  await page.type('q', MARKERS.typed_before_consent);
+  steps.before_consent = await dump();
+  await page.click('data-cosmabot-watch', 'accept');
+  await waitFor('recording', () => banner('pause')).catch(() => {
+    throw new Error('recording did not start: is the Mac watch host installed and the Keychain unlocked?');
+  });
+  await page.type('q', MARKERS.typed_recording);
+  await page.type('secret', MARKERS.password);
+  steps.recording = await dump();
+  await page.click('data-cosmabot-watch', 'pause');
+  await waitFor('paused', () => banner('resume'));
+  steps.at_pause = await dump(); // drains the Pause click itself
+  await page.type('q', MARKERS.typed_paused);
+  await page.click('id', 'search-btn');
+  steps.paused = await dump();
+  await page.click('data-cosmabot-watch', 'resume');
+  await waitFor('recording again', () => banner('pause'));
+  await page.type('q', MARKERS.typed_resumed);
+  await page.click('id', 'search-btn');
+  await page.click('data-cosmabot-watch', 'stop'); // the watch-mode kill switch
+  await waitFor('stopped', () => banner('accept'));
+  await page.type('q', MARKERS.typed_after_stop);
+  await page.click('id', 'nested-btn');
+  steps.after_stop = await dump();
+
+  const bytes = await waitFor('the stored recipe', () => inWorker(
+    `chrome.storage.local.get('cosmabot_recipe_sqlite_v1').then(r => r.cosmabot_recipe_sqlite_v1 ?? null)`));
+
+  const fillStop = await stopFill(send, extensionId);
+  const holds = text => Object.entries(MARKERS).filter(([, value]) => text.includes(value)).map(([name]) => name);
+  const empty = step => step.dom_events === 0 && step.actions === 0;
+  const dumpHits = [...new Set(dumps.flatMap(holds))];
+  return {
+    sqlite: Uint8Array.from(bytes),
+    report: {
+      steps,
+      nothing_recorded_before_consent: empty(steps.before_consent),
+      recorded_after_consent: steps.recording.actions > 0 && steps.recording.dom_events > 0,
+      nothing_recorded_while_paused: empty(steps.paused) && steps.paused.state === 'paused',
+      nothing_recorded_after_stop: empty(steps.after_stop),
+      fill_kill_switch: fillStop,
+      // Page text may sit in the local raw store; typed text may not, even there.
+      typed_text_in_local_raw_dump: dumpHits.filter(name => name !== 'page_text'),
+    },
+  };
+}
+
+/**
+ * "Stop fill for this session", sent from the real side panel. The button is hidden until
+ * sign-in, which this build does not have, so the panel's own message is sent directly. It
+ * shows the lock-out holds. Stopping a fill in progress is E3 and is not shown here.
+ */
+async function stopFill(send, extensionId) {
+  const url = `chrome-extension://${extensionId}/panel.html`;
+  const opener = await openPage(send, url);
+  const {targetInfos: before} = await send('Target.getTargets');
+  await opener.evaluate('chrome.windows.getCurrent().then(w => chrome.sidePanel.open({windowId: w.id})).then(() => true)');
+  const panel = await waitFor('the side panel', async () => (await send('Target.getTargets')).targetInfos
+    .find(t => t.url === url && !before.some(old => old.targetId === t.targetId)));
+  const {sessionId} = await send('Target.attachToTarget', {targetId: panel.targetId, flatten: true});
+  const ask = async action => {
+    const reply = await send('Runtime.evaluate', {awaitPromise: true, returnByValue: true, expression:
+      `chrome.runtime.sendMessage({type: 'synthetic-fill', action: '${action}'})`}, sessionId);
+    return reply.result.value?.state ?? null;
+  };
+  const states = {before: await ask('probe'), stop: await ask('kill'), open_after: await ask('open')};
+  return {states, locked_out: states.before !== 'killed' && states.stop === 'killed' && states.open_after === 'killed'};
+}
+
+async function readRecipes(sqlite) {
+  const {openRecipeStore} = await import(pathToFileURL(join(EXTENSION, 'src/recipes/store.mjs')));
+  const {default: initSqlJs} = await import(pathToFileURL(join(EXTENSION, 'node_modules/sql.js/dist/sql-wasm.js')));
+  const text = Buffer.from(sqlite);
+  const store = await openRecipeStore({
+    initSqlJs, persist: {load: async () => sqlite, save: async () => {}},
+    wasmBinary: await readFile(join(EXTENSION, 'node_modules/sql.js/dist/sql-wasm.wasm')),
+  });
+  const recipes = (await store.list()).map(row => row.recipe);
+  store.close();
+  const hits = Object.entries(MARKERS)
+    .filter(([, value]) => needles(value).some(form => text.includes(form))).map(([name]) => name);
+  return {recipes, hits};
+}
+
+async function memory(url) {
+  const {defaultReadMemory} = await import(pathToFileURL(join(HOST, 'watchdog.mjs')));
+  const sample = process.platform === 'darwin'
+    ? await defaultReadMemory().catch(error => ({error: error.message})) : {error: 'not a Mac'};
+  const loaded = await fetch(new URL('/api/ps', url)).then(r => r.json()).catch(() => ({models: []}));
+  return {
+    ...sample,
+    loaded: (loaded.models ?? []).map(m => ({name: m.name, size: m.size, size_vram: m.size_vram})),
+  };
+}
+
+/** One native-messaging conversation with a freshly started host process. */
+async function askHost(messages, args, pids) {
+  const {encodeFrame, tryDecodeFrame} = await import(pathToFileURL(join(HOST, 'native-messaging/framing.mjs')));
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'host', ...args],
+    {stdio: ['pipe', 'pipe', 'inherit']});
+  pids.push(child.pid);
+  const replies = [];
+  let buffer = Buffer.alloc(0);
+  const finished = new Promise((done, reject) => {
+    child.on('exit', () => (replies.length === messages.length ? done() : reject(new Error('native host exited early'))));
+    child.stdout.on('data', chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      for (let frame; (frame = tryDecodeFrame(buffer));) {
+        buffer = frame.rest;
+        replies.push(JSON.parse(frame.body.toString('utf8')));
+      }
+      // The host drops running work when stdin closes, so close only once all replies are in.
+      if (replies.length === messages.length) child.stdin.end();
+    });
+  });
+  child.stdin.write(Buffer.concat(messages.map(message => encodeFrame(message))));
+  await finished;
+  return replies;
+}
+
+async function runModel({recipe, url, dryRun, pids}) {
+  const infer = (id, prompt) => ({version: 1, id, kind: 'model.infer', payload: {prompt}});
+  const base = ['--ollama-url', url, ...(dryRun ? ['--dry-run'] : [])];
+  const attempts = [];
+  // Product limits first: one cold try, one warm. If the 2 GiB model-memory limit stops both,
+  // try once with the limit raised, so the egress check still sees a real model reply.
+  for (const limits of ['product', 'product', 'raised']) {
+    if (limits === 'raised' && attempts.at(-1).code !== 'rss_limit') break;
+    const before = await memory(url);
+    const started = performance.now();
+    const [reply] = await askHost([infer('m5-recipe', JSON.stringify(recipe))],
+      [...base, ...(limits === 'raised' ? ['--raise-rss-limit'] : [])], pids);
+    attempts.push({
+      limits, ok: reply.ok, code: reply.error?.code ?? null, reply_characters: reply.result?.text.length ?? 0,
+      milliseconds: Math.round(performance.now() - started), memory_before: before, memory_after: await memory(url),
+    });
+    if (reply.ok && attempts.length > 1) break;
+  }
+  const [refused] = await askHost([infer('m5-free-text', `Summarise: ${MARKERS.typed_recording}`)], base, pids);
+  return {
+    attempts,
+    model_replied: attempts.some(attempt => attempt.ok),
+    model_replied_within_product_limits: attempts.some(attempt => attempt.ok && attempt.limits === 'product'),
+    free_text_prompt_refused: refused.ok === false && refused.error.code === 'bad_request',
+  };
+}
+
+async function hostMain(options) {
+  const load = path => import(pathToFileURL(join(HOST, path)));
+  const [{createRuntimeHost}, {serveStdio}, {createOllamaProvider}] = await Promise.all(
+    ['host.mjs', 'native-messaging/session.mjs', 'providers/ollama.mjs'].map(load));
+  if (options['dry-run'] && process.platform === 'darwin') throw new Error('--dry-run is not for the Mac');
+  process.exit(await serveStdio({
+    host: createRuntimeHost({
+      pairingEnabled: true,
+      provider: createOllamaProvider({baseUrl: options['ollama-url'], modelTag: 'local-runtime'}),
+      ...(options['raise-rss-limit'] ? {maxRssBytes: 12 * 1024 ** 3} : {}),
+      ...(options['dry-run'] ? {readMemory: () => ({rssBytes: 1, swapUsedBytes: 0})} : {}),
+    }),
+    stdin: process.stdin, stdout: process.stdout,
+  }));
+}
+
+async function main() {
+  const {values: options, positionals: [mode]} = parseArgs({allowPositionals: true, options: {
+    chrome: {type: 'string'}, out: {type: 'string'}, 'ollama-url': {type: 'string', default: 'http://127.0.0.1:11434'},
+    'watch-manifest': {type: 'string'}, 'dry-run': {type: 'boolean'}, 'raise-rss-limit': {type: 'boolean'},
+    text: {type: 'string'}, 'pids-file': {type: 'string', multiple: true},
+  }});
+  if (mode === 'host') return hostMain(options);
+  if (!options.out) throw new Error('--out is required');
+  const out = resolve(options.out);
+  const save = (name, value) => writeFile(join(out, name), JSON.stringify(value, null, 2) + '\n');
+
+  if (mode === 'capture') {
+    const pids = [];
+    for (const file of options['pids-file'] ?? []) {
+      pids.push(...(await readFile(file, 'utf8')).split(/\s+/).filter(Boolean).map(Number));
+    }
+    const report = readCapture(await readFile(options.text, 'utf8'), {pids});
+    await save('egress-processes.json', report);
+    console.log(`egress-processes: ${report.pass ? 'PASS' : 'NOT PASSED'}`);
+    return report.pass ? 0 : 1;
+  }
+  if (mode !== 'run' && mode !== 'control') throw new Error('mode must be run, control or capture');
+  if (!options.chrome) throw new Error('--chrome is required');
+  if (options['dry-run'] && process.platform === 'darwin') throw new Error('--dry-run is not for the Mac');
+  if (mode === 'run' && !options['dry-run'] && !options['watch-manifest']) throw new Error('--watch-manifest is required');
+
+  await mkdir(join(out, 'raw'), {recursive: true});
+  const {extensionId, extensionOrigin} = JSON.parse(await readFile(join(EXTENSION, 'local-profile.json')));
+  const server = await serveFixture();
+  try {
+    const browser = await openBrowser({
+      chrome: options.chrome, out, label: mode, headless: options['dry-run'],
+      dist: mode === 'run' ? join(EXTENSION, 'dist') : null, watchManifest: options['watch-manifest'],
+    });
+    if (mode === 'control') {
+      const page = await preparePage(browser.send);
+      await page.type('q', MARKERS.typed_recording);
+      await page.type('secret', MARKERS.password);
+      await sleep(20_000);
+      const report = readNetLog(await browser.close(), extensionOrigin);
+      await save('egress-chrome-control.json', report);
+      console.log('egress-chrome-control: saved');
+      return report.controls_seen.url && report.controls_seen.body ? 0 : 1;
+    }
+    let session;
+    let failure;
+    try { session = await recordSession(browser.send, extensionId); } catch (error) { failure = error; }
+    let model = null;
+    let recipes = null;
+    const pids = [process.pid];
+    if (session) {
+      recipes = await readRecipes(session.sqlite);
+      // Chrome stays open here so its traffic is logged while the host and model work.
+      if (recipes.recipes.length) {
+        try {
+          model = await runModel({recipe: recipes.recipes[0], url: options['ollama-url'], dryRun: options['dry-run'], pids});
+        } catch (error) { failure = error; }
+      }
+      await sleep(5_000);
+    }
+    await writeFile(join(out, 'raw/joint-pids.txt'), pids.join('\n') + '\n');
+    const netlog = readNetLog(await browser.close(), extensionOrigin);
+    const watch = session?.report ?? null;
+    const report = {
+      dry_run: Boolean(options['dry-run']), error: failure?.message ?? null,
+      watch, recipes: recipes && {stored: recipes.recipes.length, marker_hits: recipes.hits, list: recipes.recipes},
+      model, chrome_network: netlog,
+      pass: !failure && netlog.pass && recipes.recipes.length > 0 && recipes.hits.length === 0
+        && watch.nothing_recorded_before_consent && watch.recorded_after_consent
+        && watch.nothing_recorded_while_paused && watch.nothing_recorded_after_stop
+        && watch.typed_text_in_local_raw_dump.length === 0 && watch.fill_kill_switch.locked_out
+        && model.model_replied && model.free_text_prompt_refused,
+    };
+    await save('joint-egress.json', report);
+    console.log(`joint-egress: ${report.pass ? 'PASS' : 'NOT PASSED'}${failure ? ` (${failure.message})` : ''}`);
+    return report.pass ? 0 : 1;
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then(code => process.exit(code), error => { console.error(error.message); process.exit(2); });
+}

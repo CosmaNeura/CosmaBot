@@ -1,0 +1,358 @@
+"""Linux tests for the helpers behind docs/cosmabot/m5-gate-runbook.md. Invented data only."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import subprocess
+import tarfile
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "cosmabot"
+COLLECT = SCRIPTS / "m5-collect-results.sh"
+
+
+def load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def collect(run: Path, *extra: Path | str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(COLLECT), str(run), *map(str, extra)], capture_output=True, text=True, check=False
+    )
+
+
+@pytest.fixture
+def run_folder(tmp_path: Path) -> Path:
+    run = tmp_path / "run"
+    (run / "raw").mkdir(parents=True)
+    (run / "raw" / "egress.pcapng").write_bytes(b"packets")
+    (run / "fit-check.json").write_text('{"pass": true}\n')
+    (run / "notes.md").write_text("invented\n")
+    return run
+
+
+# --- collect script -------------------------------------------------------------------------
+
+
+def test_collect_hashes_every_file_and_lists_what_is_missing(run_folder: Path) -> None:
+    (run_folder / "more").mkdir()
+    (run_folder / "more" / "extra.txt").write_text("extra")
+    done = collect(run_folder, run_folder / "more" / "extra.txt")
+    assert done.returncode == 0, done.stderr
+    results = run_folder / "results"
+    manifest = json.loads((results / "manifest.json").read_text())
+    expected = {"fit-check.json", "notes.md", "more/extra.txt"}
+    assert {entry["path"] for entry in manifest["files"]} == expected
+    for entry in manifest["files"]:
+        body = (run_folder / entry["path"]).read_bytes()
+        assert (entry["sha256"], entry["bytes"]) == (hashlib.sha256(body).hexdigest(), len(body))
+    assert "joint-egress.json" in manifest["missing"] and "fit-check.json" not in manifest["missing"]
+    assert "missing: joint-egress.json" in done.stdout
+    with tarfile.open(run_folder / "m5-results.tgz") as archive:
+        packed = {member.name for member in archive.getmembers() if member.isfile()}
+    assert packed == {f"results/{name}" for name in expected | {"manifest.json"}}
+
+
+@pytest.mark.parametrize("kind", ["absolute", "dotdot", "file_link", "folder_link", "sibling_prefix", "raw", "gone"])
+def test_collect_refuses_files_outside_the_run_folder(run_folder: Path, tmp_path: Path, kind: str) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside")
+    sibling = tmp_path / "run-other"
+    sibling.mkdir()
+    (sibling / "secret.txt").write_text("outside")
+    (run_folder / "link.txt").symlink_to(outside / "secret.txt")
+    (run_folder / "folder").symlink_to(outside)
+    paths = {
+        "absolute": outside / "secret.txt",
+        "dotdot": f"{run_folder}/../outside/secret.txt",
+        "file_link": run_folder / "link.txt",
+        "folder_link": run_folder / "folder" / "secret.txt",
+        "sibling_prefix": sibling / "secret.txt",
+        "raw": run_folder / "raw" / "egress.pcapng",
+        "gone": run_folder / "nothing.txt",
+    }
+    done = collect(run_folder, paths[kind])
+    assert done.returncode == 1
+    assert "refused" in done.stderr
+    # Refused before anything was copied.
+    assert not (run_folder / "results").exists() and not (run_folder / "m5-results.tgz").exists()
+
+
+def test_collect_refuses_a_linked_expected_file_an_old_result_and_an_empty_run(run_folder: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    (run_folder / "e1-harness.json").symlink_to(outside)
+    assert "symbolic link" in collect(run_folder).stderr
+    (run_folder / "e1-harness.json").unlink()
+    assert collect(run_folder).returncode == 0
+    assert "already exists" in collect(run_folder).stderr
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert "no results found" in collect(empty).stderr
+
+
+# --- fit check ------------------------------------------------------------------------------
+
+
+def fit_inputs(**changes: Any) -> dict[str, Any]:
+    size = changes.pop("size", 7.5e9)
+    swaps = changes.pop("swaps", [100.0, 90.0, 100.0])
+    names = changes.pop("names", ["e4b:q4"])
+    median = changes.pop("median", 3000.0)
+    samples = [{"swap_mib": swap, "loaded": [{"name": name, "size": size} for name in names]} for swap in swaps]
+    metrics = {"replies_total": changes.pop("replies", 16), "bad_reply_rate": 0.5, "latency_p50_ms": median}
+    return {
+        "samples": samples, "tag": "e4b:q4", "limit_mb": 10_700, "quantization": "Q4_K_M", "metrics": metrics,
+    } | changes
+
+
+def test_fit_passes_exactly_at_the_limits() -> None:
+    assert load("m5-fit-check").verdict(**fit_inputs())["pass"] is True
+
+
+@pytest.mark.parametrize(
+    ("changes", "failed"),
+    [
+        ({"size": 7.51e9}, {"peak_at_most_7_5_gb"}),
+        ({"swaps": [100.0, 100.1, 100.0]}, {"swap_did_not_grow"}),
+        ({"swaps": [100.0]}, {"swap_did_not_grow"}),
+        ({"median": 3000.1}, {"median_at_most_3_s"}),
+        ({"replies": 0}, {"median_at_most_3_s"}),
+        ({"limit_mb": 0}, {"gpu_limit_was_set"}),
+        ({"quantization": "F16"}, {"model_is_4_bit"}),
+        ({"names": ["e4b:q4", "other:1"]}, {"only_this_model_was_loaded"}),
+        ({"names": []}, {"model_size_was_seen", "peak_at_most_7_5_gb"}),
+    ],
+)
+def test_fit_fails_on_each_broken_or_unmeasured_line(changes: dict[str, Any], failed: set[str]) -> None:
+    report = load("m5-fit-check").verdict(**fit_inputs(**changes))
+    assert report["pass"] is False
+    assert {name for name, ok in report["checks"].items() if not ok} == failed
+
+
+def test_swap_units() -> None:
+    parse = load("m5-fit-check").parse_swap_used_mib
+    assert parse("total = 4096.00M  used = 3105.50M  free = 990.50M  (encrypted)") == 3105.5
+    assert parse("total = 4.00G  used = 1.50G  free = 2.50G") == 1536.0
+    with pytest.raises(ValueError):
+        parse("unreadable")
+
+
+@pytest.fixture
+def fake_ollama() -> Iterator[tuple[str, dict[str, Any]]]:
+    """A loopback stand-in that loads its model on the first question."""
+    state: dict[str, Any] = {"loaded": False, "asked": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def reply(self, body: Any) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            self.reply({"models": [{"name": "e4b:q4", "size": 5_000_000_000}] if state["loaded"] else []})
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/api/show":
+                self.reply({"details": {"quantization_level": "Q4_K_M"}})
+                return
+            state["loaded"] = True
+            state["asked"] += 1
+            self.reply({"response": "not json"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", state
+    server.shutdown()
+    server.server_close()
+
+
+def test_fit_check_runs_the_medgemma_arm_and_refuses_a_warm_model(
+    fake_ollama: tuple[str, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, state = fake_ollama
+    module = load("m5-fit-check")
+    values = {"iogpu.wired_limit_mb": "10700", "vm.swapusage": "total = 1.00G  used = 10.00M  free = 1.00G"}
+    monkeypatch.setattr(module, "sysctl", values.__getitem__)
+    out = tmp_path / "fit-check.json"
+    argv = ["fit", "--tag", "e4b:q4", "--base-url", url, "--out", str(out)]
+    monkeypatch.setattr("sys.argv", argv)
+    assert module.main() == 0
+    report = json.loads(out.read_text())
+    assert report["arm"]["arm_id"] == "medgemma-2-e4b__a11y_tree"
+    assert state["asked"] == report["arm"]["replies_total"] > 0
+    assert (report["peak_model_gb"], report["bad_reply_rate"]) == (5.0, 1.0)
+    # The model is now loaded, so a second run could not see the load.
+    with pytest.raises(SystemExit):
+        module.main()
+
+
+# --- dataset shape --------------------------------------------------------------------------
+
+
+def test_shape_prints_no_value_and_skips_locked_or_unknown_patients(tmp_path: Path) -> None:
+    module = load("m5-dataset-shape")
+    folder = tmp_path / "dataset"
+    folder.mkdir()
+    rows: list[dict[str, Any]] = [
+        {"meta": {"pid": pid}, "locked_only_key": True} for pid in (2, "7", "010")
+    ]
+    rows.append({"url": "/interface/patient.php?set_pid=10", "locked_only_key": True})
+    rows.append({"unknown_only_key": "Invented Person"})
+    rows += [
+        {"meta": {"pid": 4}, "steps": [{"name": "Zed Canary"}, {"name": None, "x": 1.5}], "Zed Canary": 1},
+        {"meta": {"pid": 5}, "steps": []},
+        {"meta": {"pid": 6}, "steps": [], "note": "Zed Canary"},
+        {"meta": {"pid": 8}, "fourth_only_key": 1},
+    ]
+    (folder / "episodes.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
+    (tmp_path / "shots").mkdir()
+    (tmp_path / "shots" / "zed-canary-pid-44.png").write_bytes(b"x")
+    report = module.describe(tmp_path)
+    text = json.dumps(report)
+    for hidden in ("Zed", "zed", "canary", "44", "Invented", "locked_only_key", "unknown_only_key", "fourth_only_key"):
+        assert hidden not in text
+    assert report["episodes_found"] == 9
+    assert report["episodes_skipped"] == {"locked_patient": 4, "patient_number_not_found": 1}
+    assert report["files"] == {"dataset/episodes.jsonl": 1, "<w>/<w>-<w>-<w>-<n>.png": 1}
+    assert report["episode_shapes"][0] == {
+        "dataset/episodes.jsonl": {"<key>": "int", "meta": {"pid": "int"}, "steps": [{"name": "null | str", "x?": "float"}]}
+    }
+
+
+def test_shape_reads_the_patient_number_from_an_episode_folder_name(tmp_path: Path) -> None:
+    module = load("m5-dataset-shape")
+    for name in ("run_pid-10_lab", "run_pid-11_lab"):
+        folder = tmp_path / "episodes" / name
+        folder.mkdir(parents=True)
+        (folder / "trace.json").write_text(json.dumps({"kind": "click"}))
+    report = module.describe(tmp_path)
+    assert report["episodes_skipped"] == {"locked_patient": 1}
+    assert report["episode_shapes"] == [{"run_<w>-<n>_<w>/trace.json": {"kind": "str"}}]
+
+
+# --- egress readers -------------------------------------------------------------------------
+
+
+def node(expression: str, value: Any) -> Any:
+    module = (SCRIPTS / "m5-joint-egress.mjs").as_uri()
+    code = (
+        f"import * as m from {json.dumps(module)}; import {{readFileSync}} from 'node:fs';"
+        f"const v = JSON.parse(readFileSync(0, 'utf8')); console.log(JSON.stringify({expression}));"
+    )
+    done = subprocess.run(
+        ["node", "--input-type=module", "-e", code], input=json.dumps(value), capture_output=True, text=True, check=True
+    )
+    return json.loads(done.stdout)
+
+
+EXTENSION = "chrome-extension://synthetic"
+TYPED = "ZZM5WHILERECORDING7302"
+
+
+def netlog(*extra: dict[str, Any], body: str = "ZZM5CONTROLBODY7309") -> dict[str, Any]:
+    sent = base64.b64encode(body.encode()).decode()
+    return {
+        "constants": {"logEventTypes": {"REQUEST": 1, "SOCKET_BYTES_SENT": 2}},
+        "events": [
+            {"type": 1, "params": {"url": "http://127.0.0.1:8765/?control=ZZM5CONTROLURL7308"}},
+            {"type": 2, "params": {"byte_count": len(body), "bytes": sent}},
+            {"type": 1, "params": {"url": "https://browser-vendor.example/ping", "initiator": "not an origin"}},
+            *extra,
+        ],
+    }
+
+
+def read_netlog(log: dict[str, Any]) -> dict[str, Any]:
+    return node(f"m.readNetLog(v, {json.dumps(EXTENSION)})", log)
+
+
+def test_netlog_passes_clean_traffic_and_names_outside_hosts() -> None:
+    report = read_netlog(netlog())
+    assert report["pass"] is True
+    assert report["external_hosts"] == {"browser-vendor.example": 1}
+
+
+@pytest.mark.parametrize("shift", ["", "a", "ab"])
+@pytest.mark.parametrize("form", ["plain", "base64", "utf16"])
+def test_netlog_finds_a_typed_marker_in_sent_bytes(shift: str, form: str) -> None:
+    text = f"{shift}{TYPED} tail"
+    body = {
+        "plain": text.encode(),
+        "base64": base64.b64encode(text.encode()),
+        "utf16": text.encode("utf-16-le"),
+    }[form]
+    event = {"type": 2, "params": {"byte_count": len(body), "bytes": base64.b64encode(body).decode()}}
+    report = read_netlog(netlog(event))
+    assert report["pass"] is False
+    assert report["marker_hits"] == {"typed_recording": ["SOCKET_BYTES_SENT"]}
+
+
+def test_netlog_fails_on_a_marker_in_a_url_an_extension_request_or_a_missing_control() -> None:
+    in_url = {"type": 1, "params": {"url": f"https://elsewhere.example/?q={TYPED}"}}
+    assert read_netlog(netlog(in_url))["pass"] is False
+    by_extension = {"type": 1, "params": {"url": "https://elsewhere.example/", "initiator": EXTENSION}}
+    report = read_netlog(netlog(by_extension))
+    assert (report["pass"], report["external_requests_naming_the_extension"]) == (False, ["elsewhere.example"])
+    # The log was not taken with sent bytes, so silence proves nothing.
+    assert read_netlog(netlog(body="other"))["pass"] is False
+
+
+CAPTURE = [
+    "10:00:00.1 (lo0, proc ollama:50, svc BE, out) IP 127.0.0.1.11434 > 127.0.0.1.5000: Flags [P.], length 9",
+    "10:00:00.2 (en0, proc curl:60, svc BE, out) IP 192.0.2.5.5001 > 198.51.100.7.443: Flags [S], length 0",
+    "10:00:00.3 (en0, proc node:61, svc BE, out) IP 192.0.2.5.5002 > 198.51.100.8.443: Flags [S], length 0",
+    "10:00:00.4 (lo0, proc node:70, svc BE, out) IP6 ::1.5003 > ::1.11434: Flags [S], length 0",
+    "10:00:00.5 (en0, proc Google Chrome fo:80, svc BE, out) IP 192.0.2.5.5004 > 198.51.100.9.443: UDP, length 5",
+]
+
+
+def read_capture(*lines: str) -> dict[str, Any]:
+    return node("m.readCapture(v, {pids: [70, 71]})", "\n".join(lines))
+
+
+def test_capture_passes_when_only_unwatched_processes_leave_the_mac() -> None:
+    report = read_capture(*CAPTURE)
+    assert report["pass"] is True
+    assert report["watched_pids_with_no_packets"] == [71]
+    assert report["chrome_for_testing"][0]["external_ends"] == ["192.0.2.5 > 198.51.100.9"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "10:00:01 (en0, proc ollama:50, svc BE, out) IP 192.0.2.5.6000 > 198.51.100.1.443: Flags [S], length 0",
+        "10:00:01 (en0, proc node:70, svc BE, out) IP6 2001:db8::5.6000 > 2001:db8::1.443: Flags [S], length 0",
+        "10:00:01 (en0, proc mDNSResponder:9, eproc ollama:50, out) IP 192.0.2.5.6000 > 192.0.2.1.53: 1+ A? x. (9)",
+        "10:00:01 (en0, proc ollama:50, svc BE, in) IP 198.51.100.1.443 > 192.0.2.5.6000: Flags [S.], length 0",
+    ],
+)
+def test_capture_fails_when_a_watched_process_leaves_the_mac(line: str) -> None:
+    assert read_capture(*CAPTURE, line)["pass"] is False
+
+
+def test_capture_without_its_controls_proves_nothing() -> None:
+    assert read_capture(*CAPTURE[1:])["pass"] is False  # the model service was never seen
+    assert read_capture(CAPTURE[0], *CAPTURE[2:])["pass"] is False  # outside traffic was never seen
+    assert read_capture("")["pass"] is False
