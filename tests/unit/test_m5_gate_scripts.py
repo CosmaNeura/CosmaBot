@@ -419,6 +419,7 @@ def test_watch_passes_with_and_without_a_mac_store() -> None:
         ("fillStates.stop", None, "fill_locked_out"),
         ("fillStates.open_after", "disabled", "fill_locked_out"),
         ("custody.files", 0, "raw_file_encrypted_and_private"),
+        ("custody.files", 2, "raw_file_encrypted_and_private"),
         ("custody.bytes", 0, "raw_file_encrypted_and_private"),
         ("custody.mode", "644", "raw_file_encrypted_and_private"),
         ("custody.markers", ["page_text"], "raw_file_encrypted_and_private"),

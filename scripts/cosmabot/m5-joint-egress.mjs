@@ -603,7 +603,7 @@ async function main() {
     const netlog = readNetLog(await browser.close(), extensionOrigin);
     const watch = session?.report ?? null;
     const report = {
-      dry_run: Boolean(options['dry-run']), error: failure?.message ?? null,
+      dry_run: Boolean(options['dry-run']), error: failure?.message.replaceAll(homedir(), '~') ?? null,
       watch, recipes: recipes && {stored: recipes.recipes.length, marker_hits: recipes.hits, list: recipes.recipes},
       model, chrome_network: netlog,
     };

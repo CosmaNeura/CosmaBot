@@ -71,6 +71,7 @@ manifest = {
 }
 (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PY
-tar -czf "$run/m5-results.tgz" -C "$run" results
+# Without this, Mac tar adds ._ files that the manifest does not list.
+COPYFILE_DISABLE=1 tar -czf "$run/m5-results.tgz" -C "$run" results
 echo "$run/m5-results.tgz"
 for name in ${missing[@]+"${missing[@]}"}; do echo "missing: $name"; done

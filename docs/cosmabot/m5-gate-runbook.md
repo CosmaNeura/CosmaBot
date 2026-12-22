@@ -53,16 +53,17 @@ source "$HOME/cosmabot-m5-run/env.sh"
 TESTED="clients/extension/src clients/extension/fixture clients/extension/manifest.json
 clients/extension/build.mjs clients/extension/build-config.mjs clients/extension/local-profile.json
 clients/extension/package.json clients/extension/pnpm-lock.yaml clients/desktop/runtime-host
-clients/desktop/watch-raw src/cosmas_os/eval_harness src/cosmas_os/application/ticket_transport
+clients/desktop/watch-raw clients/extension/test/raw-custody.test.mjs
+scripts/install-client-deps.sh src/cosmas_os/eval_harness src/cosmas_os/application/ticket_transport
 fixtures/synthetic/w1_eval"
 {
   echo "head: $(git rev-parse HEAD)"
   git diff --quiet 458b156be09f58f74c850e53e514699703e45ded HEAD -- $TESTED && echo "tested code: same as 458b156be" || echo "tested code: CHANGED"
   shasum -a 256 -c <<'SUMS' && echo "helper scripts: as reviewed" || echo "helper scripts: CHANGED"
-07135f66c48cf6d991e7d1fd47d88c6bf1f1ed2bfd4dee3d6fed352de53a562b  scripts/cosmabot/m5-collect-results.sh
+86292c2068662f44678e22cdd8fddc1bb1c79388fcc248d55901fa62a41e178a  scripts/cosmabot/m5-collect-results.sh
 6d8c073d02c57057e18c30a16098507938d70195af24c40a99574155379bd4d9  scripts/cosmabot/m5-dataset-shape.py
 ef3484a8b60e8809222d2a21a7a062d631dfe3328938b0081d63c8bc691d6da8  scripts/cosmabot/m5-fit-check.py
-53c4d2e141668a305024261871375dc2fb1e9c6bf5f9b5e873761ab71ea704b1  scripts/cosmabot/m5-joint-egress.mjs
+57e34a212ecb3e4f8339f0f8ba7e88951e68579df153b0cc8ba425a339363052  scripts/cosmabot/m5-joint-egress.mjs
 SUMS
   echo "model: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string)"
   echo "memory bytes: $(sysctl -n hw.memsize)"
@@ -170,7 +171,7 @@ source "$HOME/cosmabot-m5-run/env.sh"
 node --test clients/extension/test/raw-custody.test.mjs 2>&1 | sed "s#$HOME#~#g" | tee "$RUN/raw-custody.txt"
 ```
 
-It must report 0 failed and 0 skipped.
+It must report 0 failed and 0 skipped, and list `Mac host enforces encrypted custody` as passed.
 
 One packet capture covers the rest of this step. macOS labels each packet with the process that sent it.
 
@@ -200,6 +201,14 @@ ollama cp "$MEDGEMMA_TAG" local-runtime   # a second name for the same files; th
 node scripts/cosmabot/m5-joint-egress.mjs run --chrome "$CHROME" --out "$RUN" \
   --watch-manifest "$HOME/Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts/com.cosmasos.watch_raw.json"
 node scripts/cosmabot/m5-joint-egress.mjs control --chrome "$CHROME" --out "$RUN"
+```
+
+Then check that Stop also removed the Keychain key:
+
+```bash
+source "$HOME/cosmabot-m5-run/env.sh"
+security find-generic-password -s com.cosmasos.watch-raw.v1 >/dev/null 2>&1 && LEFT="1 or more" || LEFT=0
+echo "keychain items left: $LEFT" | tee -a "$RUN/raw-custody.txt"
 ```
 
 A browser window opens and works by itself. Do not click in it. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. It checks that the raw file on disk is encrypted while recording and gone after Stop. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
@@ -251,7 +260,7 @@ node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" -
   --pids-file "$RUN/raw/joint-pids.txt" --pids-file "$RUN/raw/speech-pids.txt"
 ```
 
-`NOT PASSED` with a `false` under `controls` means the capture itself cannot be trusted, not that something leaked.
+`NOT PASSED` with a `false` under `controls` means the capture itself cannot be trusted, not that something leaked. Treat a large `unattributed_packets` count the same way: macOS did not say who sent those.
 
 **What a pass means**
 
@@ -265,7 +274,7 @@ node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" -
 **What it does not show**
 
 - Chrome contacts Google by itself. Compare `external_hosts` in the two Chrome files. A host that appears only with the extension needs a person to look at it.
-- The search finds plain text, UTF-16 and base64. It would miss text that was compressed, encrypted or sent over a WebSocket, which scrambles it. The check for any outside request by the page or extension covers those. It does not recognise a screenshot. The extension has no permission to take one.
+- The search finds plain text, UTF-16 and base64. It would miss text that was compressed, encrypted or sent over a WebSocket, which scrambles it. The check for any outside request by the page or extension covers those. It does not recognise a screenshot, and Chrome's log does not list peer-to-peer (WebRTC) connections as requests. For those, compare `chrome_for_testing` in `egress-processes.json` with Chrome's known hosts. The extension has no permission to take one.
 - The 15-minute expiry is not waited out here. The raw store test uses a short deadline.
 - No product code joins the recipe to the host yet ([G1 sheet, Finding A](g1-spine-verdict.md#findings-with-suggested-fixes-no-product-code-changed)). The script makes that handoff, and turns on the pairing that ships off.
 - The fill button needs sign-in, so the script sends the side panel's stop message itself. Stopping a fill in progress is an E3 check.
@@ -322,7 +331,7 @@ Look through `results/`, then attach `m5-results.tgz` to the card, with one line
 |---|---|---|
 | `preflight.txt` | All | Which Mac, code and model the rest applies to |
 | `fit-check.json`, `gpu-limit.txt` | E1 "16 GB fit check passes"; G1 "fit check started" | `pass`, then `checks` for the line that failed. `after` must equal `before` in the limit file |
-| `raw-custody.txt` | Encrypted raw store lifecycle (data-flow review) | 0 failed and 0 skipped |
+| `raw-custody.txt` | Encrypted raw store lifecycle (data-flow review) | 0 failed, 0 skipped, `Mac host enforces encrypted custody` passed, and `keychain items left: 0` |
 | `joint-egress.json` | E0 egress, consent and pause, kill switch, and 0 typed values in the stored recipe; G1 "native host runs MedGemma 2 E4B" | `pass`, then `error`, `watch`, `recipes`, `model` and `chrome_network` |
 | `egress-chrome-control.json` | E0 egress | Chrome's own hosts, to compare with `joint-egress.json` |
 | `egress-processes.json` | E0 egress for the host and model; E0 "no audio leaves the Mac" | `controls` first, then `pass`. The speech process ID must not be listed with outside packets |
