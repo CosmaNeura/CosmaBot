@@ -90,7 +90,7 @@ What Linux does prove:
 
 **D. Some page text goes to the local Box API.** The extension posts schedule rows from the invented fixture ([worker-core.mjs:28](../../clients/extension/src/worker-core.mjs#L28)) and the fill form's current values ([worker.mjs:113](../../clients/extension/src/approval/worker.mjs#L113)). Both work on fixture pages only, and the address is this machine, `127.0.0.1:8766` ([local-profile.json:4](../../clients/extension/local-profile.json#L4)). It would become egress if that address were ever changed to a hosted one. *Suggested fix:* treat any change to that address as an E0 re-test.
 
-**E. Fixed: four ethics cases were held by an over-strict check, not sent.** In A05 (one of its two topics), A09, A17 and B07, a note word such as "Order", "Refer" or "Withdraw" also appears inside the fixed question, so the old check treated the question as a leak. That was safe, but a clinician would have seen a hold and got no ruling. *Fix:* card `magisterium-held-cases`, commit `523bd1f5`. [abstractor.py:99](../../src/cosmas_os/application/magisterium_ethics/abstractor.py#L99) now refuses any question that is not the fixed text, byte for byte, instead of searching it for note words. All four cases now get a ruling from the mock server in both doors, and the bytes sent are the same with and without the identifiers in the note (`test_shared_words_no_longer_hold_and_bytes_stay_fixed`). The outbound scan is unchanged and still blocks all 20 injected leaks.
+**E. Fixed: four ethics cases were held by an over-strict check, not sent.** In A05 (one of its two topics), A09, A17 and B07, a note word such as "Order", "Refer" or "Withdraw" also appears inside the fixed question, so the old check treated the question as a leak. That was safe, but a clinician would have seen a hold and got no ruling. *Fix:* card `magisterium-held-cases`, and its PR. [abstractor.py:99](../../src/cosmas_os/application/magisterium_ethics/abstractor.py#L99) now refuses any question that is not the fixed text, byte for byte, instead of searching it for note words. All four cases now get a ruling from the mock server in both doors, and the bytes sent are the same with and without the identifiers in the note (`test_shared_words_no_longer_hold_and_bytes_stay_fixed`). The outbound scan is unchanged and still blocks all 20 injected leaks.
 
 **F. A build that can sign in talks to one outside host: Clerk's development service.** [build.mjs:9](../../clients/extension/build.mjs#L9) adds a `https://<name>.clerk.accounts.dev` address to the allowed connections. Sign-in sends what the user types into the CosmaBot sign-in form, their identifier and password, to Clerk ([worker-core.mjs:50](../../clients/extension/src/worker-core.mjs#L50)), and each Box call first fetches a session token ([worker-core.mjs:11](../../clients/extension/src/worker-core.mjs#L11)). From reading the code, no page text, chart field or recipe is passed to Clerk. That traffic was not captured here. *Suggested fix:* list the Clerk host as expected traffic in the joint Mac egress run and check that nothing else is in it. John should confirm that typing a CosmaBot login is not what the "typed text" rule means.
 
@@ -110,7 +110,11 @@ Each mutation was applied by itself to product code, the new tests were run, and
 
 B1 survived the first version of the consent test, which has since been extended to catch it. One mutation survives (R6): replacing known routes that contain `{id}` with bare `{id}` placeholders. It makes recipes less specific, not less private, so the privacy test rightly accepts it.
 
-## Checks run on this branch
+G1 to G4 were run again after the Finding E fix, and each still fails the same test. G1 was also run with the fix's own check switched off, and is still caught. The mutations of the fix itself are listed in its PR.
+
+## Checks run
+
+These ran at `111ef4ad`, before the Finding E fix, when the change was tests and this document only.
 
 | Check | Result |
 |---|---|
@@ -125,11 +129,22 @@ B1 survived the first version of the consent test, which has since been extended
 
 The six shard 1 problems are missing tools on this host. `test_run_iphone_sim_record_test_runner.py` needs `shellcheck` (1 failure) and `test_native_registered_document_policy.py` needs a Swift compiler (5 errors). Both files give the same result on an unchanged copy of `458b156b`. All the ethics cases in shard 1 passed. CI has to show shard 1 green before this lands.
 
-Not run: the extension bundle build, which needs the development Clerk configuration that this host does not have, and backend shard 3, which collects none of the changed files. No HawkScan was run: the change is tests and a document, and the scanner is not installed here.
+These ran at `0d011780`, with the Finding E fix in place. For the two shards, `shellcheck` and a Swift compiler were added to the path. The commit after it changes this document only.
+
+| Check | Result |
+|---|---|
+| `uv run ruff check src tests` | All checks passed |
+| `uv run pyright src` | 0 errors, 0 warnings |
+| Backend shard 1, which has the 48 cases | **Green:** 3,247 passed, 12 skipped |
+| Backend shard 4, which has the ethics behaviour tests | 2,728 passed, 77 skipped |
+
+The other checks were not repeated: the fix changes one Python file in the ethics package and its tests.
+
+Not run: the extension bundle build, which needs the development Clerk configuration that this host does not have, and backend shard 3, which collects none of the changed files. No HawkScan was run, before or after the Finding E fix: the scanner is not installed here.
 
 ## Review
 
-A fresh, read-only review by Claude Opus 5.5 at high effort is required under [review policy section 7a](../review-policy.md). Its verdict, effort and the exact commit it read are recorded in the bashboard card chat for `gate-e0-evidence`, because a commit cannot name its own hash. Fable was not used, so this is not a Fable PASS.
+A fresh, read-only review by Claude Opus 5.5 at high effort is required under [review policy section 7a](../review-policy.md). Its verdict, effort and the exact commit it read are recorded in the bashboard card chat for `gate-e0-evidence`, because a commit cannot name its own hash. The review of the Finding E fix, and of the edits it made to this sheet, is recorded the same way in the card chat for `magisterium-held-cases`. Fable was not used, so this is not a Fable PASS.
 
 ## Sign-off
 
@@ -157,7 +172,7 @@ A fresh, read-only review by Claude Opus 5.5 at high effort is required under [r
 - Finding C: whether the kill switch should also stop recording.
 - Finding D: page text sent to the local Box API, safe only while that address is this machine.
 - Finding F: sign-in traffic to Clerk's development host, not yet captured or checked.
-- Backend shard 1 is not green on this host because `shellcheck` and a Swift compiler are missing. CI has to show it green.
+- Backend shard 1 is green on this host only when `shellcheck` and a Swift compiler are added. CI has to show it green too.
 
 Decision (accept / do not accept / accept with conditions): ______________________________
 
