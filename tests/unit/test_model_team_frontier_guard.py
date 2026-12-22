@@ -1,0 +1,193 @@
+"""Gate E0 finding A: no identifier leaves in the frontier bytes. All people and numbers are invented."""
+import json
+import re
+from dataclasses import fields
+from pathlib import Path
+
+import pytest
+
+from cosmas_os.application.fill_ticket import EncounterIdentity
+from cosmas_os.application.magisterium_ethics.outbound_scan import (
+    VisitDenyList,
+    scan_deny_list,
+    scan_patterns,
+)
+from cosmas_os.application.model_team.frontier_guard import REFUSAL_KINDS, UNITS, refusal
+from cosmas_os.log_scrub import scrub_text
+
+ROOT = Path(__file__).resolve().parents[2]
+SAMPLES = json.loads((ROOT / "clients/extension/test/fixtures/identifier-samples.json").read_text())["samples"]
+NOBODY = VisitDenyList(names=("Zebulon Thackwray",))
+KNOWN = {
+    "names": "Quillon O'Marrowby", "dates_of_birth": "1901-02-03", "mrns": "SYN-99102", "phones": "555-0142",
+    "emails": "quillon@example.invalid", "addresses": "12 Invented Mews", "record_ids": "1234567",
+    "facility_names": "Invented Harbor Clinic",
+}
+SUBJECT = VisitDenyList(**{name: (value,) for name, value in KNOWN.items()})
+
+
+def payload(text="Synthorin three units", **changes):
+    body = {
+        "chart": {"meds": [{"drug": "Synthorin", "dose": {"amount": 3.0, "unit": "units"}}],
+                  "allergies": [], "problems": [], "quoted_vitals": []},
+        "draft_item": {"kind": "med", "value": "Synthorin 3 units oral daily", "cites": [1], "drug": "Synthorin",
+                       "dose_text": "three", "route": "oral", "frequency": "daily"},
+        "cited_lines": [{"line_id": 1, "role": "patient", "text": text}],
+    }
+    return json.dumps({**body, **changes}).encode()
+
+
+def check(text, subject=NOBODY, encounter=None):
+    kind = refusal(payload(text), subject, encounter)
+    assert kind is None or kind in REFUSAL_KINDS
+    return kind
+
+
+@pytest.mark.parametrize("text", [
+    "BP 120/80, HR 72, T 98.6 F, SpO2 98% on room air", "B12 1000 mcg and vitamin D3 daily", "HbA1c 7.2, A1c 7.4 in 2019",
+    "CD4 350, HER2 negative, G6PD normal", "COVID-19 and CYP2C19", "nystatin 100,000 units/mL", "penicillin 2,400,000 units",
+    "penicillin 1200000 units once", "300 mg St. John's wort", "3 months ago had a CT", "follow up in 2 weeks with Dr",
+    "1 tablet by mouth the same way", "epinephrine 1:1000", "every q4-6h", "100-1000 units", "500-1000 mg every 6 hours",
+    "250-1000mg", "Bupropion SR 150 mg, vancomycin IV", "heparin 5000 units", "pain 5/10, 1/2 tablet", "0.1234567 mg/kg",
+    "started in March 2024", "she may take two", "born at 32 weeks", "a newborn", "do B vitamins help", "take 2 tablets and do not drive",
+    "patient reports nausea", "the drug name Synthorin", "Brand name Synthorin", "MS Contin 15 mg", "insurance denied it",
+    "PID treated last year", "plan: raise to 3 units", "Assessment: stable", "I am taking Synthorin", "ICD E11.9", "take 1 at 8 and 2 at 9",
+])
+def test_clean_clinical_text_still_goes(text):
+    assert check(text) is None
+
+
+@pytest.mark.parametrize("text", [
+    "started 2026-10-01", "platelets 250000", "COVID-2019", "Patient Reports nausea", "for 2 decreased sex drive", "taper 10-20-30 mg",
+])
+def test_known_holds_of_clean_text_are_on_record(text):
+    """Refused though harmless. The guard holds when it cannot tell."""
+    assert check(text) is not None
+
+
+@pytest.mark.parametrize("sample", SAMPLES, ids=lambda sample: sample["text"])
+def test_shared_samples_are_refused_by_every_python_copy_of_the_rule(sample):
+    text = sample["text"]
+    assert check(text) == sample["kind"]
+    assert (scrub_text(text) != text) is sample["log_scrub"]
+    assert scan_patterns(text).blocked
+
+
+def test_shared_samples_cover_every_shape_kind():
+    assert {sample["kind"] for sample in SAMPLES} == REFUSAL_KINDS - {
+        "subject_unknown", "unreadable", "error", "known_name", "known_id"}
+
+
+@pytest.mark.parametrize(("text", "kind"), [
+    ("1901/2/3", "date"), ("3.2.1901", "date"), ("2/3/01", "date"), ("02 / 03 / 1901", "date"), ("02\u201303\u20131901", "date"),
+    ("1901-02-03T00:00:00", "date"), ("3rd of February 1901", "date"), ("February 3rd, 1901", "date"), ("03-Feb-01", "date"),
+    ("february third nineteen oh one", "date"), ("the third of february nineteen oh one", "date"), ("february 3 '01", "date"),
+    ("february twenty-first two thousand one", "date"), ("D.O.B. is unknown", "date"), ("my birthday", "date"), ("d o b", "date"),
+    ("born in 1901", "date"), ("born in February", "date"), ("1901 is when I was born", "date"), ("birth date", "date"),
+    ("m.r.n. is on file", "record_id"), ("patient id 7", "record_id"), ("PID 7", "record_id"), ("chart no. 12", "record_id"),
+    ("SYN-99102", "record_id"), ("AB12345", "record_id"), ("ABC-1234", "record_id"), ("number 991023 here", "record_id"),
+    ("9 9 1 0 2 3", "record_id"), ("nine nine one oh two", "record_id"), ("account is ZX-88121", "record_id"),
+    ("555-0142", "phone"), ("+44 20 7946 0958", "phone"), ("15550142233", "phone"), ("\uff15\uff15\uff15-0142", "phone"),
+    ("quillon at example dot com", "email"), ("quillon%40example.invalid", "email"), ("quillon@localhost", "email"),
+    ("900 12 3456", "ssn"), ("ssn is 9", "ssn"),
+    ("my name is quillon", "name"), ("I am Quillon Marrowby", "name"), ("I\u2019m Quillon Marrowby", "name"), ("Dr. Marrowby", "name"), ("mrs Marrowby", "name"),
+    ("12 5th Ave", "address"), ("9 marrow court", "address"),
+])
+def test_other_identifier_shapes_are_refused(text, kind):
+    assert check(text) == kind
+    assert check(f"Synthorin three units, {text}, daily") is not None
+
+
+@pytest.mark.parametrize("unit", ["units", "mg", "iu", "/uL", "%"])
+def test_long_number_passes_only_before_a_unit(unit):
+    assert check(f"1200000 {unit}") is None
+    assert check("1200000 daily") == "record_id"
+    assert "units?" in UNITS
+
+
+@pytest.mark.parametrize(("field", "text", "kind"), [
+    ("names", "Quillon said so", "known_name"), ("names", "QUILLON's dose", "known_name"), ("names", "omarrowby", "known_name"),
+    ("names", "O\u2019Marrowby", "known_name"), ("names", "Marrowby", "known_name"), ("names", "q-u-i-l-l-o-n", "known_name"),
+    ("names", "Q u i l l o n", "known_name"), ("names", "Qui\u200bllon", "known_name"), ("names", "Quill\u00f6n", "known_name"),
+    ("names", "\uff31uillon", "known_name"), ("names", "QuillonOMarrowby", "known_name"),
+    ("dates_of_birth", "19010203 units", "known_id"), ("mrns", "syn 99102", "known_id"), ("mrns", "99102", "known_id"),
+    ("mrns", "9-9-1-0-2", "known_id"), ("phones", "555 0142", "known_id"), ("emails", "quillon example invalid", "known_id"),
+    ("addresses", "12 invented mews", "known_id"), ("record_ids", "1,234,567 units", "known_id"),
+    ("facility_names", "invented harbor clinic", "known_id"),
+])
+def test_every_known_value_is_refused_in_the_forms_people_say_it(field, text, kind):
+    # Only this field is known, so another field cannot do the work. Without it, only a shape rule could.
+    only = VisitDenyList(**{"names": NOBODY.names, field: (KNOWN[field],)})
+    assert check(text, only) == kind
+    assert check(text, NOBODY) not in {"known_name", "known_id"}
+
+
+def test_every_deny_list_field_is_honoured_here_and_in_the_ethics_scan():
+    assert {field.name for field in fields(VisitDenyList)} == set(KNOWN)
+    for name, value in KNOWN.items():
+        only = VisitDenyList(**{"names": NOBODY.names, name: (value,)})
+        assert check(f"x {value} x", only) in {"known_name", "known_id"}
+        assert scan_deny_list(f"x {value} x", only).blocked
+
+
+def test_known_names_match_whole_words_only():
+    subject = VisitDenyList(names=("Rose Ina Lee Sr", "Al IV"))
+    for text in ("rosemary and sclerosed", "in a sleeve", "Bupropion SR and vancomycin IV", "also alone"):
+        assert check(text, subject) is None
+    for text in ("Rose", "ina", "Lee", "al"):
+        assert check(text, subject) == "known_name"
+
+
+@pytest.mark.parametrize("names", [(), ("",), ("  ",), ("X",), ("Jr",), ("Quillon Marrowby", "X"), ("7",)])
+def test_no_usable_name_refuses_even_clean_text(names):
+    assert check("Synthorin three units", VisitDenyList(names=names)) == "subject_unknown"
+
+
+def test_missing_subject_refuses_and_blank_extra_names_are_ignored():
+    assert check("Synthorin three units", None) == "subject_unknown"
+    assert check("Synthorin three units", VisitDenyList(names=("Quillon", ""))) is None
+
+
+@pytest.mark.parametrize("which", ["encounter_id", "patient_id", "visit_id"])
+def test_encounter_ids_are_known_values(which):
+    ids = {"encounter_id": "enc-aa", "patient_id": "pat-bb", "visit_id": "vis-cc"}
+    encounter = EncounterIdentity(**ids)
+    assert check(f"see {ids[which]}", encounter=encounter) == "known_id"
+    assert check(f"see {ids[which]}") is None
+    assert check("Synthorin three units", encounter=encounter) is None
+
+
+def test_short_record_id_is_refused_only_when_labelled():
+    encounter = EncounterIdentity("120", "3", "72")
+    assert check("BP 120/80, 3 units, HR 72", encounter=encounter) is None
+    assert check("PID 3", encounter=encounter) == "record_id"
+    assert check("dose 1203 units", encounter=EncounterIdentity("1203", "3", "72")) == "known_id"
+
+
+@pytest.mark.parametrize("change", [
+    {"chart": {"meds": [{"drug": "Quillon", "dose": {"amount": 1.0, "unit": "units"}}]}},
+    {"chart": {"meds": [{"drug": "Synthorin", "dose": {"amount": 1.0, "unit": "Quillon"}}]}},
+    {"chart": {"allergies": ["Inventedcillin per Quillon"]}}, {"chart": {"problems": ["Quillon"]}},
+    {"chart": {"quoted_vitals": ["Quillon 120/80"]}}, {"draft_item": {"value": "Quillon"}}, {"new_field": [{"deep": ["Quillon"]}]},
+])
+def test_every_text_field_at_any_depth_is_read(change):
+    assert refusal(payload(**change), SUBJECT, None) == "known_name"
+
+
+@pytest.mark.parametrize(("change", "kind"), [
+    ({"chart": {"meds": [{"dose": {"amount": 1234567.0}}]}}, "known_id"), ({"new_field": 1234567}, "known_id"),
+    ({"new_field": {"line_id": 1234567}}, "known_id"), ({"draft_item": {"line_id": 1234567}}, "known_id"),
+    ({"cited_lines": [{"line_id": 1234567}]}, None), ({"draft_item": {"cites": [1234567]}}, None),
+    ({"chart": {"meds": [{"dose": {"amount": 2400000.0}}]}}, None), ({"new_field": True}, None), ({"new_field": 0.125}, None),
+])
+def test_numbers_are_compared_with_known_values_except_line_numbers(change, kind):
+    assert refusal(payload(**change), SUBJECT, None) == kind
+
+
+@pytest.mark.parametrize("raw", [b"", b"{", b"\xff\xfe", b"Synthorin"])
+def test_bytes_that_cannot_be_read_are_refused(raw):
+    assert refusal(raw, SUBJECT, None) == "unreadable"
+
+
+def test_refusal_kinds_hold_no_payload_text():
+    assert all(re.fullmatch(r"[a-z_]+", kind) for kind in REFUSAL_KINDS)

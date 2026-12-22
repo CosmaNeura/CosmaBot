@@ -3,6 +3,9 @@ from dataclasses import asdict, replace
 
 import pytest
 
+from cosmas_os.application.fill_ticket import EncounterIdentity
+from cosmas_os.application.magisterium_ethics.outbound_scan import VisitDenyList
+from cosmas_os.application.model_team import frontier_guard
 from cosmas_os.application.model_team.pipeline import (
     Candidate,
     Chart,
@@ -23,6 +26,7 @@ from cosmas_os.application.model_team.pipeline import (
 MED = Candidate("med", "Synthorin 3 units oral daily", (1,), "Synthorin", "three", "oral", "daily")
 DRAFT = Draft(2, (Line(1, "patient", "Synthorin three units"),), (Item("s-01", "med"),))
 RULES = {"synthorin": DoseRule("units", 1, 8)}
+SUBJECT = VisitDenyList(names=("Quillon Marrowby",))
 
 
 def make_seats(candidate=MED, **kwargs):
@@ -159,7 +163,7 @@ def test_sticky_guard_holds_before_drafting_or_escalation(guard, calls):
 
     frontier = Frontier({MED: MED}, {DRAFT.lines[0]: DRAFT.lines[0]}, {DRAFT.chart: DRAFT.chart},
                         lambda _: True, forbidden)
-    run = run_team(DRAFT, seats=make_seats(lead=lead, ethics_clear=ethics), rules=RULES, frontier=frontier)
+    run = run_team(DRAFT, seats=make_seats(lead=lead, ethics_clear=ethics), rules=RULES, frontier=frontier, subject=SUBJECT)
     assert len(lead_calls) == calls
     assert run.holds == {"s-01"}
     assert run.escalation_rate == 0
@@ -193,7 +197,7 @@ def test_frontier_receives_only_released_payload_and_answer_reenters_guards(answ
         {MED: revised}, {private: released}, {draft.chart: draft.chart},
         lambda chart: not disclosed.append(chart) and answer != "block", deliver,
     )
-    run = run_team(draft, seats=seat, rules=RULES, frontier=frontier)
+    run = run_team(draft, seats=seat, rules=RULES, frontier=frontier, subject=SUBJECT)
     if answer == "block":
         assert not sent
         assert run.blocked_escalations == 1
@@ -245,7 +249,7 @@ def test_unreleased_frontier_payload_fails_closed(missing):
         lambda _: pytest.fail("unreleased material reached stub"),
     )
     run = run_team(DRAFT, seats=make_seats(lead=lambda *_: [Sample(MED, 0.1)] * 3),
-                   rules=RULES, frontier=frontier)
+                   rules=RULES, frontier=frontier, subject=SUBJECT)
     assert run.blocked_escalations == 1
     assert run.holds == {"s-01"}
 
@@ -262,7 +266,75 @@ def test_escalation_rate_excludes_items_stopped_before_drafting():
                         lambda _: True, deliver)
     seats = make_seats(lead=lambda *_: [Sample(MED, 0.1)] * 3,
                        ethics_clear=lambda source, _: source.item.item_id != "stopped")
-    run = run_team(draft, seats=seats, rules=RULES, frontier=frontier)
+    run = run_team(draft, seats=seats, rules=RULES, frontier=frontier, subject=SUBJECT)
     assert run.holds == {"stopped"}
     assert run.clinical_count == len(calls) == 1
     assert run.escalation_rate == 1
+
+
+def run_frontier(line="Synthorin three units", *, chart=None, subject=SUBJECT, encounter=None):
+    """One unsure item, everything released by the caller. Returns the run and the bytes delivered."""
+    draft = replace(DRAFT, lines=(Line(1, "patient", line),), chart=chart or Chart(), encounter=encounter)
+    sent = []
+    frontier = Frontier({MED: MED}, {line: line for line in draft.lines}, {draft.chart: draft.chart},
+                        lambda _: True, sent.append)
+    run = run_team(draft, seats=make_seats(lead=lambda *_: [Sample(MED, 0.1)] * 3), rules=RULES,
+                   frontier=frontier, subject=subject)
+    return run, sent
+
+
+def assert_refused(run, sent, kind):
+    result, = run.results
+    assert sent == []
+    assert (result.decision, result.reason, result.tier) == ("held", f"frontier_refused_{kind}", "team")
+    assert result.candidate is None
+    assert run.holds == {"s-01"}
+    assert run.blocked_escalations == 1
+    assert run.escalation_rate == 0
+
+
+def test_clean_payload_still_reaches_the_frontier():
+    run, sent = run_frontier(chart=Chart((ChartMedication("Example Oil", Dose(1.0, "units")),), ("Inventedcillin",),
+                                         ("Invented condition",), ("BP 120/80",)),
+                             encounter=EncounterIdentity("enc-synth", "pat-synth", "visit-synth"))
+    assert len(sent) == 1
+    assert run.blocked_escalations == 0
+    assert run.escalation_rate == 1
+
+
+@pytest.mark.parametrize(("line", "kind"), [
+    ("Synthorin three units, says Quillon", "known_name"), ("Synthorin three units, born 1901-02-03", "date"),
+    ("Synthorin three units, MRN SYN-99102", "record_id"), ("Synthorin three units, call 555-0142", "phone"),
+    ("Synthorin three units, q@example.invalid", "email"), ("Synthorin three units for pat-synth", "known_id"),
+])
+def test_released_text_with_an_identifier_is_held_not_sent(line, kind):
+    """E0 finding A: the caller released this text, and it still does not go."""
+    run, sent = run_frontier(line, encounter=EncounterIdentity("enc-synth", "pat-synth", "visit-synth"))
+    assert_refused(run, sent, kind)
+    row, = run.telemetry()
+    assert "Quillon" not in str(row) and "1901" not in str(row) and "99102" not in str(row)
+
+
+def test_identifier_in_a_released_chart_is_held_not_sent():
+    assert_refused(*run_frontier(chart=Chart(allergies=("Inventedcillin per Quillon",))), "known_name")
+
+
+@pytest.mark.parametrize("subject", [None, VisitDenyList()])
+def test_frontier_needs_to_know_whose_visit_it_is(subject):
+    assert_refused(*run_frontier(subject=subject), "subject_unknown")
+
+
+def test_a_guard_that_fails_sends_nothing(monkeypatch):
+    def broken(*_):
+        raise RuntimeError("fixture guard unavailable")
+
+    monkeypatch.setattr(frontier_guard, "refusal", broken)
+    assert_refused(*run_frontier(), "error")
+
+
+def test_the_bytes_checked_are_the_bytes_sent(monkeypatch):
+    checked = []
+    real = frontier_guard.refusal
+    monkeypatch.setattr(frontier_guard, "refusal", lambda outgoing, *rest: checked.append(outgoing) or real(outgoing, *rest))
+    _, sent = run_frontier()
+    assert len(sent) == 1 and checked[0] is sent[0]

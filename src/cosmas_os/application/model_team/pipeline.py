@@ -8,7 +8,10 @@ from time import monotonic
 from typing import Literal
 
 from cosmas_os.application.fill_ticket import EncounterIdentity
+from cosmas_os.application.magisterium_ethics.outbound_scan import VisitDenyList
 from cosmas_os.domain.hashing import canonical_json, payload_hash
+
+from . import frontier_guard
 
 Kind = Literal["med", "dose", "order", "diagnosis", "allergy", "problem", "text"]
 Role = Literal["patient", "clinician", "other", "unknown"]
@@ -17,6 +20,9 @@ VOTED = frozenset({"med", "dose", "order", "diagnosis"})
 CLINICAL = VOTED | {"allergy", "problem"}
 MEDICATION = frozenset({"med", "dose"})
 CONFIDENCE_CUTOFF = 0.70  # Uncalibrated synthetic arm.
+FRONTIER_BLOCKED = frozenset({
+    "frontier_payload_blocked", *(f"frontier_refused_{kind}" for kind in frontier_guard.REFUSAL_KINDS),
+})
 
 
 @dataclass(frozen=True)
@@ -189,7 +195,7 @@ class Run:
 
     @property
     def blocked_escalations(self) -> int:
-        return sum(result.reason == "frontier_payload_blocked" for result in self.results)
+        return sum(result.reason in FRONTIER_BLOCKED for result in self.results)
 
     def telemetry(self, provider_edited: frozenset[str] = frozenset()) -> tuple[dict[str, object], ...]:
         return tuple({
@@ -298,11 +304,20 @@ def _frontier_payload(
     return FrontierPayload(chart, released, safe_lines)
 
 
+def _identifier_refusal(outgoing: bytes, subject: VisitDenyList | None, draft: Draft) -> str | None:
+    try:
+        return frontier_guard.refusal(outgoing, subject, draft.encounter)
+    except Exception:  # noqa: BLE001 - a check that failed has cleared nothing
+        return "error"
+
+
 def run_team(
     draft: Draft, *, seats: Seats, rules: Mapping[str, DoseRule], frontier: Frontier | None = None,
+    subject: VisitDenyList | None = None,
 ) -> Run:
+    """Resolve each item. ``subject`` is this visit's known identifiers; without it nothing goes to the frontier."""
     DraftVersions().store(draft)
-    results = tuple(_resolve(draft, item, seats, rules, frontier) for item in draft.items)
+    results = tuple(_resolve(draft, item, seats, rules, frontier, subject) for item in draft.items)
     discussed = {drug for result in results for drug in result.mentioned_drugs}
     return Run(
         draft.version, draft.digest, results,
@@ -315,6 +330,7 @@ def run_team(
 
 def _resolve(
     draft: Draft, item: Item, seats: Seats, rules: Mapping[str, DoseRule], frontier: Frontier | None,
+    subject: VisitDenyList | None,
 ) -> Result:
     start = monotonic()
     source = ItemInput(item, draft.lines, draft.chart)
@@ -378,7 +394,11 @@ def _resolve(
     payload = _frontier_payload(frontier, source, candidate)
     if payload is None or not _clear(seats, source, payload.draft_item):
         return finish("held", "frontier_payload_blocked")
-    answer = frontier.deliver(canonical_json(asdict(payload)).encode("utf-8"))
+    outgoing = canonical_json(asdict(payload)).encode("utf-8")
+    refused = _identifier_refusal(outgoing, subject, draft)
+    if refused is not None:
+        return finish("held", f"frontier_refused_{refused}")
+    answer = frontier.deliver(outgoing)
     tier = "frontier"
     if answer is None:
         return finish("unresolved", reason, chart_dose=checked_chart_dose, draft_dose=checked_draft_dose)
