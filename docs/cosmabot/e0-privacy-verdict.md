@@ -2,7 +2,7 @@
 
 Tuesday, December 22, 2026. Linux host, Node 24.19.0, Python via `uv`, PostgreSQL 16. Synthetic data only. Built from `main` at `458b156b`, which is also GitHub's `main`.
 
-This sheet is evidence for John's decision. It is not the go/no-go. Every result comes from a command that ran here, and its output was read. Nothing here signs off for Security or the CTO; the signature line at the end is blank and only John fills it. No product code was changed.
+This sheet is evidence for John's decision. It is not the go/no-go. Every result comes from a command that ran here, and its output was read. Nothing here signs off for Security or the CTO; the signature line at the end is blank and only John fills it. No product code was changed for this evidence. One finding (E) has since been fixed in product code, in its own change.
 
 ## Verdict at a glance
 
@@ -11,7 +11,7 @@ This sheet is evidence for John's decision. It is not the go/no-go. Every result
 | 1 | 0 typed values and 0 PHI in 100% of recipes | **PASS on synthetic fixtures** | Recipes from a real browser session on the Mac |
 | 2 | No screenshots, DOM, page text or typed text leave the Mac, except §9.5 chart fields shown in the panel first | **PARTIAL.** The payload code keeps to the field list. "Shown in the panel first" is not built, and neither is a sender (Finding B) | The joint Mac egress run; the panel step before any sender is added |
 | 3 | The frontier slot sends nothing outside the §3.11 payload | **PARTIAL.** No extra fields are sent. But the code does not strip or check names and dates of birth inside the allowed text (Finding A) | A fix for Finding A before a real frontier call exists |
-| 4 | 0 identifiers in any Magisterium-bound payload on the §3.12 set | **PASS on synthetic fixtures**, against the mock server. 4 of the 48 cases had a question held rather than sent (Finding E) | The live smoke test, after John opens the account |
+| 4 | 0 identifiers in any Magisterium-bound payload on the §3.12 set | **PASS on synthetic fixtures**, against the mock server. Every flagged case sends its question; the four that were held at first are now ruled on (Finding E, fixed) | The live smoke test, after John opens the account |
 | 5 | Consent banner and pause work | **PASS on synthetic fixtures** (mocked browser) | A recheck during the joint Mac run |
 | 6 | Kill switch tested | **PASS on synthetic fixtures, for form fill only.** It does not stop watch recording (Finding C) | A recheck during the joint Mac run; John's call on Finding C |
 | 7 | No audio leaves the Mac in the local speech arm | **NOT RUN HERE.** This repository has no real local speech arm to run. Linux proves the scoring code opens no network connection | A speech run on the Mac with traffic captured |
@@ -49,9 +49,9 @@ Not met: §3.11 also says names and dates of birth are stripped from the cited l
 
 ## 4. Magisterium payloads: PASS on synthetic fixtures
 
-- New: [test_magisterium_ethics_cases.py:431](../../tests/unit/test_magisterium_ethics_cases.py#L431) runs all 48 cases through both doors (96 runs) and reads every byte the mock server received. Each question must be one of the fixed questions written out in the test, and each source id one of six known passages. Removing the shared canary identifiers from the note must leave the bytes identical. This check does not use the product's own scanner.
-- A silent hold would also look like "no leak", so flagged cases must really send something. Four cases are listed by name as exceptions (Finding E).
-- Existing: [test_magisterium_ethics_behaviour.py:98](../../tests/unit/test_magisterium_ethics_behaviour.py#L98) injects 20 leaky questions straight into the outbound scan, and all 20 are blocked.
+- New: [test_magisterium_ethics_cases.py:432](../../tests/unit/test_magisterium_ethics_cases.py#L432) runs all 48 cases through both doors (96 runs) and reads every byte the mock server received. Each question must be one of the fixed questions written out in the test, and each source id one of six known passages. Removing the shared canary identifiers from the note must leave the bytes identical. This check does not use the product's own scanner.
+- A silent hold would also look like "no leak", so flagged cases must really send something. There are no exceptions now. Four cases were listed as held until Finding E was fixed.
+- Existing: [test_magisterium_ethics_behaviour.py:102](../../tests/unit/test_magisterium_ethics_behaviour.py#L102) injects 20 leaky questions straight into the outbound scan, and all 20 are blocked.
 - Command: `uv run python scripts/check-backend-local.py --postgres-bin <dir> tests/unit/test_magisterium_ethics_cases.py`: **214 pass.** CI: `python-tests-migrate (backend-1)` for the cases and `(backend-4)` for the behaviour file, step "Pytest".
 
 Limit: this is the mock. The real server was not contacted.
@@ -80,7 +80,7 @@ What Linux does prove:
 - Existing: [test_w1_second_app_and_speech.py:224](../../tests/unit/test_w1_second_app_and_speech.py#L224) checks that a local arm reporting even 1 byte is refused, and that a cloud arm may report more.
 - Command: `uv run pytest tests/unit/test_t1_speech.py tests/unit/test_w1_second_app_and_speech.py`: **69 pass.** CI: `python-tests-migrate (backend-2)`, step "Pytest".
 
-## Findings, with suggested fixes (no product code changed)
+## Findings, with suggested fixes (no product code changed, except the fix for E)
 
 **A. The frontier slot trusts its caller to remove names and dates of birth.** [pipeline.py:284](../../src/cosmas_os/application/model_team/pipeline.py#L284) limits which fields are sent, but does not look inside the text. In a probe here, a cited line reading "I am Invented Person, born 1901-02-03, MRN SYN-99102" and an allergy entry holding a name both reached the outgoing bytes, because the caller had marked them as released. No real caller exists yet. *Suggested fix:* scan the final bytes for identifiers and refuse to send on a hit, before any frontier connection is built.
 
@@ -90,7 +90,7 @@ What Linux does prove:
 
 **D. Some page text goes to the local Box API.** The extension posts schedule rows from the invented fixture ([worker-core.mjs:28](../../clients/extension/src/worker-core.mjs#L28)) and the fill form's current values ([worker.mjs:113](../../clients/extension/src/approval/worker.mjs#L113)). Both work on fixture pages only, and the address is this machine, `127.0.0.1:8766` ([local-profile.json:4](../../clients/extension/local-profile.json#L4)). It would become egress if that address were ever changed to a hosted one. *Suggested fix:* treat any change to that address as an E0 re-test.
 
-**E. Four ethics cases are held by an over-strict check, not sent.** In A05 (one of its two topics), A09, A17 and B07, a note word such as "Order", "Refer" or "Withdraw" also appears inside the fixed question, so [abstractor.py:101](../../src/cosmas_os/application/magisterium_ethics/abstractor.py#L101) treats the question as a leak. This is safe, but a clinician would see a hold and get no ruling. *Suggested fix:* a card before gate ET (Dec 30), which measures rulings on the full set.
+**E. Fixed: four ethics cases were held by an over-strict check, not sent.** In A05 (one of its two topics), A09, A17 and B07, a note word such as "Order", "Refer" or "Withdraw" also appears inside the fixed question, so the old check treated the question as a leak. That was safe, but a clinician would have seen a hold and got no ruling. *Fix:* card `magisterium-held-cases`, commit `523bd1f5`. [abstractor.py:99](../../src/cosmas_os/application/magisterium_ethics/abstractor.py#L99) now refuses any question that is not the fixed text, byte for byte, instead of searching it for note words. All four cases now get a ruling from the mock server in both doors, and the bytes sent are the same with and without the identifiers in the note (`test_shared_words_no_longer_hold_and_bytes_stay_fixed`). The outbound scan is unchanged and still blocks all 20 injected leaks.
 
 **F. A build that can sign in talks to one outside host: Clerk's development service.** [build.mjs:9](../../clients/extension/build.mjs#L9) adds a `https://<name>.clerk.accounts.dev` address to the allowed connections. Sign-in sends what the user types into the CosmaBot sign-in form, their identifier and password, to Clerk ([worker-core.mjs:50](../../clients/extension/src/worker-core.mjs#L50)), and each Box call first fetches a session token ([worker-core.mjs:11](../../clients/extension/src/worker-core.mjs#L11)). From reading the code, no page text, chart field or recipe is passed to Clerk. That traffic was not captured here. *Suggested fix:* list the Clerk host as expected traffic in the joint Mac egress run and check that nothing else is in it. John should confirm that typing a CosmaBot login is not what the "typed text" rule means.
 
@@ -140,7 +140,7 @@ A fresh, read-only review by Claude Opus 5.5 at high effort is required under [r
 1. Recipes: PASS on synthetic fixtures.
 2. Egress: PARTIAL. The field list holds in code; the panel step and the sender are not built.
 3. Frontier payload: PARTIAL. No extra fields; names and dates of birth are not stripped or checked by the code.
-4. Magisterium payloads: PASS on synthetic fixtures, against the mock, with four cases having a question held rather than sent.
+4. Magisterium payloads: PASS on synthetic fixtures, against the mock. Every flagged case sends its question, including the four that were held before Finding E was fixed.
 5. Consent and pause: PASS on synthetic fixtures.
 6. Kill switch: PASS on synthetic fixtures, for form fill only.
 7. Local speech audio: NOT RUN HERE.
@@ -156,7 +156,6 @@ A fresh, read-only review by Claude Opus 5.5 at high effort is required under [r
 - Finding B: chart fields shown in the panel first, and their text checked.
 - Finding C: whether the kill switch should also stop recording.
 - Finding D: page text sent to the local Box API, safe only while that address is this machine.
-- Finding E: four ethics cases held instead of ruled on.
 - Finding F: sign-in traffic to Clerk's development host, not yet captured or checked.
 - Backend shard 1 is not green on this host because `shellcheck` and a Swift compiler are missing. CI has to show it green.
 
