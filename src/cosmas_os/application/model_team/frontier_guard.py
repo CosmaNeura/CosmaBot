@@ -6,8 +6,8 @@ returns or logs the matched text. The caller holds the item on any refusal.
 When unsure it refuses, so some clean text is held (any full date, a bare count such as "250000").
 What it cannot see, so the caller must not rely on it for: a third person's name that is neither listed
 in ``subject.names`` nor introduced by a cue ("my name is", "Name:", "Dr. Capitalised"), look-alike
-letters from another script, a bare unlabelled number under 6 digits, and an unknown identifier stored
-as a number rather than text.
+letters from another script, a bare unlabelled number under 5 digits, a birthday said without its year
+or a cue when the visit's date of birth is not listed, and an unknown identifier stored as a number.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterator
+from datetime import date, datetime
 from urllib.parse import unquote
 
 from cosmas_os.application.fill_ticket import EncounterIdentity
@@ -41,14 +42,20 @@ _NOT_A_HOUSE_NUMBER = (
     r"minutes?|min|hours?|hrs?|days?|weeks?|months?|years?)\b)"
 )
 
-# Laboratory counts written before a 5-digit result.
-_COUNTS = r"(?:WBC|RBC|PLT|ANC|ALC|CK|CPK|BNP|CRP|HCG|AFP|HIV|HCV|HBV|CMV|EBV|DNA|RNA|VL)"
+# A laboratory count, whose result needs no unit to be recognised as one.
+_COUNT_RESULT = re.compile(
+    r"\b(?:wbc|rbc|plt|platelets?|anc|alc|ck|cpk|bnp|hcg|afp|ferritin|viral load|white count)"
+    r"(?: count)?(?: (?:was|is|of|at))?[ :]{1,2}\d{5,6}(?!\d)", re.IGNORECASE,
+)
 
 _YEAR = r"(?:19|20)\d{2}"
 _MONTH = (
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
-    r"sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?"
+    r"sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])\.?"
 )
+_MONTH_NUMBER = r"(?:0?[1-9]|1[0-2])"
+_DAY_NUMBER = r"(?:0?[1-9]|[12]\d|3[01])"
+_SEP = r"[\s,./\\|_-]"
 _DAY_WORD = (
     r"(?:(?:twenty|thirty)[\s-]?)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|"
     r"one|two|three|four|five|six|seven|eight|nine)|ten(?:th)?|eleven(?:th)?|twel(?:ve|fth)|"
@@ -80,16 +87,19 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"\b(?:ssn|social[\s_-]*security(?:[\s_-]*number)?)[\s:=#-]*(?:is\s+)?\d",
     )),
     ("date", _any(
-        rf"(?<!\d){_YEAR}\s?[-/.]\s?\d{{1,2}}\s?[-/.]\s?\d{{1,2}}(?!\d)",
-        rf"(?<!\d){_YEAR}\s+\d{{1,2}}\s+\d{{1,2}}(?!\d)",
-        rf"(?<![\d.])\d{{1,2}}[\s,./-]+\d{{1,2}}[\s,./-]+{_YEAR}(?!\d)",
-        r"(?<![\d.])\d{1,2}\s?([-/.])\s?\d{1,2}\s?\1\s?(?:\d{4}|\d{2})(?!\d)",
-        rf"\b{_MONTH}[\s,-]*(?:the\s+)?{_DAY}[\s,-]+(?:of\s+)?{_YEAR_SAID}",
-        rf"(?<![a-z0-9]){_DAY}[\s-]*(?:of\s+)?{_MONTH}[\s,-]*{_YEAR_SAID}",
-        rf"(?<!\d)\d{{1,2}}[-/]{_MONTH}[-/]\d{{2}}(?!\d)",
+        # Numbers only: year first, year last, then a two-digit year between matching separators.
+        rf"(?<!\d){_YEAR}\s?(?P<iso>{_SEP})\s?\d{{1,2}}\s?(?P=iso)\s?\d{{1,2}}(?!\d)",
+        rf"(?<![\d.])\d{{1,2}}{_SEP}+\d{{1,2}}{_SEP}+{_YEAR}(?!\d)",
+        rf"(?<![\d.])(?:{_MONTH_NUMBER}\s?(?P<mdy>[-/.])\s?{_DAY_NUMBER}\s?(?P=mdy)|{_DAY_NUMBER}\s?(?P<dmy>[-/.])\s?{_MONTH_NUMBER}\s?(?P=dmy))"
+        r"\s?\d{2}(?!\d)",
+        # Month names in any order, touching or not: 03FEB1901, Feb 3rd 1901, 1901-Feb-03, 3-Feb-01.
+        rf"(?<![a-z]){_MONTH}{_SEP}*(?:the\s+)?{_DAY}{_SEP}*(?:of\s+)?{_YEAR_SAID}",
+        rf"(?:(?<!\d)(?=\d)|(?<![a-z0-9])){_DAY}{_SEP}*(?:of\s+)?{_MONTH}{_SEP}*{_YEAR_SAID}",
+        rf"(?<!\d){_YEAR}{_SEP}*{_MONTH}{_SEP}*{_DAY}(?![\da-z])",
+        rf"(?<![a-z0-9])\d{{1,2}}{_SEP}?{_MONTH}{_SEP}?\d{{2}}(?!\d)(?!{_UNIT})",
         r"(?<![a-z0-9])(?:dob|d\.\s?o\.\s?b|d o b|date[\s_-]*of[\s_-]*birth|birth[\s_-]*(?:date|day)s?)(?![a-z0-9])",
-        rf"\bborn\b.{{0,40}}?(?:\b{_MONTH}|\d{{1,2}}[-/]\d|\b{_YEAR}\b|\bnineteen\b|\btwo[\s-]thousand\b)",
-        rf"\b{_YEAR}\b.{{0,40}}\bborn\b",
+        rf"\bborn(?![a-z]).{{0,40}}?(?:(?<![a-z]){_MONTH}|\d{{1,2}}[-/]\d|(?<!\d){_YEAR}(?!\d)|\bnineteen\b|\btwo[\s-]thousand\b)",
+        rf"(?<!\d){_YEAR}(?!\d).{{0,40}}\bborn\b",
     )),
     ("phone", _any(
         r"(?<!\d)(?:\+?1[\s.-]*)?\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}(?!\d)",
@@ -99,29 +109,26 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("record_id", _any(
         r"(?<![a-z0-9])(?:mrn|m\.\s?r\.\s?n|m r n)(?![a-z])",
         # An explicit id label refuses on any value; a bare noun needs an id-shaped value.
-        r"\b(?:record|rec|chart|account|acct|patient|member|subscriber|policy|beneficiary|insurance|hospital|"
+        r"\b(?:record|rec|chart|account|acct|patient(?:'s)?|pt|person|identification|accession|specimen|member|subscriber|policy|beneficiary|insurance|hospital|"
         r"clinic|health|file|case|visit|encounter|claim|emr|ehr|id)"
         r"\.?[\s_-]{0,3}(?:(?:id|identifier|number|num|no)\b|#)[\s:=#.-]{0,5}(?:is\s+)?[a-z-]{0,10}\d",
         r"\bpid\b[\s:=#.-]*(?:is\s+)?\d",
         r"\b(?:medical[\s_-]*record|id|identifier|emr|ehr|account|acct|member|subscriber|policy|beneficiary|insurance)\b"
         r"[\s:=#.-]*(?:is\s+)?(?=[a-z0-9-]{0,40}\d)[a-z0-9][a-z0-9-]{2}",
         r"(?<![a-z0-9])[a-z]{1,6}[-_]\d{4,}",
-        r"(?<![a-z0-9])[a-z]{1,6}\d{5,}",
-        rf"(?<!\d)(?<!\d[.,])\d{{6,}}(?!\d)(?!{_UNIT})",
+        r"\b(?:record|rec|chart|patient|pt|hospital|file|case|visit|encounter|claim|accession|specimen)\s?[:=#]\s?"
+        rf"[a-z-]{{0,10}}\d{{4}}(?!{_UNIT})",
+        rf"(?<!\d)(?<!\d[.,])\d{{5,}}(?!\d)(?!{_UNIT})",
         r"(?<!\d)\d(?:[ -]\d){5,}(?!\d)",
         rf"\b{_DIGIT_WORD}(?:[\s,-]+{_DIGIT_WORD}){{4,}}\b",
     )),
-    ("record_id", _any(
-        rf"\b(?!{_COUNTS}\b)[A-Z]{{2,6}} \d{{5,}}(?!\d)(?!(?i:{_UNIT}))",
-        flags=0,
-    )),
     ("address", _any(
         rf"(?<!\d)\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}(?:[\w.'-]+\s+){{1,5}}"
-        r"(?:street|avenue|road|boulevard|lane|drive|court|parkway)\b",
+        r"(?:street|avenue|road|boulevard|lane|drive|court|parkway|st|ave|blvd|rd)\b",
     )),
     ("address", _any(
         rf"(?<!\d)\d{{1,6}}\s+(?i:{_NOT_A_HOUSE_NUMBER})(?:[A-Z0-9][\w.'-]*\s+){{1,5}}"
-        r"(?:St|ST|Ave|AVE|Rd|RD|Blvd|BLVD|Ln|LN|Dr|Ct|Pl|Way|Pkwy|PKWY)\b",
+        r"(?:Ln|LN|Dr|Ct|Pl|Place|PLACE|Circle|CIRCLE|Terrace|TERRACE|Way|Pkwy|PKWY)\b",
         flags=0,
     )),
     ("name", _any(
@@ -142,6 +149,15 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _NOT_NAME_PARTS = frozenset({"jr", "sr", "ii", "iii", "iv", "mr", "mrs", "ms", "mx", "miss", "dr", "md"})
 _START = r"(?<![^\W_])"
 _END = r"(?![^\W_])"
+# Names end at a digit too: Quillon2 is still Quillon.
+_NAME_START = r"(?<![^\W\d_])"
+_NAME_END = r"(?![^\W\d_])"
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh",
+    "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+    "twentieth", "twenty first", "twenty second", "twenty third", "twenty fourth", "twenty fifth", "twenty sixth",
+    "twenty seventh", "twenty eighth", "twenty ninth", "thirtieth", "thirty first",
+)
 _GAP = r"[\W_]*"
 
 
@@ -170,10 +186,11 @@ def _name_patterns(name: str) -> list[str]:
         return []
     patterns = [f"{part}(?:e?s)?|{r'[\W_]+'.join(part)}" for part in parts]
     pieces = re.findall(r"[^\W_]+", folded)
-    for first in range(len(pieces)):
-        for last in range(first + 2, len(pieces) + 1):
-            if any(piece in parts for piece in pieces[first:last]):
-                patterns.append(_GAP.join(pieces[first:last]) + "(?:e?s)?")
+    for run in (pieces, parts):  # Also without initials and particles.
+        for first in range(len(run)):
+            for last in range(first + 2, len(run) + 1):
+                if any(piece in parts for piece in run[first:last]):
+                    patterns.append(_GAP.join(run[first:last]) + "(?:e?s)?")
     return patterns
 
 
@@ -187,8 +204,21 @@ def _id_patterns(value: str) -> list[str]:
     return patterns
 
 
-def _whole(patterns: list[str]) -> re.Pattern[str] | None:
-    return re.compile(f"{_START}(?:{'|'.join(patterns)}){_END}") if patterns else None
+def _birthday_patterns(value: str) -> list[str]:
+    """Month and day of a listed date of birth, without the year: February 3rd, 3 Feb, february third."""
+    for form in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            born: date = datetime.strptime(value.strip(), form).date()
+        except ValueError:
+            continue
+        day = rf"(?:0?{born.day}(?:st|nd|rd|th)?|{_ORDINALS[born.day - 1].replace(' ', '[ -]')})"
+        month = rf"{born.strftime('%b').casefold()}(?:{born.strftime('%B').casefold()[3:]})?\.?"
+        return [rf"{month}[ ,-]*(?:the )?{day}", rf"{day}[ -]*(?:of )?{month}"]
+    return []
+
+
+def _whole(patterns: list[str], start: str = _START, end: str = _END) -> re.Pattern[str] | None:
+    return re.compile(f"{start}(?:{'|'.join(patterns)}){end}") if patterns else None
 
 
 def _leaves(value: object, path: tuple[str, ...] = ()) -> Iterator[str]:
@@ -220,13 +250,16 @@ def refusal(outgoing: bytes, subject: VisitDenyList | None, encounter: Encounter
     names = [_name_patterns(name) for name in subject.names if name.strip()]
     if not names or not all(names):
         return "subject_unknown"  # A name we cannot look for is a name we cannot rule out.
-    known_name = _whole([pattern for patterns in names for pattern in patterns])
+    known_name = _whole([pattern for patterns in names for pattern in patterns], _NAME_START, _NAME_END)
     values = (
         *subject.dates_of_birth, *subject.mrns, *subject.phones, *subject.emails, *subject.addresses,
         *subject.record_ids, *subject.facility_names,
         *((encounter.encounter_id, encounter.patient_id, encounter.visit_id) if encounter else ()),
     )
-    known_id = _whole([pattern for value in values for pattern in _id_patterns(value)])
+    known_id = _whole([
+        *(pattern for value in values for pattern in _id_patterns(value)),
+        *(pattern for value in subject.dates_of_birth for pattern in _birthday_patterns(value)),
+    ])
     try:
         payload = json.loads(outgoing.decode("utf-8"), object_pairs_hook=_Object)
     except ValueError:
@@ -240,7 +273,8 @@ def refusal(outgoing: bytes, subject: VisitDenyList | None, encounter: Encounter
                 return "known_id"
             if isinstance(leaf, _Number):
                 continue
+            unexplained = _COUNT_RESULT.sub(" ", text)
             for kind, shape in _SHAPES:
-                if shape.search(text):
+                if shape.search(unexplained):
                     return kind
     return None

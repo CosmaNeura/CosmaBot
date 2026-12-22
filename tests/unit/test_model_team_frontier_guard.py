@@ -55,13 +55,15 @@ def check(text, subject=NOBODY, encounter=None):
     "PID treated last year", "plan: raise to 3 units", "Assessment: stable", "I am taking Synthorin", "ICD E11.9", "take 1 at 8 and 2 at 9",
     "WBC 12000", "give 15000 units", "PLT 15000", "SYN 15000 units", "MR angiogram", "drug name: Synthorin", "seen at 8.5 weeks",
     "5 mg @ bedtime", "case of flu 2 days ago", "no 2 tablets", "at rest. Compare", "in 2019, 10-20 mg", "patient BP 120/80",
+    "prednisone taper 40-30-20-10", "taper 10-40-20 mg", "platelets 250000", "WBC was 12000", "visit 2", "patient 120 lbs", "patient: 45 y/o",
+    "admitted to hospital 2019", "may take 2 in 2019", "2 stents in place", "in March 2024 5 mg", "case 3 of 4", "chart: 5000 units",
 ])
 def test_clean_clinical_text_still_goes(text):
     assert check(text) is None
 
 
 @pytest.mark.parametrize("text", [
-    "started 2026-10-01", "platelets 250000", "COVID-2019", "Patient Reports nausea", "for 2 decreased sex drive", "taper 10-20-30 mg",
+    "started 2026-10-01", "heparin 15000 daily", "CPT 99213", "look at pharmacy.com", "I'm Taking Synthorin Daily", "COVID-2019", "Patient Reports nausea", "for 2 decreased sex drive", "taper 10-20-30 mg",
 ])
 def test_known_holds_of_clean_text_are_on_record(text):
     """Refused though harmless. The guard holds when it cannot tell."""
@@ -101,6 +103,10 @@ def test_shared_samples_cover_every_shape_kind():
     ("02 03 1901", "date"), ("3 2 1901", "date"), ("1901 2 3", "date"), ("02, 03, 1901", "date"), ("02/03 1901", "date"),
     ("555.0142", "phone"), ("555 0142", "phone"),
     ("Dr. MARROWBY", "name"), ("MR QUILLON", "name"), ("Ms. O'Marrowby", "name"), ("Name: quillon", "name"), ("name=quillon", "name"),
+    ("Patient: 8812", "record_id"), ("ID 9910", "record_id"), ("member 9910", "record_id"), ("Chart: 9910", "record_id"), ("Record# 9910", "record_id"), ("Encounter: SY-9910", "record_id"),
+    ("pt #9910", "record_id"), ("chart 99102", "record_id"), ("hospital 99102", "record_id"), ("pt no 12", "record_id"),
+    ("patient's number is 12", "record_id"), ("on 99102 today", "record_id"), ("WBC 1200034", "record_id"),
+    ("12 oak st", "address"), ("12 Oak Place", "address"), ("12 Oak Circle", "address"),
     ("900 12 3456", "ssn"), ("ssn is 9", "ssn"),
     ("my name is quillon", "name"), ("I am Quillon Marrowby", "name"), ("I\u2019m Quillon Marrowby", "name"), ("Dr. Marrowby", "name"), ("mrs Marrowby", "name"),
     ("12 5th Ave", "address"), ("9 marrow court", "address"),
@@ -108,6 +114,43 @@ def test_shared_samples_cover_every_shape_kind():
 def test_other_identifier_shapes_are_refused(text, kind):
     assert check(text) == kind
     assert check(f"Synthorin three units, {text}, daily") is not None
+
+
+DATE_FORMS = [
+    f"{first}{sep}{second}{sep}{year}"
+    for sep in ("-", "/", ".", " ", ", ", " / ", "_", "|") for first, second, year in (("02", "03", "1901"), ("2", "3", "1901"), ("27", "11", "1948"))
+] + [
+    f"{year}{sep}{month}{sep}{day}" for sep in ("-", "/", ".", " ", "") for year, month, day in (("1901", "02", "03"), ("1948", "11", "27"))
+] + [f"{a}{sep}{b}{sep}{year}" for sep in ("-", "/", ".") for a, b, year in (("2", "3", "01"), ("11", "27", "48"), ("27", "11", "48"))] + [
+    form.format(d=day, m=month, y=year, sep=sep)
+    for sep in ("", " ", "-", "/", ".", ", ") for month in ("Feb", "FEB", "february", "Nov", "Sept") for day, year in (("03", "1901"), ("27", "1948"))
+    for form in ("{d}{sep}{m}{sep}{y}", "{m}{sep}{d}{sep}{y}", "{y}{sep}{m}{sep}{d}")
+] + ["3FEB01", "3 Feb 01", "Feb. 3, 1901", "3rd Feb 1901", "Feb 3rd of 1901", "1901 february third", "born 03FEB1901", "born03 Feb 1901"]
+
+
+@pytest.mark.parametrize("text", DATE_FORMS)
+def test_a_full_date_is_refused_however_it_is_written(text):
+    for sentence in (text, f"pt {text} M", f"Synthorin three units, {text}."):
+        assert check(sentence) is not None, sentence
+
+
+@pytest.mark.parametrize("known", ["1901-02-03", "02/03/1901", "February 3, 1901"])
+def test_a_listed_birthday_is_refused_without_its_year(known):
+    subject = VisitDenyList(names=NOBODY.names, dates_of_birth=(known,))
+    for text in ("Feb 3", "february 3rd", "3 Feb", "3rd of February", "february third", "February the 3rd"):
+        assert check(f"on {text} he", subject) == "known_id"
+        assert check(f"on {text} he") is None
+    for text in ("Feb 13", "Feb 30 mg", "March 3", "third"):
+        assert check(f"on {text} he", subject) is None
+
+
+@pytest.mark.parametrize("day", range(1, 32))
+def test_every_spoken_day_of_a_listed_birthday(day):
+    words = ("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth "
+             "seventeenth eighteenth nineteenth twentieth twenty-first twenty-second twenty-third twenty-fourth twenty-fifth twenty-sixth "
+             "twenty-seventh twenty-eighth twenty-ninth thirtieth thirty-first").split()
+    subject = VisitDenyList(names=NOBODY.names, dates_of_birth=(f"1901-01-{day:02}",))
+    assert check(f"on january {words[day - 1]}", subject) == "known_id"
 
 
 @pytest.mark.parametrize("unit", ["units", "mg", "iu", "/uL", "%"])
@@ -122,6 +165,7 @@ def test_long_number_passes_only_before_a_unit(unit):
     ("names", "O\u2019Marrowby", "known_name"), ("names", "Marrowby", "known_name"), ("names", "q-u-i-l-l-o-n", "known_name"),
     ("names", "Q u i l l o n", "known_name"), ("names", "Qui\u200bllon", "known_name"), ("names", "Quill\u00f6n", "known_name"),
     ("names", "\uff31uillon", "known_name"), ("names", "QuillonOMarrowby", "known_name"),
+    ("names", "QuillonMarrowby", "known_name"), ("names", "Quillon2", "known_name"), ("names", "quillon1901", "known_name"),
     ("dates_of_birth", "19010203 units", "known_id"), ("mrns", "syn 99102", "known_id"), ("mrns", "99102", "known_id"),
     ("mrns", "9-9-1-0-2", "known_id"), ("phones", "555 0142", "known_id"), ("emails", "quillon example invalid", "known_id"),
     ("addresses", "12 invented mews", "known_id"), ("record_ids", "1,234,567 units", "known_id"),
@@ -178,7 +222,9 @@ def test_short_record_id_is_refused_only_when_labelled():
     encounter = EncounterIdentity("120", "3", "72")
     assert check("BP 120/80, 3 units, HR 72", encounter=encounter) is None
     assert check("PID 3", encounter=encounter) == "record_id"
-    assert check("dose 1203 units", encounter=EncounterIdentity("1203", "3", "72")) == "known_id"
+    longer = EncounterIdentity("1203", "3", "72")
+    assert check("dose 1203 units", encounter=longer) == "known_id"
+    assert check("dose 11203 units", encounter=longer) is None
 
 
 @pytest.mark.parametrize("change", [
@@ -210,7 +256,7 @@ def test_a_repeated_key_cannot_hide_a_value():
     assert refusal(b'{"text": "Quillon", "text": "clean"}', SUBJECT, None) == "known_name"
 
 
-@pytest.mark.parametrize("unbroken", ["a.", "a-", "1 ", "id-", "at ", "a", "9", "born "])
+@pytest.mark.parametrize("unbroken", ["a.", "a-", "1 ", "id-", "at ", "a", "9", "born ", "3 ", "3 feb ", "chart ", "name ", "Q", "1901 "])
 def test_long_text_is_checked_quickly(unbroken):
     began = monotonic()
     check(unbroken * 20_000)
