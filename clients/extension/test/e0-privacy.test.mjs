@@ -197,17 +197,23 @@ function watchPage(t) {
     setInterval(callback) { sendBatch = callback; return 1; }, clearInterval() { sendBatch = null; }};
   window.top = window;
   let toPage;
+  let answerHello;
   const worker = createWatchWorker({extensionId,
     tabs: {sendMessage: async (_tab, message) => toPage(message)}});
   const page = bootWatchContent({window, isTop: true, runtime: {
     onMessage: {addListener(listener) { toPage = listener; }, removeListener() {}},
-    sendMessage(message, reply) { reply?.(worker.ingest(message, sender)); },
+    sendMessage(message, reply) {
+      const answer = () => reply?.(worker.ingest(message, sender));
+      if (message.t === 'watch-hello') answerHello = answer;
+      else answer();
+    },
   }});
   t.after(() => page.stop());
   const banner = selector => shadowOf(document.getElementById(bannerHostId()))
     .querySelector(`[data-cosmabot-watch="${selector}"]`);
   return {
     listeners,
+    answerHello: () => answerHello(),
     banner,
     press: (id, isTrusted = true) => banner(id).dispatchEvent(
       {type: 'click', isTrusted, preventDefault() {}, stopPropagation() {}}),
@@ -229,6 +235,11 @@ function watchPage(t) {
 
 test('E0-5: the banner is shown first, only a real Accept starts capture, and Pause stops it', t => {
   const page = watchPage(t);
+  // Before the worker has answered, the page must already be asking and not listening.
+  assert.equal(page.listeners.size, 0);
+  assert.equal(globalThis.e0Rrweb.emit, null);
+  assert.ok(page.banner('accept'));
+  page.answerHello();
   assert.match(page.banner('status').textContent, /Nothing is recorded until you accept/);
   assert.equal(page.banner('pause'), null);
   page.type('before consent');
