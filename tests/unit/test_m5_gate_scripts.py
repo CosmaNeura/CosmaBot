@@ -328,10 +328,101 @@ def test_netlog_fails_on_a_marker_in_a_url_an_extension_request_or_a_missing_con
     for scheme, origin in (("https", EXTENSION), ("https", PAGE), ("wss", PAGE)):
         request = {"type": 1, "params": {"url": f"{scheme}://elsewhere.example/", "initiator": origin}}
         report = read_netlog(netlog(request))
-        assert (report["pass"], report["external_requests_by_page_or_extension"]) == (False, ["elsewhere.example"])
+        assert (report["pass"], report["unexpected_requests_by_page_or_extension"]) == (False, ["elsewhere.example"])
     # The log was not taken with sent bytes, so silence proves nothing.
     assert read_netlog(netlog(body="other"))["pass"] is False
     assert read_netlog(netlog(url="other"))["pass"] is False
+
+
+CLERK = "invented.clerk.accounts.dev"
+
+
+def clerk_log(*extra: dict[str, Any], origin: str = EXTENSION) -> dict[str, Any]:
+    """A sign-in, a token fetch, a socket to Clerk and a socket to another host."""
+    log = netlog()
+    log["constants"]["logEventTypes"] |= {
+        "URL_REQUEST_START_JOB": 3, "SOCKET_POOL_CONNECT_JOB_CREATED": 4, "SOCKET_ALIVE": 5,
+        "SOCKET_BYTES_RECEIVED": 6, "SSL_SOCKET_BYTES_SENT": 7,
+    }
+    for path in ("sign_ins", "sessions/sess_secret/tokens"):
+        url = f"https://{CLERK}/v1/client/{path}?jwt=secret"
+        # Chrome logs one request under several event types; only one of them counts it.
+        log["events"] += [
+            {"type": kind, "params": {"url": url, "method": "POST", "initiator": origin}} for kind in (1, 3)
+        ]
+    for job, host in ((10, CLERK), (20, "browser-vendor.example")):
+        group = {"group_id": f"pm/https://{host} <https://{host} same_site>"}
+        log["events"] += [
+            {"type": 4, "source": {"id": job}, "params": group},
+            {"type": 5, "source": {"id": job + 1}, "params": {"source_dependency": {"id": job}}},
+            {"type": 2, "source": {"id": job + 1}, "params": {"byte_count": 300 + job}},
+            {"type": 7, "source": {"id": job + 1}, "params": {"byte_count": 5}},
+            {"type": 6, "source": {"id": job + 1}, "params": {"byte_count": 900 + job}},
+            {"type": 6, "source": {"id": job + 1}, "params": {"byte_count": 1}},
+        ]
+    log["events"] += extra
+    return log
+
+
+def read_clerk(log: dict[str, Any], host: str | None = CLERK) -> dict[str, Any]:
+    return node(f"m.readNetLog(v, {json.dumps(EXTENSION)}, {json.dumps(host)})", log)
+
+
+def test_clerk_traffic_is_expected_and_reported_as_host_and_counts_only() -> None:
+    report = read_clerk(clerk_log())
+    assert report["pass"] is True
+    assert report["clerk"] == {
+        "host": CLERK, "requests": 2, "bytes_sent": 310, "bytes_received": 911,
+        "sign_in_seen": True, "token_fetch_seen": True,
+    }
+    assert "secret" not in json.dumps(report)
+
+
+def test_only_the_extension_may_call_only_its_own_clerk_host() -> None:
+    assert read_clerk(clerk_log(), None)["pass"] is False  # a build without sign-in expects no Clerk at all
+    assert read_netlog(clerk_log())["pass"] is False  # and that is the default
+    assert read_clerk(clerk_log(origin=PAGE))["pass"] is False
+    for url in (
+        "https://other.clerk.accounts.dev/", "https://clerk-telemetry.com/v1/event", f"http://{CLERK}/",
+        f"https://{CLERK}:8443/", f"wss://{CLERK}/",
+    ):
+        report = read_clerk(clerk_log({"type": 1, "params": {"url": url, "initiator": EXTENSION}}))
+        assert (report["pass"], len(report["unexpected_requests_by_page_or_extension"])) == (False, 1), url
+    # Expected host or not, page and typed text may not be in it.
+    typed = base64.b64encode(TYPED.encode()).decode()
+    assert read_clerk(clerk_log({"type": 7, "source": {"id": 11}, "params": {"bytes": typed}}))["pass"] is False
+
+
+def test_clerk_reads_and_other_calls_do_not_count_as_sign_in_or_token_fetch() -> None:
+    log = clerk_log()
+    for event in log["events"]:
+        if event["type"] == 3:
+            event["params"]["method"] = "GET"
+    log["events"].append(
+        {"type": 3, "params": {"url": f"https://{CLERK}/v1/client", "method": "POST", "initiator": EXTENSION}}
+    )
+    clerk = read_clerk(log)["clerk"]
+    assert (clerk["requests"], clerk["sign_in_seen"], clerk["token_fetch_seen"]) == (3, False, False)
+
+
+def test_clerk_host_comes_from_the_built_extension_and_nothing_else_is_allowed() -> None:
+    api = "http://127.0.0.1:8766"
+    source = json.loads((SCRIPTS.parents[1] / "clients" / "extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert node(f"m.clerkHostOf(v, '{api}')", source) is None
+
+    def host(*origins: str) -> Any:
+        policy = f"default-src 'self'; connect-src {' '.join((api, *origins))}; base-uri 'none'"
+        return node(
+            f"(() => {{ try {{ return m.clerkHostOf(v, '{api}'); }} catch {{ return 'refused'; }} }})()",
+            {"content_security_policy": {"extension_pages": policy}},
+        )
+
+    assert host(f"https://{CLERK}") == CLERK
+    for origins in (
+        ["https://elsewhere.example"], [f"http://{CLERK}"], [f"https://{CLERK}", "https://elsewhere.example"],
+        ["https://clerk.accounts.dev.example"], [f"https://{CLERK}.example"],
+    ):
+        assert host(*origins) == "refused", origins
 
 
 CAPTURE = [
@@ -442,7 +533,7 @@ def run_report() -> dict[str, Any]:
     return {
         "dry_run": False, "error": None, "watch": {"pass": True, "custody": {}},
         "recipes": {"stored": 1, "marker_hits": []},
-        "model": {"model_replied": True, "free_text_prompt_refused": True}, "chrome_network": {"pass": True},
+        "model": {"model_replied": True, "free_text_prompt_refused": True}, "chrome_network": {"pass": True, "clerk": None},
     }
 
 
@@ -458,6 +549,10 @@ def test_joint_run_passes_only_when_every_part_ran_and_held() -> None:
         {"chrome_network": {"pass": False}}, {"chrome_network": None},
     ]
     assert node("v.map(report => m.judgeRun(report))", [run_report() | change for change in broken]) == [False] * 12
+    seen = {"sign_in_seen": True, "token_fetch_seen": True, "bytes_sent": 9}
+    clerks = [seen, seen | {"sign_in_seen": False}, seen | {"token_fetch_seen": False}, seen | {"bytes_sent": 0}]
+    signed_in = [run_report() | {"chrome_network": {"pass": True, "clerk": clerk}} for clerk in clerks]
+    assert node("v.map(report => m.judgeRun(report))", signed_in) == [True, False, False, False]
     dry = run_report() | {"dry_run": True, "watch": {"pass": True, "custody": None}}
     assert node("m.judgeRun(v)", dry) is True
 

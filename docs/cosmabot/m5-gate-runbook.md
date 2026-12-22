@@ -10,12 +10,15 @@ Paste this whole page as the prompt to the coding agent on the Mac, or follow it
 4. **Answer this line.** The December 17 run deleted its temporary model import, so the 4-bit build may be gone. The weights should still be on the Mac.
 
    > May the agent repeat the December 17 int4 import of the MedGemma 2 E4B weights already on this Mac, if no 4-bit build is found? **NO** (change to YES to allow it)
+5. **Fill in this line to include sign-in.** The run can also check what a sign-in build sends to Clerk, CosmaBot's sign-in service. It needs the [extension's development settings file](../../clients/extension/README.md#build), and you to sign in once in step 4 with a CosmaBot **development** test account. Without it, the run uses a build that cannot sign in, and the Clerk check stays open.
+
+   > Full path of the extension's development settings file on this Mac: **NONE**
 
 ## Rules for the agent
 
 - Synthetic data only. Never open OpenEMR patients 10, 2 or 7, or GNU Health 35 to 38.
 - Never download, choose or change a model. If a named model is missing, stop that step and say so.
-- Do not edit the repository, push, or sign in to anything. Do not change a script to make a step pass.
+- Do not edit the repository, push, or sign in to anything. Only John signs in. Never print, copy or open the settings file from line 5; only pass its path. Do not change a script to make a step pass.
 - A step that prints `NOT PASSED` is a result. Keep its file and go on. If a step cannot run, write one line in `notes.md` saying why, and go on. Only steps 1 and 2 stop the whole run.
 - Nothing in `raw/` leaves the Mac. It holds packet captures and browser logs.
 - Run the blocks with `bash`, in order. Each one is safe to paste into a new shell.
@@ -63,7 +66,7 @@ fixtures/synthetic/w1_eval"
 86292c2068662f44678e22cdd8fddc1bb1c79388fcc248d55901fa62a41e178a  scripts/cosmabot/m5-collect-results.sh
 6d8c073d02c57057e18c30a16098507938d70195af24c40a99574155379bd4d9  scripts/cosmabot/m5-dataset-shape.py
 ef3484a8b60e8809222d2a21a7a062d631dfe3328938b0081d63c8bc691d6da8  scripts/cosmabot/m5-fit-check.py
-57e34a212ecb3e4f8339f0f8ba7e88951e68579df153b0cc8ba425a339363052  scripts/cosmabot/m5-joint-egress.mjs
+f7dce73d641ae7a08b935c1cdde11606213df3715f452169d412bcf33794fe89  scripts/cosmabot/m5-joint-egress.mjs
 SUMS
   echo "model: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string)"
   echo "memory bytes: $(sysctl -n hw.memsize)"
@@ -83,7 +86,12 @@ lsof -nP -iTCP:11434 -iTCP:8765 -sTCP:LISTEN && echo "STOP: a port is in use"
 source "$HOME/cosmabot-m5-run/env.sh"
 uv sync --extra dev
 ./scripts/install-client-deps.sh
-node clients/extension/build.mjs --unconfigured
+SETTINGS=""   # the path from John's line 5, or empty for NONE
+if [ -n "$SETTINGS" ]; then
+  COSMABOT_EXTENSION_ENV_FILE="$SETTINGS" node clients/extension/build.mjs | tee -a "$RUN/preflight.txt"
+else
+  node clients/extension/build.mjs --unconfigured | tee -a "$RUN/preflight.txt"
+fi
 python3 clients/desktop/watch-raw/install-mac.py --chrome-for-testing
 APP=$(find "$RUN/raw/chrome" "$HOME/.cache/puppeteer" -type d -name 'Google Chrome for Testing.app' 2>/dev/null | head -1)
 [ -n "$APP" ] || APP=$(mdfind "kMDItemCFBundleIdentifier == 'com.google.chrome.for.testing'" | head -1)
@@ -192,7 +200,7 @@ tcpdump -nn -r "$RUN/raw/egress.pcapng" -k INPSD 2>/dev/null | grep -m 3 'proc c
 
 If it prints `STOP`, put three lines of the unfiltered output in `notes.md`, ask John to stop the capture, and go to step 5. The label format could not be tested on a Mac before this run.
 
-Now run the extension, the native host and the model together:
+Now run the extension, the native host and the model together. With a sign-in build, tell John first: near the end the run prints `JOHN: sign in now` and waits up to 5 minutes.
 
 ```bash
 source "$HOME/cosmabot-m5-run/env.sh"
@@ -211,7 +219,11 @@ security find-generic-password -s com.cosmasos.watch-raw.v1 >/dev/null 2>&1 && L
 echo "keychain items left: $LEFT" | tee -a "$RUN/raw-custody.txt"
 ```
 
-A browser window opens and works by itself. Do not click in it. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. It checks that the raw file on disk is encrypted while recording and gone after Stop. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
+A browser window opens and works by itself. Do not click in it, except to sign in when asked. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. It checks that the raw file on disk is encrypted while recording and gone after Stop. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
+
+**JOHN**, only with a sign-in build: when asked, type the development test account into the CosmaBot side panel in that window and press Sign in. "Local Box unavailable" afterwards is normal, because no Box runs here. The script does not read what you type. Chrome's own log would hold the password, so the script deletes that log, `raw/run-netlog.json`, as soon as it is read. If the script was cut off, delete that file by hand.
+
+**Expected outside traffic from the extension:** one host, `https://<name>.clerk.accounts.dev`, and only in a sign-in build. The script takes the exact name from the built extension. It is used for sign-in and to fetch a session token before each Box call. Any other outside request by the extension, or any outside request by the page, even to Clerk, fails the run.
 
 Then the speech arm, with a made-up sentence spoken by the Mac. Use only a speech model that is already on the Mac:
 
@@ -265,7 +277,8 @@ node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" -
 **What a pass means**
 
 - Ollama, both native hosts (raw store and model) and the speech process sent no packet to anything but this Mac.
-- None of the typed text, the password or the page text appeared in anything Chrome sent. Neither the page nor the extension made any outside request.
+- None of the typed text, the password or the page text appeared in anything Chrome sent. The page made no outside request. The extension made none either, except to the Clerk host in a sign-in build.
+- With a sign-in build, `chrome_network.clerk` says what went to Clerk: the host, the number of requests, and the bytes sent and received, never contents. The run passes only if both the sign-in and a token fetch were seen. If `clerk` is `null`, the build could not sign in and Clerk traffic was not measured.
 - Nothing was recorded before consent, while paused or after Stop. "Stop fill for this session" locked fill out.
 - The raw file held no readable marker while recording, and was gone after Stop.
 - The stored recipe held none of the markers, including a password typed just before Stop, and the model answered through the native host.
@@ -273,11 +286,11 @@ node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" -
 
 **What it does not show**
 
-- Chrome contacts Google by itself. Compare `external_hosts` in the two Chrome files. A host that appears only with the extension needs a person to look at it.
-- The search finds plain text, UTF-16 and base64. It would miss text that was compressed, encrypted or sent over a WebSocket, which scrambles it. The check for any outside request by the page or extension covers those. It does not recognise a screenshot, and Chrome's log does not list peer-to-peer (WebRTC) connections as requests. For those, compare `chrome_for_testing` in `egress-processes.json` with Chrome's known hosts. The extension has no permission to take one.
+- Chrome contacts Google by itself. Compare `external_hosts` in the two Chrome files. A host that appears only with the extension, other than the Clerk host, needs a person to look at it.
+- The search finds plain text, UTF-16 and base64. It would miss text that was compressed, encrypted or sent over a WebSocket, which scrambles it. The check for any unexpected outside request by the page or extension covers those, except inside requests to Clerk, where only the text search applies. It does not recognise a screenshot, and Chrome's log does not list peer-to-peer (WebRTC) connections as requests. For those, compare `chrome_for_testing` in `egress-processes.json` with Chrome's known hosts. The extension has no permission to take one.
 - The 15-minute expiry is not waited out here. The raw store test uses a short deadline.
 - No product code joins the recipe to the host yet ([G1 sheet, Finding A](g1-spine-verdict.md#findings-with-suggested-fixes-no-product-code-changed)). The script makes that handoff, and turns on the pairing that ships off.
-- The fill button needs sign-in, so the script sends the side panel's stop message itself. Stopping a fill in progress is an E3 check.
+- The script stops fill before anyone signs in, when the fill button is still hidden, so it sends the side panel's stop message itself. Stopping a fill in progress is an E3 check.
 - The native host stops a model job above 2 GiB of model memory by default, and E4B may need more. If that happens, the script tries once more with a 12 GiB limit and records it. `model_replied_within_product_limits: false` then means the product as shipped could not run this model.
 
 ## 5. Shape of the OpenEMR capture
@@ -332,7 +345,7 @@ Look through `results/`, then attach `m5-results.tgz` to the card, with one line
 | `preflight.txt` | All | Which Mac, code and model the rest applies to |
 | `fit-check.json`, `gpu-limit.txt` | E1 "16 GB fit check passes"; G1 "fit check started" | `pass`, then `checks` for the line that failed. `after` must equal `before` in the limit file |
 | `raw-custody.txt` | Encrypted raw store lifecycle (data-flow review) | 0 failed, 0 skipped, `Mac host enforces encrypted custody` passed, and `keychain items left: 0` |
-| `joint-egress.json` | E0 egress, consent and pause, kill switch, and 0 typed values in the stored recipe; G1 "native host runs MedGemma 2 E4B" | `pass`, then `error`, `watch`, `recipes`, `model` and `chrome_network` |
+| `joint-egress.json` | E0 egress, consent and pause, kill switch, and 0 typed values in the stored recipe; G1 "native host runs MedGemma 2 E4B" | `pass`, then `error`, `watch`, `recipes`, `model` and `chrome_network`. For Finding F, `chrome_network.clerk`: `null` leaves it open |
 | `egress-chrome-control.json` | E0 egress | Chrome's own hosts, to compare with `joint-egress.json` |
 | `egress-processes.json` | E0 egress for the host and model; E0 "no audio leaves the Mac" | `controls` first, then `pass`. The speech process ID must not be listed with outside packets |
 | `speech.txt` | E0 "no audio leaves the Mac" | Whether the arm ran, and its transcript. `NOT RUN` leaves this E0 line open |

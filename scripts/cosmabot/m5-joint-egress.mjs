@@ -53,8 +53,21 @@ export function isLoopbackHost(host) {
   return name === 'localhost' || name === '::1' || name === 'fe80::1' || /^127(\.\d{1,3}){3}$/.test(name);
 }
 
+/**
+ * The one outside host a sign-in build may talk to: Clerk's development service. Read from the
+ * built extension, so it is the host that build really allows. Null for a build without sign-in.
+ */
+export function clerkHostOf(manifest, apiOrigin) {
+  const policy = manifest.content_security_policy.extension_pages;
+  const outside = policy.match(/connect-src ([^;]*)/)[1].trim().split(/\s+/).filter(origin => origin !== apiOrigin);
+  if (!outside.length) return null;
+  const host = outside[0].match(/^https:\/\/([a-z0-9-]+\.clerk\.accounts\.dev)$/)?.[1];
+  if (outside.length > 1 || !host) throw new Error('the built extension allows an unexpected outside host');
+  return host;
+}
+
 /** Every request and every sent byte in a Chrome NetLog taken with capture mode Everything. */
-export function readNetLog(log, extensionOrigin) {
+export function readNetLog(log, extensionOrigin, clerkHost = null) {
   const names = Object.fromEntries(Object.entries(log.constants.logEventTypes).map(([k, v]) => [v, k]));
   const search = Object.entries({...MARKERS, ...CONTROLS}).map(([name, value]) => [name, needles(value)]);
   const hosts = {};
@@ -62,17 +75,40 @@ export function readNetLog(log, extensionOrigin) {
   const pageOrExtensionRequests = [];
   const ours = [extensionOrigin, FIXTURE_ORIGIN];
   let sentBytes = 0;
+  // Clerk traffic is reported as a host and counts. Its addresses and bodies are never kept.
+  const clerk = clerkHost && {
+    host: clerkHost, requests: 0, bytes_sent: 0, bytes_received: 0, sign_in_seen: false, token_fetch_seen: false,
+  };
+  const jobHosts = {}; // connect job -> host
+  const socketJobs = {}; // socket -> connect job
   for (const event of log.events) {
     const name = names[event.type] ?? 'UNKNOWN';
     const params = event.params ?? {};
     if (typeof params.url === 'string' && /^(https?|wss?):/.test(params.url)) {
-      const {hostname} = new URL(params.url);
+      const {hostname, origin: target, pathname} = new URL(params.url);
       if (!isLoopbackHost(hostname)) {
         hosts[hostname] = (hosts[hostname] ?? 0) + 1;
         // The fixture page asks for nothing outside itself, and a content script's requests carry the
         // page's origin. So any such request is a leak, even when its bytes are masked or packed.
-        if (ours.some(origin => JSON.stringify(params).includes(origin))) pageOrExtensionRequests.push(hostname);
+        // The one exception is the extension itself, never the page, calling its own Clerk host.
+        const from = ours.filter(origin => JSON.stringify(params).includes(origin));
+        const expected = clerk && target === `https://${clerkHost}` && !from.includes(FIXTURE_ORIGIN);
+        if (from.length && !expected) pageOrExtensionRequests.push(hostname);
+        if (expected && name === 'URL_REQUEST_START_JOB') {
+          clerk.requests += 1;
+          if (params.method === 'POST' && /\/client\/sign_ins$/.test(pathname)) clerk.sign_in_seen = true;
+          if (params.method === 'POST' && /\/client\/sessions\/[^/]+\/tokens$/.test(pathname)) clerk.token_fetch_seen = true;
+        }
       }
+    }
+    const source = event.source?.id;
+    if (name === 'SOCKET_POOL_CONNECT_JOB_CREATED') {
+      jobHosts[source] = params.group_id?.match(/https:\/\/([^/ :]+)/)?.[1];
+    }
+    if (name === 'SOCKET_ALIVE' && params.source_dependency) socketJobs[source] = params.source_dependency.id;
+    if (clerk && jobHosts[socketJobs[source]] === clerkHost) {
+      if (name === 'SOCKET_BYTES_SENT') clerk.bytes_sent += params.byte_count ?? 0;
+      if (name === 'SOCKET_BYTES_RECEIVED') clerk.bytes_received += params.byte_count ?? 0;
     }
     const haystack = [Buffer.from(JSON.stringify(params))];
     if (/BYTES_SENT$/.test(name)) {
@@ -96,7 +132,8 @@ export function readNetLog(log, extensionOrigin) {
     events: log.events.length,
     sent_bytes: sentBytes,
     external_hosts: hosts,
-    external_requests_by_page_or_extension: pageOrExtensionRequests,
+    unexpected_requests_by_page_or_extension: pageOrExtensionRequests,
+    clerk,
     marker_hits: found,
     controls_seen: controls,
     pass: controls.url && controls.body && log.events.length > 0
@@ -184,9 +221,14 @@ export function judgeModel(attempts, refused) {
   };
 }
 
+/** A sign-in build proves nothing about Clerk until sign-in and the token fetch were both logged. */
+export function clerkMeasured(clerk) {
+  return clerk === null || (clerk.sign_in_seen && clerk.token_fetch_seen && clerk.bytes_sent > 0);
+}
+
 /** The joint run passes only when every part ran and every part held. */
 export function judgeRun({dry_run, error, watch, recipes, model, chrome_network}) {
-  return !error && chrome_network?.pass === true && watch?.pass === true
+  return !error && chrome_network?.pass === true && clerkMeasured(chrome_network.clerk) && watch?.pass === true
     && (dry_run === true || watch.custody !== null)
     && recipes?.stored > 0 && recipes.marker_hits.length === 0
     && model?.model_replied === true && model.free_text_prompt_refused === true;
@@ -250,7 +292,7 @@ async function waitFor(label, check, timeoutMs = 15_000) {
   }
 }
 
-async function openBrowser({chrome, dist, out, label, watchManifest, headless}) {
+async function openBrowser({chrome, dist, out, label, watchManifest, headless, keepLog = true}) {
   const profile = await mkdtemp(join(tmpdir(), 'cosmabot-m5-'));
   if (watchManifest) {
     await mkdir(join(profile, 'NativeMessagingHosts'), {recursive: true});
@@ -275,15 +317,20 @@ async function openBrowser({chrome, dist, out, label, watchManifest, headless}) 
     send,
     async close() {
       const running = () => child.exitCode === null && child.signalCode === null;
-      if (!running()) throw new Error('Chrome crashed during the run');
-      const gone = once(child, 'exit');
-      await send('Browser.close').catch(() => {});
-      const stop = setTimeout(() => child.kill('SIGKILL'), 20_000);
-      await gone;
-      clearTimeout(stop);
-      // Chrome finishes the log only on a clean exit; a cut-off log fails to parse below.
-      await rm(profile, {recursive: true, force: true, maxRetries: 5});
-      return JSON.parse(await readFile(netlog, 'utf8'));
+      try {
+        if (!running()) throw new Error('Chrome crashed during the run');
+        const gone = once(child, 'exit');
+        await send('Browser.close').catch(() => {});
+        const stop = setTimeout(() => child.kill('SIGKILL'), 20_000);
+        await gone;
+        clearTimeout(stop);
+        // Chrome finishes the log only on a clean exit; a cut-off log fails to parse here.
+        return JSON.parse(await readFile(netlog, 'utf8'));
+      } finally {
+        await rm(profile, {recursive: true, force: true, maxRetries: 5});
+        // After a sign-in the log holds that account's password and tokens.
+        if (!keepLog) await rm(netlog, {force: true});
+      }
     },
   };
 }
@@ -424,10 +471,11 @@ async function recordSession(send, extensionId) {
   const bytes = await waitFor('the stored recipe', () => inWorker(
     `chrome.storage.local.get('cosmabot_recipe_sqlite_v1').then(r => r.cosmabot_recipe_sqlite_v1 ?? null)`));
 
-  const fillStates = await stopFill(send, extensionId);
+  const {states: fillStates, inPanel} = await stopFill(send, extensionId);
   const dumpMarkers = [...new Set(dumps.flatMap(markersIn))];
   return {
     sqlite: Uint8Array.from(bytes),
+    inPanel,
     report: {steps, fill_states: fillStates, custody, raw_store_markers: dumpMarkers,
       ...judgeWatch({steps, dumpMarkers, fillStates, custody})},
   };
@@ -435,7 +483,7 @@ async function recordSession(send, extensionId) {
 
 /**
  * "Stop fill for this session", sent from the real side panel. The button is hidden until
- * sign-in, which this build does not have, so the panel's own message is sent directly. It
+ * sign-in, so the panel's own message is sent directly. It
  * shows the lock-out holds. Stopping a fill in progress is E3 and is not shown here.
  */
 async function stopFill(send, extensionId) {
@@ -446,12 +494,23 @@ async function stopFill(send, extensionId) {
   const panel = await waitFor('the side panel', async () => (await send('Target.getTargets')).targetInfos
     .find(t => t.url === url && !before.some(old => old.targetId === t.targetId)));
   const {sessionId} = await send('Target.attachToTarget', {targetId: panel.targetId, flatten: true});
-  const ask = async action => {
-    const reply = await send('Runtime.evaluate', {awaitPromise: true, returnByValue: true, expression:
-      `chrome.runtime.sendMessage({type: 'synthetic-fill', action: '${action}'})`}, sessionId);
-    return reply.result.value?.state ?? null;
-  };
-  return {before: await ask('probe'), stop: await ask('kill'), open_after: await ask('open')};
+  const inPanel = async expression =>
+    (await send('Runtime.evaluate', {awaitPromise: true, returnByValue: true, expression}, sessionId)).result.value;
+  const ask = async action =>
+    (await inPanel(`chrome.runtime.sendMessage({type: 'synthetic-fill', action: '${action}'})`))?.state ?? null;
+  return {states: {before: await ask('probe'), stop: await ask('kill'), open_after: await ask('open')}, inPanel};
+}
+
+/**
+ * Wait for a person to sign in through the real side panel. This never sees what they type. The
+ * panel hides its form once Clerk accepts the sign-in, even with no local Box running.
+ */
+async function waitForSignIn(inPanel) {
+  await inPanel(`document.querySelector('#signin').addEventListener('submit', () => { globalThis.__m5Submitted = true; })`);
+  console.log('JOHN: sign in now, in the CosmaBot side panel of the open Chrome window. Waiting up to 5 minutes.');
+  await waitFor('the sign-in', () => inPanel(`globalThis.__m5Submitted === true
+    && document.querySelector('#signin').hidden && !document.querySelector('#status').textContent.startsWith('Working')`),
+  300_000);
 }
 
 async function readRecipes(sqlite) {
@@ -566,12 +625,14 @@ async function main() {
   if (mode === 'run' && !options['dry-run'] && !options['watch-manifest']) throw new Error('--watch-manifest is required');
 
   await mkdir(join(out, 'raw'), {recursive: true});
-  const {extensionId, extensionOrigin} = JSON.parse(await readFile(join(EXTENSION, 'local-profile.json')));
+  const {extensionId, extensionOrigin, apiOrigin} = JSON.parse(await readFile(join(EXTENSION, 'local-profile.json')));
+  const clerkHost = mode === 'run' ? clerkHostOf(JSON.parse(await readFile(join(EXTENSION, 'dist/manifest.json'))), apiOrigin) : null;
   const server = await serveFixture();
   try {
     const browser = await openBrowser({
       chrome: options.chrome, out, label: mode, headless: options['dry-run'],
       dist: mode === 'run' ? join(EXTENSION, 'dist') : null, watchManifest: options['watch-manifest'],
+      keepLog: !clerkHost,
     });
     if (mode === 'control') {
       const page = await preparePage(browser.send);
@@ -597,10 +658,13 @@ async function main() {
           model = await runModel({recipe: recipes.recipes[0], url: options['ollama-url'], dryRun: options['dry-run'], pids});
         } catch (error) { failure = error; }
       }
+      if (clerkHost) {
+        try { await waitForSignIn(session.inPanel); } catch (error) { failure ??= error; }
+      }
       await sleep(5_000);
     }
     await writeFile(join(out, 'raw/joint-pids.txt'), pids.join('\n') + '\n');
-    const netlog = readNetLog(await browser.close(), extensionOrigin);
+    const netlog = readNetLog(await browser.close(), extensionOrigin, clerkHost);
     const watch = session?.report ?? null;
     const report = {
       dry_run: Boolean(options['dry-run']), error: failure?.message.replaceAll(homedir(), '~') ?? null,
