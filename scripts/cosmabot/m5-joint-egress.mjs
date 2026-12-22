@@ -12,7 +12,8 @@
  */
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, readdir, stat, writeFile} from 'node:fs/promises';
+import {rmSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {homedir, tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -292,7 +293,7 @@ async function waitFor(label, check, timeoutMs = 15_000) {
   }
 }
 
-async function openBrowser({chrome, dist, out, label, watchManifest, headless, keepLog = true}) {
+export async function openBrowser({chrome, dist, out, label, watchManifest, headless}) {
   const profile = await mkdtemp(join(tmpdir(), 'cosmabot-m5-'));
   if (watchManifest) {
     await mkdir(join(profile, 'NativeMessagingHosts'), {recursive: true});
@@ -307,6 +308,18 @@ async function openBrowser({chrome, dist, out, label, watchManifest, headless, k
     ...(headless ? ['--headless=new', '--no-sandbox'] : []),
     'about:blank',
   ], {stdio: 'ignore'});
+  const running = () => child.exitCode === null && child.signalCode === null;
+  // After a sign-in the log and the profile hold that account's password and tokens. So both go on
+  // every way out, and Chrome with them. Only SIGKILL skips this; the runbook's shell trap covers it.
+  const wipe = () => {
+    if (running()) child.kill('SIGKILL');
+    rmSync(netlog, {force: true});
+    rmSync(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+  };
+  process.on('exit', wipe);
+  for (const [signal, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]]) {
+    process.on(signal, () => process.exit(code));
+  }
   const [port, path] = await waitFor('Chrome', async () => {
     if (child.exitCode !== null) throw new Error(`Chrome exited with ${child.exitCode}`);
     const text = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
@@ -316,7 +329,6 @@ async function openBrowser({chrome, dist, out, label, watchManifest, headless, k
   return {
     send,
     async close() {
-      const running = () => child.exitCode === null && child.signalCode === null;
       try {
         if (!running()) throw new Error('Chrome crashed during the run');
         const gone = once(child, 'exit');
@@ -327,9 +339,7 @@ async function openBrowser({chrome, dist, out, label, watchManifest, headless, k
         // Chrome finishes the log only on a clean exit; a cut-off log fails to parse here.
         return JSON.parse(await readFile(netlog, 'utf8'));
       } finally {
-        await rm(profile, {recursive: true, force: true, maxRetries: 5});
-        // After a sign-in the log holds that account's password and tokens.
-        if (!keepLog) await rm(netlog, {force: true});
+        wipe();
       }
     },
   };
@@ -505,7 +515,7 @@ async function stopFill(send, extensionId) {
  * Wait for a person to sign in through the real side panel. This never sees what they type. The
  * panel hides its form once Clerk accepts the sign-in, even with no local Box running.
  */
-async function waitForSignIn(inPanel) {
+export async function waitForSignIn(inPanel) {
   await inPanel(`document.querySelector('#signin').addEventListener('submit', () => { globalThis.__m5Submitted = true; })`);
   console.log('JOHN: sign in now, in the CosmaBot side panel of the open Chrome window. Waiting up to 5 minutes.');
   await waitFor('the sign-in', () => inPanel(`globalThis.__m5Submitted === true
@@ -632,7 +642,6 @@ async function main() {
     const browser = await openBrowser({
       chrome: options.chrome, out, label: mode, headless: options['dry-run'],
       dist: mode === 'run' ? join(EXTENSION, 'dist') : null, watchManifest: options['watch-manifest'],
-      keepLog: !clerkHost,
     });
     if (mode === 'control') {
       const page = await preparePage(browser.send);

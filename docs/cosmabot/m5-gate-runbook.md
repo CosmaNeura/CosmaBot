@@ -20,7 +20,8 @@ Paste this whole page as the prompt to the coding agent on the Mac, or follow it
 - Never download, choose or change a model. If a named model is missing, stop that step and say so.
 - Do not edit the repository, push, or sign in to anything. Only John signs in. Never print, copy or open the settings file from line 5; only pass its path. Do not change a script to make a step pass.
 - A step that prints `NOT PASSED` is a result. Keep its file and go on. If a step cannot run, write one line in `notes.md` saying why, and go on. Only steps 1 and 2 stop the whole run.
-- Nothing in `raw/` leaves the Mac. It holds packet captures and browser logs.
+- Nothing in `raw/` leaves the Mac. It holds packet captures and logs.
+- **Never open, print, search, copy or attach `raw/run-netlog.json`**, even to look into a failure. After John signs in, it holds the test account's password. It should exist only while the joint run is going. If you find it at any other time, delete it unread and say so in `notes.md`.
 - Run the blocks with `bash`, in order. Each one is safe to paste into a new shell.
 
 ## 1. Preflight
@@ -66,7 +67,7 @@ fixtures/synthetic/w1_eval"
 86292c2068662f44678e22cdd8fddc1bb1c79388fcc248d55901fa62a41e178a  scripts/cosmabot/m5-collect-results.sh
 6d8c073d02c57057e18c30a16098507938d70195af24c40a99574155379bd4d9  scripts/cosmabot/m5-dataset-shape.py
 ef3484a8b60e8809222d2a21a7a062d631dfe3328938b0081d63c8bc691d6da8  scripts/cosmabot/m5-fit-check.py
-f7dce73d641ae7a08b935c1cdde11606213df3715f452169d412bcf33794fe89  scripts/cosmabot/m5-joint-egress.mjs
+4b7a18b75e040e71c784c78e6dcf210ce10acc22e6b1d2bb2d0d3879281e974d  scripts/cosmabot/m5-joint-egress.mjs
 SUMS
   echo "model: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string)"
   echo "memory bytes: $(sysctl -n hw.memsize)"
@@ -200,10 +201,12 @@ tcpdump -nn -r "$RUN/raw/egress.pcapng" -k INPSD 2>/dev/null | grep -m 3 'proc c
 
 If it prints `STOP`, put three lines of the unfiltered output in `notes.md`, ask John to stop the capture, and go to step 5. The label format could not be tested on a Mac before this run.
 
-Now run the extension, the native host and the model together. With a sign-in build, tell John first: near the end the run prints `JOHN: sign in now` and waits up to 5 minutes.
+Now run the extension, the native host and the model together. With a sign-in build, tell John first: near the end the run prints `JOHN: sign in now` and waits up to 5 minutes. Run this block without a short command time limit.
 
 ```bash
 source "$HOME/cosmabot-m5-run/env.sh"
+trap 'rm -f "$RUN/raw/run-netlog.json"' EXIT   # in case the script is killed outright
+trap 'exit 130' INT; trap 'exit 143' TERM
 start_ollama
 ollama cp "$MEDGEMMA_TAG" local-runtime   # a second name for the same files; the host accepts only this name
 node scripts/cosmabot/m5-joint-egress.mjs run --chrome "$CHROME" --out "$RUN" \
@@ -221,7 +224,7 @@ echo "keychain items left: $LEFT" | tee -a "$RUN/raw-custody.txt"
 
 A browser window opens and works by itself. Do not click in it, except to sign in when asked. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. It checks that the raw file on disk is encrypted while recording and gone after Stop. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
 
-**JOHN**, only with a sign-in build: when asked, type the development test account into the CosmaBot side panel in that window and press Sign in. "Local Box unavailable" afterwards is normal, because no Box runs here. The script does not read what you type. Chrome's own log would hold the password, so the script deletes that log, `raw/run-netlog.json`, as soon as it is read. If the script was cut off, delete that file by hand.
+**JOHN**, only with a sign-in build: when asked, type the development test account into the CosmaBot side panel in that window and press Sign in. "Local Box unavailable" afterwards is normal, because no Box runs here. The script does not read what you type. Chrome's own log would hold the password, so the script deletes that log, `raw/run-netlog.json`, as soon as it is read, and also if it fails or is stopped early. If the Mac crashed or the Terminal was force-quit, close the test Chrome window and delete that file by hand, unopened.
 
 **Expected outside traffic from the extension:** one host, `https://<name>.clerk.accounts.dev`, and only in a sign-in build. The script takes the exact name from the built extension. It is used for sign-in and to fetch a session token before each Box call. Any other outside request by the extension, or any outside request by the page, even to Clerk, fails the run.
 

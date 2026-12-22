@@ -6,9 +6,13 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
+import signal
 import subprocess
+import sys
 import tarfile
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -423,6 +427,92 @@ def test_clerk_host_comes_from_the_built_extension_and_nothing_else_is_allowed()
         ["https://clerk.accounts.dev.example"], [f"https://{CLERK}.example"],
     ):
         assert host(*origins) == "refused", origins
+
+
+# Speaks just enough DevTools to be signed in to. Like Chrome, its log then holds the password.
+FAKE_CHROME = """#!{python}
+import json, os, sys
+from pathlib import Path
+from websockets.sync.server import serve
+flags = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if "=" in arg)
+log, profile = Path(flags["log-net-log"]), Path(flags["user-data-dir"])
+log.write_text("open")
+Path(os.environ["FAKE_CHROME_PID"]).write_text(str(os.getpid()))
+def talk(socket):
+    for text in socket:
+        call = json.loads(text)
+        if "__m5Submitted === true" in call["params"].get("expression", ""):
+            log.write_text(json.dumps({{"typed": "INVENTED-PASSWORD"}}))
+        socket.send(json.dumps({{"id": call["id"], "result": {{"result": {{"value": True}}}}}}))
+        if call["method"] == "Browser.close":
+            os._exit(0)
+with serve(talk, "127.0.0.1", 0) as server:
+    (profile / "DevToolsActivePort").write_text(f"{{server.socket.getsockname()[1]}}\\n/devtools\\n")
+    server.serve_forever()
+"""
+
+
+@pytest.mark.parametrize("way_out", ["SIGTERM", "SIGINT", "SIGHUP", "crash", "close"])
+def test_chrome_log_and_profile_are_gone_however_the_run_ends_after_sign_in(tmp_path: Path, way_out: str) -> None:
+    chrome, log, temp = tmp_path / "chrome", tmp_path / "raw" / "run-netlog.json", tmp_path / "temp"
+    chrome.write_text(FAKE_CHROME.format(python=sys.executable))
+    chrome.chmod(0o755)
+    log.parent.mkdir()
+    temp.mkdir()
+    endings = {"crash": "throw new Error('late failure');", "close": "await browser.close(); process.exit(0);"}
+    code = f"""
+        import * as m from {json.dumps((SCRIPTS / "m5-joint-egress.mjs").as_uri())};
+        const browser = await m.openBrowser(
+          {{chrome: {json.dumps(str(chrome))}, out: {json.dumps(str(tmp_path))}, label: 'run'}});
+        await m.waitForSignIn(async expression =>
+          (await browser.send('Runtime.evaluate', {{expression}})).result.value);
+        console.log('signed in');
+        await new Promise(go => process.stdin.once('data', go));
+        {endings.get(way_out, "")}
+        setInterval(() => {{}}, 1000);
+    """
+    pid_file = tmp_path / "chrome.pid"
+    run = subprocess.Popen(
+        ["node", "--input-type=module", "-e", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, env=os.environ | {"TMPDIR": str(temp), "FAKE_CHROME_PID": str(pid_file)},
+    )
+    try:
+        assert run.stdout and run.stdin
+        assert any(line == "signed in\n" for line in run.stdout)
+        assert "INVENTED-PASSWORD" in log.read_text()  # there is something to delete
+        assert list(temp.iterdir())
+        if way_out.startswith("SIG"):
+            run.send_signal(signal.Signals[way_out])
+        else:
+            run.stdin.write("go\n")
+            run.stdin.flush()
+        expected = {"SIGTERM": 143, "SIGINT": 130, "SIGHUP": 129, "crash": 1, "close": 0}
+        assert run.wait(timeout=20) == expected[way_out]
+        assert not log.exists()
+        assert not list(temp.iterdir())
+        chrome_pid = int(pid_file.read_text())
+        for _ in range(50):  # Chrome must not live on and keep writing
+            if not Path(f"/proc/{chrome_pid}/cmdline").exists() or not Path(f"/proc/{chrome_pid}/cmdline").read_bytes():
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("Chrome outlived the run")
+    finally:
+        run.kill()
+        run.wait()
+
+
+def test_runbook_shell_removes_the_chrome_log_even_when_the_script_is_killed_outright(tmp_path: Path) -> None:
+    page = (SCRIPTS.parents[1] / "docs" / "cosmabot" / "m5-gate-runbook.md").read_text(encoding="utf-8")
+    block = next(part for part in page.split("```bash\n") if "m5-joint-egress.mjs run " in part).split("```")[0]
+    traps = "\n".join(line for line in block.splitlines() if line.startswith("trap "))
+    assert block.index("trap ") < block.index("m5-joint-egress.mjs run ")
+    log = tmp_path / "raw" / "run-netlog.json"
+    log.parent.mkdir()
+    for ending in ("sh -c 'kill -9 $$'", "kill -TERM $$", "kill -INT $$"):
+        log.write_text("INVENTED-PASSWORD")
+        subprocess.run(["bash", "-c", f"RUN={tmp_path}\n{traps}\n{ending}\n:"], check=False, capture_output=True)
+        assert not log.exists(), ending
 
 
 CAPTURE = [
