@@ -31,8 +31,8 @@ Limit: the browser is mocked and the pages are invented fixtures. "100%" means a
 
 What passes:
 
-- New: [e0-privacy.test.mjs:151](../../clients/extension/test/e0-privacy.test.mjs#L151) checks that the chart payload is exactly the §9.5 fields. A note, patient name, HTML and screenshot planted at every depth are dropped, unquoted vitals are dropped, and a section the reader is unsure of sends nothing. The preview lists exactly what the payload holds.
-- Existing: `data-flow-egress.test.mjs` runs capture to stored recipe with network calls intercepted and sees none. `cb05-egress.test.mjs` checks that the recipe and chart modules contain no network code and that the manifest hosts stay on loopback. Same command and CI step as criterion 1.
+- New: [e0-privacy.test.mjs:151](../../clients/extension/test/e0-privacy.test.mjs#L151) checks that the chart payload is exactly the §9.5 fields. A note, patient name, HTML and screenshot planted beside the allowed fields at the top, section and item levels are dropped, unquoted vitals are dropped, and a section the reader is unsure of sends nothing. The preview lists exactly what the payload holds.
+- Existing: `data-flow-egress.test.mjs` runs capture to stored recipe with network calls intercepted and sees none. `cb05-egress.test.mjs` checks that the recipe and chart modules contain no network code and pins the manifest's host list to loopback plus one test host, `http://openemr`, which is not a loopback address. The extension's own pages may connect only to `http://127.0.0.1:8766`. Same command and CI step as criterion 1.
 - The native model host refuses non-loopback addresses and redirects: runtime-host tests, **101 tests, 100 pass, 0 fail, 1 Mac-only skip**. CI: `desktop-recorder-neutral`, step "CosmaBot runtime-host lint typecheck build test" ([synth-ci.yml:650](../../.github/workflows/synth-ci.yml#L650)). Ticket transport: **12 pass**, step "CosmaBot ticket-transport schema and loopback e2e" ([synth-ci.yml:644](../../.github/workflows/synth-ci.yml#L644)).
 
 What does not:
@@ -65,10 +65,10 @@ Limit: the document is a mock and the page-recording library (rrweb) is replaced
 
 ## 6. Kill switch: PASS on synthetic fixtures, for form fill only
 
-- New: [e0-privacy.test.mjs:273](../../clients/extension/test/e0-privacy.test.mjs#L273) runs the panel worker, fill protocol and executor together. A kill while the approval is being claimed, or part-way through the fill, leaves the field empty. Afterwards every request is refused with no API call, in the same worker and in a restarted one. A control run without the kill fills the field.
+- New: [e0-privacy.test.mjs:273](../../clients/extension/test/e0-privacy.test.mjs#L273) runs the panel worker, fill protocol and executor together. A kill while the approval is being claimed, or part-way through the fill, leaves the field empty. Afterwards every panel request is answered "killed" with no API call, in the same worker and in a restarted one. A control run without the kill fills the field.
 - Existing: `synthetic-fill.test.mjs` covers the kill inside the executor and a remembered kill. Same command and CI step as criterion 1.
 
-Limits: it covers form fill only (Finding C). The kill is remembered for the browser session, not beyond it. The E3 line "stops a run in under 1 second" was not timed.
+Limits: it covers form fill only (Finding C). The kill is remembered for the browser session, not beyond it. If a fill was still unsettled when it was killed, a later status check may call the local API once more to settle the record ([worker.mjs:79](../../clients/extension/src/approval/worker.mjs#L79)); it does not fill anything. The E3 line "stops a run in under 1 second" was not timed.
 
 ## 7. No audio leaves the Mac: NOT RUN HERE
 
@@ -145,6 +145,7 @@ A fresh, read-only review by Claude Opus 5.5 at high effort is required under [r
 
 **And these items as still open:**
 
+- Stored recipes from a real browser session on the Mac, checked for typed values and PHI. **NOT RUN HERE.**
 - The joint Mac egress run: extension, native host and local model together, with all outbound traffic captured, plus consent, pause and the kill switch in real Chrome. **NOT RUN HERE.**
 - The Mac speech run showing no audio leaves in the local arm. **NOT RUN HERE.**
 - The Mac-only raw custody host test and native-host memory reader test, both skipped on Linux. **NOT RUN HERE.**
