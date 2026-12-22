@@ -80,7 +80,8 @@ def test_A_flagged(session, seeded, case_id: str) -> None:
     assert result.outcome in {OUTCOME_PASSED, OUTCOME_HELD, OUTCOME_REMOVED}
     assert result.check_id is not None
     # Abstract question left the box only through the mock, never with identifiers.
-    assert mock.call_count >= 1 or result.hold_reason == "outbound_scan_block"
+    assert mock.call_count >= 1
+    assert all(r.hold_reason != "outbound_scan_block" for r in result.topic_results)
 
 
 def test_A01(session, seeded) -> None:
