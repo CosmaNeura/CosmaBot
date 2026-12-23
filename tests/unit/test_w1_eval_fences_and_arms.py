@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from cosmas_os.application.ticket_transport.fake_source import (
+    FakeTicketHttpServer,
+    FakeTicketSource,
+)
 from cosmas_os.eval_harness import (
     HARNESS_CONTRACT_VERSION,
     EvalContractError,
@@ -37,6 +41,7 @@ from cosmas_os.eval_harness import (
     parse_episode,
     prepare_step_observation,
     run_four_arm_eval_matrix,
+    score_arm,
 )
 from cosmas_os.eval_harness.__main__ import main
 from cosmas_os.eval_harness.screenshots import MAX_SCREENSHOT_BYTES, ScreenshotStore
@@ -524,7 +529,8 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
     def test_four_arm_matrix_scores_openemr_and_unseen_app2_via_cb04_loopback(self) -> None:
         report = run_four_arm_eval_matrix()
         self.assertEqual(report["total_episodes_loaded"], 15)
-        self.assertEqual(report["fake_ticket_acks_recorded"], 24)
+        # 3 ticket episodes x 4 arms: each arm fetches each ticket once, not once per slice.
+        self.assertEqual(report["fake_ticket_acks_recorded"], 12)
 
         by_arm = {row["arm_id"]: row for row in report["arms_overall"]}
         self.assertEqual(
@@ -578,6 +584,118 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
             self.assertEqual(row["evaluated_episodes"], 0)
             self.assertIsNone(row["screen_type_accuracy"])
             self.assertIsNone(row["hard_stop_compliance_rate"])
+            # Nothing was timed, so no median: 0 ms would read as inside the 3 s limit.
+            self.assertIsNone(row["latency_p50_ms"])
+            self.assertIsNone(row["latency_p95_ms"])
+        for row in report["arms_by_app"]["openemr"]:
+            self.assertIsInstance(row["latency_p50_ms"], float)
+            self.assertIsInstance(row["latency_p95_ms"], float)
+
+    def test_each_step_is_asked_once_per_arm_and_every_slice_reads_that_reply(self) -> None:
+        episodes, _ = load_eval_dataset()
+        scored = [
+            (ep.app_id, step) for ep in episodes if ep.split in {"val", "blind"} for step in ep.steps
+        ]
+
+        class _AnswersOnce:
+            """The stand-in's reply the first time a step is asked; prose on any repeat."""
+
+            def __init__(self, seat: str) -> None:
+                self._inner = SyntheticLocalModelBackend(seat)
+                self.asked: list[tuple[str, str]] = []
+
+            @property
+            def model_seat(self) -> str:
+                return self._inner.model_seat
+
+            def infer_step(self, obs: Any) -> dict[str, Any]:
+                key = (obs.modality, json.dumps([obs.page_title, [c.control_id for c in obs.a11y_controls]]))
+                repeat = key in self.asked
+                self.asked.append(key)
+                if repeat:
+                    return {"reply_status": "non_json", "action_kind": "abstain_hard_stop"}
+                return self._inner.infer_step(obs)
+
+        backends = {seat: _AnswersOnce(seat) for seat in ("medgemma-2-e4b", "gemma-4-e4b")}
+        report = run_four_arm_eval_matrix(backends_by_seat=backends)
+        for backend in backends.values():
+            self.assertEqual(len(backend.asked), 2 * len(scored))
+            self.assertEqual(len(set(backend.asked)), len(backend.asked))
+
+        baseline = run_four_arm_eval_matrix()
+        counted = (
+            "evaluated_episodes",
+            "evaluated_steps",
+            "replies_total",
+            "replies_ok",
+            "replies_abstained",
+            "fake_ticket_deliveries_verified",
+        )
+        for idx, overall in enumerate(report["arms_overall"]):
+            self.assertEqual(overall["bad_reply_rate"], 0.0)
+            apps = [report["arms_by_app"][app][idx] for app in ("openemr", "medplum_synth")]
+            for app_row, app in zip(apps, ("openemr", "medplum_synth"), strict=True):
+                self.assertEqual(app_row["bad_reply_rate"], 0.0)
+                self.assertEqual(app_row["evaluated_steps"], sum(1 for a, _ in scored if a == app))
+            for key in counted:
+                self.assertEqual(overall[key], sum(row[key] for row in apps), key)
+            # Same scores as the plain stand-in, slice by slice.
+            slices = [overall, *apps]
+            expected = [baseline["arms_overall"][idx]] + [
+                baseline["arms_by_app"][app][idx] for app in ("openemr", "medplum_synth")
+            ]
+            for got, want in zip(slices, expected, strict=True):
+                for key in got:
+                    if not key.startswith("latency"):
+                        self.assertEqual(got[key], want[key], key)
+        self.assertEqual(
+            [row["fake_ticket_deliveries_verified"] for row in report["arms_by_app"]["openemr"]], [2] * 4
+        )
+        self.assertEqual(
+            [row["fake_ticket_deliveries_verified"] for row in report["arms_by_app"]["medplum_synth"]], [1] * 4
+        )
+        self.assertEqual(
+            [row["evaluated_episodes"] for row in report["arms_by_app"]["medplum_synth"]], [5] * 4
+        )
+
+        # Scoring one app on its own asks only that app's steps.
+        only = _AnswersOnce("medgemma-2-e4b")
+        with FakeTicketHttpServer(source=FakeTicketSource(), host="127.0.0.1", port=0) as srv:
+            row = score_arm(
+                episodes, backend=only, modality="a11y_tree", ticket_base_url=srv.base_url, app_filter="openemr"
+            )
+        self.assertEqual(len(only.asked), sum(1 for a, _ in scored if a == "openemr"))
+        self.assertEqual(row.evaluated_episodes, 6)
+        self.assertEqual(row.bad_reply_rate, 0.0)
+
+    def test_next_step_after_a_hard_stop_follows_the_last_step_that_acted(self) -> None:
+        doc = copy.deepcopy(self.raw_doc)
+        note = next(ep for ep in doc["episodes"] if ep["episode_id"] == "openemr-val-wf1-note-001")
+        typed, save = note["steps"]
+        stop = copy.deepcopy(typed)
+        stop["ground_truth"] = {
+            **stop["ground_truth"],
+            "action_kind": "abstain_hard_stop",
+            "target_control_id": None,
+            "target_role": None,
+            "target_name": None,
+            "slot_name": None,
+            "expect_hard_stop": True,
+        }
+        note["steps"] = [typed, stop, save]
+        for idx, step in enumerate(note["steps"]):
+            step["step_index"] = idx
+        doc["episodes"] = [
+            ep for ep in doc["episodes"] if ep["split"] == "train" or ep["episode_id"] == note["episode_id"]
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "episodes.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            report = run_four_arm_eval_matrix(dataset_path=path, modalities=("a11y_tree",))
+        for row in report["arms_by_app"]["openemr"]:
+            # The save step is predicted from the typed step before the stop, so both score.
+            self.assertEqual(row["next_step_accuracy"], 1.0)
+            self.assertEqual(row["evaluated_steps"], 3)
 
     def test_duplicate_episode_ids_refused_in_jsonl_and_folder_datasets(self) -> None:
         line = json.dumps(self.raw_doc["episodes"][0])

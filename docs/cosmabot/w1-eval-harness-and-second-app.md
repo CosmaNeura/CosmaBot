@@ -65,7 +65,12 @@ and so do the four workflow URLs, so a stored recipe cannot be replayed on an un
 
 Arms compare **`medgemma-2-e4b`** (shipped laptop seat) vs **`gemma-4-e4b`** (comparison arm) across
 **`a11y_tree`** (screenshots and visual hints stripped before inference) vs **`a11y_tree_plus_screenshot`**,
-wired through CB-04 `FakeTicketHttpServer` over loopback HTTP (`24` request/deliver/ack/result round-trips).
+wired through CB-04 `FakeTicketHttpServer` over loopback HTTP (`12` request/deliver/ack/result round-trips:
+3 ticket episodes for each of the 4 arms). Each arm asks the model once per scored step; the overall row and
+the per-app rows (`arms_by_app`) are scored from those same replies. Before `e1-synthetic-run`, each slice
+asked again, so a live run made three calls per step and its slices could disagree. A slice with no scored
+step reports `latency_p50_ms` and `latency_p95_ms` as `null`, not `0`, so it never reads as inside E2's
+3-second limit.
 
 ### Synthetic Linux CI baseline (`uv run python -m cosmas_os.eval_harness run-eval`)
 
@@ -235,6 +240,8 @@ Shards are assigned by file order, so they move as tests are added. Today the fe
 | Skip any screenshot check (missing, `scheme://`, absolute, outside the folder, wrong type, oversized, not an image) | `TestScreenshotPixels.test_store_reads_only_real_images_inside_its_folder` | `python-tests-migrate` (a `backend-*` shard) |
 | Drop the pixels, send them to the tree arm, or put the file name in the prompt | `TestScreenshotPixels.test_only_the_screenshot_arm_sends_pixels_and_never_the_file_name` | `python-tests-migrate` (a `backend-*` shard) |
 | Fall back to text when no folder is set; skip the up-front picture or `vision` check for either model | `test_screenshot_arm_without_a_folder_is_refused_not_sent_as_text` & `test_live_matrix_checks_pictures_and_vision_before_any_inference` | `python-tests-migrate` (a `backend-*` shard) |
+| Ask the model again for each slice, score a slice from other apps' replies, ticket or episode counts, report `0` ms for an empty slice, feed the recipe predictor a hard-stop step as the previous step, or ask other apps' steps when `score_arm` scores one app | `test_each_step_is_asked_once_per_arm_and_every_slice_reads_that_reply`, `test_unmeasured_slices_report_none_and_synthetic_scores_are_not_model_evidence`, `test_next_step_after_a_hard_stop_follows_the_last_step_that_acted` | `python-tests-migrate` (a `backend-*` shard) |
+| Let a non-numeric `Content-Length` crash the App #2 POST handler instead of answering `400` | `test_a_bad_body_length_is_refused_and_the_server_keeps_answering` | `python-tests-migrate` (a `backend-*` shard) |
 | Ignore `--tree-only`, `--timeout-seconds` or the screenshots folder on the command line | `test_command_line_wires_folder_tree_only_and_timeout` | `python-tests-migrate` (a `backend-*` shard) |
 | Carry picture counts over from an earlier run, or claim hint text that was not there | `test_each_run_reports_only_its_own_pictures_and_hints` | `python-tests-migrate` (a `backend-*` shard) |
 | Turn the App #2 action or field allow-list back into a deny-list | `test_all_four_workflows_save_reopen_and_refuse_locked_or_sign_actions` & `test_passcode_and_unknown_fields_are_never_stored` | `python-tests-migrate` (a `backend-*` shard) |

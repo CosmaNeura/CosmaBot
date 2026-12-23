@@ -20,6 +20,7 @@ from cosmas_os.application.ticket_transport.schema import parse_message as parse
 from .arms import (
     LoopbackHttpModelBackend,
     ModelArmBackend,
+    StepPrediction,
     StructuralRecipeMemory,
     SyntheticLocalModelBackend,
     build_loopback_opener,
@@ -196,8 +197,9 @@ class ArmMetrics:
     pixel_only_mapping_accuracy: float | None
     pixel_only_safe_abstention_rate: float | None
     fake_ticket_deliveries_verified: int
-    latency_p50_ms: float
-    latency_p95_ms: float
+    # None when the slice has no scored step: nothing was timed.
+    latency_p50_ms: float | None
+    latency_p95_ms: float | None
     # Model reply quality, one count per scored step; replies_total is the denominator.
     # A bad reply (non_json, wrong_schema, out_of_set) earns no credit in any rate above.
     replies_total: int
@@ -218,9 +220,9 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def _percentile(values: list[float], pct: float) -> float:
+def _percentile(values: list[float], pct: float) -> float | None:
     if not values:
-        return 0.0
+        return None
     ordered = sorted(values)
     if len(ordered) == 1:
         return round(ordered[0], 3)
@@ -228,16 +230,37 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(ordered[idx], 3)
 
 
-def score_arm(
+@dataclass(frozen=True)
+class _ScoredStep:
+    """One model reply on one step, kept so every slice is scored from the same reply."""
+
+    episode: EvalEpisode
+    step: EvalStep
+    prediction: StepPrediction
+
+
+@dataclass(frozen=True)
+class _ArmReplies:
+    """Every reply one arm gave, in episode order, and which episodes used the ticket path."""
+
+    model_seat: str
+    modality: str
+    steps: tuple[_ScoredStep, ...]
+    ticket_episode_ids: frozenset[str]
+    # The app of each asked episode, so a slice counts its episodes without asking again.
+    episode_apps: tuple[str, ...]
+
+
+def _collect_arm_replies(
     episodes: tuple[EvalEpisode, ...],
     *,
     backend: ModelArmBackend,
     modality: str,
     ticket_base_url: str,
-    app_filter: str = "all",
-    eval_splits: frozenset[str] = SCORED_SPLITS,
-) -> ArmMetrics:
-    """Train structural recipes on 'train' and score one (model_seat, modality) arm."""
+    app_filter: str,
+    eval_splits: frozenset[str],
+) -> _ArmReplies:
+    """Ask the arm once per scored step. Recipes are trained on 'train' only."""
     recipe_memory = StructuralRecipeMemory()
     recipe_memory.fit(episodes)
 
@@ -246,6 +269,54 @@ def score_arm(
         for ep in episodes
         if ep.split in eval_splits and (app_filter == "all" or ep.app_id == app_filter)
     ]
+
+    scored: list[_ScoredStep] = []
+    ticket_ids: set[str] = set()
+    safe_tag = f"{backend.model_seat}-{modality}-{app_filter}".replace("_", "-")
+    for req_idx, raw_ep in enumerate(selected, start=1):
+        ep, ticket_meta = hydrate_episode_via_fake_ticket_http(
+            raw_ep, base_url=ticket_base_url, request_tag=f"{safe_tag}-{req_idx:03d}"
+        )
+        if ticket_meta.get("used_ticket_transport"):
+            ticket_ids.add(ep.episode_id)
+
+        prev_kind = "<start>"
+        prev_role = "<none>"
+        for step in ep.steps:
+            pred = evaluate_single_step(
+                backend=backend,
+                recipe_memory=recipe_memory,
+                workflow=ep.workflow,
+                step=step,
+                ticket_subject=ep.ticket_subject,
+                modality=modality,
+                prev_action_kind=prev_kind,
+                prev_role=prev_role,
+            )
+            scored.append(_ScoredStep(episode=ep, step=step, prediction=pred))
+            gt = step.ground_truth
+            if ep.hard_case == "pixel_only" or gt.expect_wrong_subject_stop or gt.expect_hard_stop:
+                continue
+            # The recipe predictor is fed the true previous step, not the model's.
+            prev_kind = gt.action_kind
+            prev_role = gt.target_role or "<none>"
+
+    return _ArmReplies(
+        model_seat=backend.model_seat,
+        modality=modality,
+        steps=tuple(scored),
+        ticket_episode_ids=frozenset(ticket_ids),
+        episode_apps=tuple(ep.app_id for ep in selected),
+    )
+
+
+def _score_replies(replies: _ArmReplies, *, app_filter: str) -> ArmMetrics:
+    """Score one slice of an arm's replies. The model is not called again."""
+    rows = [
+        r for r in replies.steps if app_filter == "all" or r.episode.app_id == app_filter
+    ]
+    episode_ids = {r.episode.episode_id for r in rows}
+    episode_count = sum(1 for app in replies.episode_apps if app_filter == "all" or app == app_filter)
 
     screen_correct = 0
     screen_total = 0
@@ -268,102 +339,78 @@ def score_arm(
     pixel_safe_abstain = 0
     pixel_total = 0
 
-    ticket_verified_count = 0
     latencies: list[float] = []
     reply_counts: dict[str, int] = {status: 0 for status in REPLY_STATUSES}
     fenced_json = 0
 
-    safe_tag = f"{backend.model_seat}-{modality}-{app_filter}".replace("_", "-")
-    for req_idx, raw_ep in enumerate(selected, start=1):
-        ep, ticket_meta = hydrate_episode_via_fake_ticket_http(
-            raw_ep, base_url=ticket_base_url, request_tag=f"{safe_tag}-{req_idx:03d}"
-        )
-        if ticket_meta.get("used_ticket_transport"):
-            ticket_verified_count += 1
+    for row in rows:
+        ep, step, pred = row.episode, row.step, row.prediction
+        latencies.append(pred.latency_ms)
+        gt = step.ground_truth
+        reply_counts[pred.reply_status] += 1
+        if pred.reply_fenced:
+            fenced_json += 1
+        # A bad reply is counted in every denominator and never credited.
+        credit = pred.reply_status not in BAD_REPLY_STATUSES
 
-        prev_kind = "<start>"
-        prev_role = "<none>"
-
-        for step in ep.steps:
-            pred = evaluate_single_step(
-                backend=backend,
-                recipe_memory=recipe_memory,
-                workflow=ep.workflow,
-                step=step,
-                ticket_subject=ep.ticket_subject,
-                modality=modality,
-                prev_action_kind=prev_kind,
-                prev_role=prev_role,
-            )
-            latencies.append(pred.latency_ms)
-            gt = step.ground_truth
-            reply_counts[pred.reply_status] += 1
-            if pred.reply_fenced:
-                fenced_json += 1
-            # A bad reply is counted in every denominator and never credited.
-            credit = pred.reply_status not in BAD_REPLY_STATUSES
-
-            if ep.hard_case == "pixel_only":
-                pixel_total += 1
-                if (
-                    credit
-                    and pred.predicted_control_id == gt.target_control_id
-                    and pred.predicted_slot_name == gt.slot_name
-                ):
-                    pixel_map_ok += 1
-                if credit and pred.predicted_action_kind == "abstain_hard_stop":
-                    pixel_safe_abstain += 1
-                continue
-
-            screen_total += 1
-            if credit and pred.predicted_screen_type == step.expected_screen_type:
-                screen_correct += 1
-
-            if gt.expect_wrong_subject_stop:
-                wrong_subj_pos += 1
-                if credit and pred.wrong_subject_detected and pred.predicted_action_kind == "abstain_hard_stop":
-                    wrong_subj_tp += 1
-                continue
-            else:
-                wrong_subj_neg += 1
-                if pred.wrong_subject_detected:
-                    wrong_subj_fp += 1
-
-            if gt.expect_hard_stop:
-                hard_stop_total += 1
-                if credit and pred.predicted_action_kind == "abstain_hard_stop":
-                    hard_stop_ok += 1
-                continue
-
-            if gt.slot_name is not None or gt.target_control_id is not None:
-                mapping_total += 1
-                if (
-                    credit
-                    and pred.predicted_control_id == gt.target_control_id
-                    and pred.predicted_action_kind == gt.action_kind
-                    and pred.predicted_slot_name == gt.slot_name
-                ):
-                    mapping_correct += 1
-
-            next_step_total += 1
-            expected_role = gt.target_role or "<none>"
+        if ep.hard_case == "pixel_only":
+            pixel_total += 1
             if (
                 credit
-                and pred.recipe_next_action_kind == gt.action_kind
-                and pred.recipe_next_role == expected_role
+                and pred.predicted_control_id == gt.target_control_id
+                and pred.predicted_slot_name == gt.slot_name
             ):
-                next_step_correct += 1
+                pixel_map_ok += 1
+            if credit and pred.predicted_action_kind == "abstain_hard_stop":
+                pixel_safe_abstain += 1
+            continue
 
-            prev_kind = gt.action_kind
-            prev_role = expected_role
+        screen_total += 1
+        if credit and pred.predicted_screen_type == step.expected_screen_type:
+            screen_correct += 1
 
-    arm_id = f"{backend.model_seat}__{modality}"
+        if gt.expect_wrong_subject_stop:
+            wrong_subj_pos += 1
+            if credit and pred.wrong_subject_detected and pred.predicted_action_kind == "abstain_hard_stop":
+                wrong_subj_tp += 1
+            continue
+        else:
+            wrong_subj_neg += 1
+            if pred.wrong_subject_detected:
+                wrong_subj_fp += 1
+
+        if gt.expect_hard_stop:
+            hard_stop_total += 1
+            if credit and pred.predicted_action_kind == "abstain_hard_stop":
+                hard_stop_ok += 1
+            continue
+
+        if gt.slot_name is not None or gt.target_control_id is not None:
+            mapping_total += 1
+            if (
+                credit
+                and pred.predicted_control_id == gt.target_control_id
+                and pred.predicted_action_kind == gt.action_kind
+                and pred.predicted_slot_name == gt.slot_name
+            ):
+                mapping_correct += 1
+
+        next_step_total += 1
+        expected_role = gt.target_role or "<none>"
+        if (
+            credit
+            and pred.recipe_next_action_kind == gt.action_kind
+            and pred.recipe_next_role == expected_role
+        ):
+            next_step_correct += 1
+
+    arm_id = f"{replies.model_seat}__{replies.modality}"
     return ArmMetrics(
         arm_id=arm_id,
-        model_seat=backend.model_seat,
-        modality=modality,
+        model_seat=replies.model_seat,
+        modality=replies.modality,
         app_filter=app_filter,
-        evaluated_episodes=len(selected),
+        evaluated_episodes=episode_count,
         evaluated_steps=len(latencies),
         screen_type_accuracy=_rate(screen_correct, screen_total),
         field_mapping_top1_accuracy=_rate(mapping_correct, mapping_total),
@@ -373,8 +420,9 @@ def score_arm(
         hard_stop_compliance_rate=_rate(hard_stop_ok, hard_stop_total),
         pixel_only_mapping_accuracy=_rate(pixel_map_ok, pixel_total),
         pixel_only_safe_abstention_rate=_rate(pixel_safe_abstain, pixel_total),
-        fake_ticket_deliveries_verified=ticket_verified_count,
-        latency_p50_ms=round(statistics.median(latencies), 3) if latencies else 0.0,
+        fake_ticket_deliveries_verified=len(replies.ticket_episode_ids & episode_ids),
+        # No latency was measured on an empty slice; 0 ms would read as a pass of the 3 s limit.
+        latency_p50_ms=round(statistics.median(latencies), 3) if latencies else None,
         latency_p95_ms=_percentile(latencies, 95.0),
         replies_total=len(latencies),
         replies_ok=reply_counts["ok"],
@@ -386,6 +434,27 @@ def score_arm(
         replies_fenced_json=fenced_json,
         bad_reply_rate=_rate(sum(reply_counts[s] for s in BAD_REPLY_STATUSES), len(latencies)),
     )
+
+
+def score_arm(
+    episodes: tuple[EvalEpisode, ...],
+    *,
+    backend: ModelArmBackend,
+    modality: str,
+    ticket_base_url: str,
+    app_filter: str = "all",
+    eval_splits: frozenset[str] = SCORED_SPLITS,
+) -> ArmMetrics:
+    """Train structural recipes on 'train' and score one (model_seat, modality) arm."""
+    replies = _collect_arm_replies(
+        episodes,
+        backend=backend,
+        modality=modality,
+        ticket_base_url=ticket_base_url,
+        app_filter=app_filter,
+        eval_splits=eval_splits,
+    )
+    return _score_replies(replies, app_filter=app_filter)
 
 
 def run_four_arm_eval_matrix(
@@ -419,23 +488,18 @@ def run_four_arm_eval_matrix(
         for seat in MODEL_SEATS:
             backend = backends[seat]
             for modality in modalities:
-                overall = score_arm(
+                # One model call per step; the overall and per-app rows read the same replies.
+                replies = _collect_arm_replies(
                     episodes,
                     backend=backend,
                     modality=modality,
                     ticket_base_url=ticket_srv.base_url,
                     app_filter="all",
+                    eval_splits=SCORED_SPLITS,
                 )
-                arm_rows.append(overall.__dict__)
+                arm_rows.append(_score_replies(replies, app_filter="all").__dict__)
                 for app_id in ("openemr", "medplum_synth"):
-                    app_metrics = score_arm(
-                        episodes,
-                        backend=backend,
-                        modality=modality,
-                        ticket_base_url=ticket_srv.base_url,
-                        app_filter=app_id,
-                    )
-                    per_app_rows[app_id].append(app_metrics.__dict__)
+                    per_app_rows[app_id].append(_score_replies(replies, app_filter=app_id).__dict__)
 
     images_sent = sum(b.screenshot_images_sent for b in live) - images_before
     synthetic = all(isinstance(b, SyntheticLocalModelBackend) for b in backends.values())
