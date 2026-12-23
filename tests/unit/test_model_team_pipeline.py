@@ -338,3 +338,59 @@ def test_the_bytes_checked_are_the_bytes_sent(monkeypatch):
     monkeypatch.setattr(frontier_guard, "refusal", lambda outgoing, *rest: checked.append(outgoing) or real(outgoing, *rest))
     _, sent = run_frontier()
     assert len(sent) == 1 and checked[0] is sent[0]
+
+
+FRONTIER_SCHEMA = {
+    "chart": {
+        "meds": [{"drug": str, "dose": {"amount": float, "unit": str}}],
+        "allergies": [str], "problems": [str], "quoted_vitals": [str],
+    },
+    "draft_item": {
+        "kind": str, "value": str, "cites": [int], "drug": str,
+        "dose_text": str, "route": str, "frequency": str,
+    },
+    "cited_lines": [{"line_id": int, "role": str, "text": str}],
+}
+
+
+def assert_only_frontier_fields(value, schema):
+    if isinstance(schema, dict):
+        assert isinstance(value, dict) and set(value) == set(schema)
+        for key, child in schema.items():
+            assert_only_frontier_fields(value[key], child)
+    elif isinstance(schema, list):
+        assert isinstance(value, list) and value
+        for child in value:
+            assert_only_frontier_fields(child, schema[0])
+    else:
+        assert type(value) is schema
+
+
+@pytest.mark.parametrize("disclosed", [True, False, None, 1])
+def test_e0_frontier_bytes_hold_only_the_minimal_payload_fields(disclosed):
+    """E0: nothing outside the v8 section 3.11 payload, at any depth, in the bytes sent."""
+    outside = "OUTSIDE-SENTINEL"
+    chart = Chart((ChartMedication("Example Oil", Dose(1.0, "units")),), ("Inventedcillin",),
+                  ("Invented condition",), ("BP 120/80",))
+    draft = Draft(
+        2,
+        (DRAFT.lines[0], Line(2, "clinician", f"{outside} uncited line"), Line(3, "other", f"{outside} page text")),
+        (Item(f"{outside}-item", "med", dose_change_lines=(1,)),),
+        chart,
+        encounter=EncounterIdentity(f"{outside}-patient", f"{outside}-visit", f"{outside}-encounter"),
+    )
+    sent = []
+    frontier = Frontier({MED: MED}, {line: line for line in draft.lines}, {chart: chart},
+                        lambda _: disclosed, sent.append)
+    run = run_team(draft, seats=make_seats(lead=lambda *_: [Sample(MED, 0.1)] * 3), rules=RULES, frontier=frontier,
+                   subject=SUBJECT)
+    if disclosed is not True:
+        assert sent == []
+        assert run.results[0].reason == "frontier_payload_blocked"
+        return
+    payload, = sent
+    assert outside.encode() not in payload
+    decoded = json.loads(payload)
+    assert_only_frontier_fields(decoded, FRONTIER_SCHEMA)
+    assert [line["line_id"] for line in decoded["cited_lines"]] == [1]
+    assert run.escalation_rate == 1
