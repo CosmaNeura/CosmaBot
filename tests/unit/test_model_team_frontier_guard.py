@@ -57,6 +57,10 @@ def check(text, subject=NOBODY, encounter=None):
     "5 mg @ bedtime", "case of flu 2 days ago", "no 2 tablets", "at rest. Compare", "in 2019, 10-20 mg", "patient BP 120/80",
     "prednisone taper 40-30-20-10", "taper 10-40-20 mg", "platelets 250000", "WBC was 12000", "visit 2", "patient 120 lbs", "patient: 45 y/o",
     "admitted to hospital 2019", "may take 2 in 2019", "2 stents in place", "in March 2024 5 mg", "case 3 of 4", "chart: 5000 units",
+    "BP 120-130 systolic", "sugars 100-120", "smoked 1990-2005", "in 2018 2019 2020", "in 2019 500-1000 mg", "2019 100 tablets", "in 2019 120 lbs",
+    "1800-2000 calorie diet", "875-125 mg", "titrate 100-200", "visit 120/80", "patient 120-130", "visit 2 2019", "case 2019-2020",
+    "since Feb 3 10 mg", "seen Mar 3 12 units", "Mar 3, 12 tablets", "take 2, may 10 days", "March 2024", "chart 100,000 units", "100,000-200,000 units",
+    "HR 100-110 bpm", "pulse 1100-1200 bpm", "BP 1100 1200 mmHg", "EF 55-60%", "WBC 1200-1500/uL", "seen March2024", "1000-2000.5 mg", "MR 2 views",
 ])
 def test_clean_clinical_text_still_goes(text):
     assert check(text) is None
@@ -64,6 +68,7 @@ def test_clean_clinical_text_still_goes(text):
 
 @pytest.mark.parametrize("text", [
     "started 2026-10-01", "heparin 15000 daily", "CPT 99213", "look at pharmacy.com", "I'm Taking Synthorin Daily", "COVID-2019", "Patient Reports nausea", "for 2 decreased sex drive", "taper 10-20-30 mg",
+    "epinephrine 1:10000", "1 in 10000", "titrate 500-1000", "sugars 120 130 145", "open 0800-1700", "Patient Has Diabetes",
 ])
 def test_known_holds_of_clean_text_are_on_record(text):
     """Refused though harmless. The guard holds when it cannot tell."""
@@ -106,6 +111,14 @@ def test_shared_samples_cover_every_shape_kind():
     ("Patient: 8812", "record_id"), ("ID 9910", "record_id"), ("member 9910", "record_id"), ("Chart: 9910", "record_id"), ("Record# 9910", "record_id"), ("Encounter: SY-9910", "record_id"),
     ("pt #9910", "record_id"), ("chart 99102", "record_id"), ("hospital 99102", "record_id"), ("pt no 12", "record_id"),
     ("patient's number is 12", "record_id"), ("on 99102 today", "record_id"), ("WBC 1200034", "record_id"),
+    # Record numbers written in digit groups.
+    ("chart 1234-5678", "record_id"), ("on 1234-567 today", "record_id"), ("visit 1234-5678", "record_id"), ("record 123-456-789", "record_id"), ("hospital 12-345-678", "record_id"),
+    ("encounter 123-4567", "record_id"), ("pt 1234 5678", "record_id"), ("my number is 1234 5678", "record_id"), ("1234 5678 2 units", "record_id"),
+    ("1234-5678 2-3 units", "record_id"), ("1990-2005-77", "record_id"), ("T 98.6 1234 5678", "record_id"), ("on 1234–5678", "record_id"),
+    ("chart 12-34-56", "record_id"), ("chart 12 34 56", "record_id"), ("number is 77-34-56", "record_id"), ("record: 123-456", "record_id"),
+    ("Patient: 123-456", "record_id"), ("chart 12-345", "record_id"), ("chart AB-123-456", "record_id"), ("account 1,234,567", "record_id"),
+    ("file 1234.567", "record_id"), ("SYN-123-456", "record_id"), ("syn_77_34_56", "record_id"), ("MR# 1234", "record_id"), ("MR #1234", "record_id"),
+    ("bday soon", "date"), ("B-Day: 2/3", "date"), ("D-O-B 2/3", "date"),
     ("12 oak st", "address"), ("12 Oak Place", "address"), ("12 Oak Circle", "address"),
     ("900 12 3456", "ssn"), ("ssn is 9", "ssn"),
     ("my name is quillon", "name"), ("I am Quillon Marrowby", "name"), ("I\u2019m Quillon Marrowby", "name"), ("Dr. Marrowby", "name"), ("mrs Marrowby", "name"),
@@ -125,7 +138,11 @@ DATE_FORMS = [
     form.format(d=day, m=month, y=year, sep=sep)
     for sep in ("", " ", "-", "/", ".", ", ") for month in ("Feb", "FEB", "february", "Nov", "Sept") for day, year in (("03", "1901"), ("27", "1948"))
     for form in ("{d}{sep}{m}{sep}{y}", "{m}{sep}{d}{sep}{y}", "{y}{sep}{m}{sep}{d}")
-] + ["3FEB01", "3 Feb 01", "Feb. 3, 1901", "3rd Feb 1901", "Feb 3rd of 1901", "1901 february third", "born 03FEB1901", "born03 Feb 1901"]
+] + ["3FEB01", "3 Feb 01", "Feb. 3, 1901", "3rd Feb 1901", "Feb 3rd of 1901", "1901 february third", "born 03FEB1901", "born03 Feb 1901"] + [
+    form.format(d=day, m=month, y=year, sep=sep)
+    for sep in ("-", "/", ".", " ", ", ", "_") for month in ("Feb", "FEB", "february", "Nov.") for day, year in (("03", "01"), ("3", "01"), ("27", "48"), ("3rd", "48"))
+    for form in ("{d}{sep}{m}{sep}{y}", "{m}{sep}{d}{sep}{y}")
+] + ["FEB0301", "27NOV48", "february third 01", "Feb the 3rd of 48", "3rd of Feb 48", "3 February of 48"]
 
 
 @pytest.mark.parametrize("text", DATE_FORMS)
@@ -134,7 +151,7 @@ def test_a_full_date_is_refused_however_it_is_written(text):
         assert check(sentence) is not None, sentence
 
 
-@pytest.mark.parametrize("known", ["1901-02-03", "02/03/1901", "February 3, 1901"])
+@pytest.mark.parametrize("known", ["1901-02-03", "02/03/1901", "02-03-1901", "February 3, 1901", "Feb 3, 1901", "February 3 1901", "3 February 1901", "3 Feb 1901", "1901-02-03T00:00:00"])
 def test_a_listed_birthday_is_refused_without_its_year(known):
     subject = VisitDenyList(names=NOBODY.names, dates_of_birth=(known,))
     for text in ("Feb 3", "february 3rd", "3 Feb", "3rd of February", "february third", "February the 3rd"):
@@ -153,7 +170,7 @@ def test_every_spoken_day_of_a_listed_birthday(day):
     assert check(f"on january {words[day - 1]}", subject) == "known_id"
 
 
-@pytest.mark.parametrize("unit", ["units", "mg", "iu", "/uL", "%"])
+@pytest.mark.parametrize("unit", ["units", "mg", "iu", "/uL", "%", "lbs", "pounds", "bpm"])
 def test_long_number_passes_only_before_a_unit(unit):
     assert check(f"1200000 {unit}") is None
     assert check("1200000 daily") == "record_id"
@@ -256,7 +273,7 @@ def test_a_repeated_key_cannot_hide_a_value():
     assert refusal(b'{"text": "Quillon", "text": "clean"}', SUBJECT, None) == "known_name"
 
 
-@pytest.mark.parametrize("unbroken", ["a.", "a-", "1 ", "id-", "at ", "a", "9", "born ", "3 ", "3 feb ", "chart ", "name ", "Q", "1901 "])
+@pytest.mark.parametrize("unbroken", ["a.", "a-", "1 ", "id-", "at ", "a", "9", "born ", "3 ", "3 feb ", "chart ", "name ", "Q", "1901 ", "12 ", "123-", "chart 12-", "syn-12-", "feb 3 ", "feb-", "1990-", "number "])
 def test_long_text_is_checked_quickly(unbroken):
     began = monotonic()
     check(unbroken * 20_000)
@@ -265,3 +282,12 @@ def test_long_text_is_checked_quickly(unbroken):
 
 def test_refusal_kinds_hold_no_payload_text():
     assert all(re.fullmatch(r"[a-z_]+", kind) for kind in REFUSAL_KINDS)
+
+
+@pytest.mark.parametrize("text", [
+    "02 03 01", "february third forty eight", "01 Feb 3", "on Feb 3 he", "on 2/3 he", "on 8812 he", "on 123-456 he", "on 12-34-56 he",
+    "chart 1234/5678", "on 1234 - 5678 he", "chart 1990-2005", "1234-5678 mg", "555/014/2233", "Quillon Marrowby said so",
+])
+def test_known_limits_are_on_record(text):
+    """Not caught, as the module docstring says. A rule that starts to catch one must update both lists."""
+    assert check(text) is None

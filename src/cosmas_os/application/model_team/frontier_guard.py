@@ -4,10 +4,18 @@
 returns or logs the matched text. The caller holds the item on any refusal.
 
 When unsure it refuses, so some clean text is held (any full date, a bare count such as "250000").
-What it cannot see, so the caller must not rely on it for: a third person's name that is neither listed
-in ``subject.names`` nor introduced by a cue ("my name is", "Name:", "Dr. Capitalised"), look-alike
-letters from another script, a bare unlabelled number under 5 digits, a birthday said without its year
-or a cue when the visit's date of birth is not listed, and an unknown identifier stored as a number.
+
+Known limits. What it cannot see, so the caller must not rely on it for:
+- a third person's name that is neither listed in ``subject.names`` nor introduced by a cue ("my name is",
+  "Name:", "Dr. Capitalised"), a digit or look-alike letter swapped into a name;
+- a short date: a two-digit year in plain numbers split by spaces ("02 03 01") or said in words ("february
+  third forty eight"), a year-first two-digit year with a one-digit day ("01 Feb 3"), a birthday without its
+  year or a cue when the visit's date of birth is not listed or is stored in an unread format, and a listed
+  birthday as bare numbers ("2/3");
+- a record number under 5 digits without a label, under 7 digits in groups without a record word
+  ("123-456", "12-34-56"), in groups split by a slash or by several characters ("chart 1234/5678",
+  "1234 - 5678"), or that reads as years ("1990-2005") or as an amount ("1234-5678 mg");
+- unusual phone groupings ("555/014/2233"), and an unknown identifier stored as a number.
 """
 
 from __future__ import annotations
@@ -34,13 +42,15 @@ _LINE_NUMBER_PATHS = frozenset({("cited_lines", "*", "line_id"), ("draft_item", 
 # Words that make a preceding number an amount. Closed list.
 UNITS = (
     "units?", "iu", "u", "mg", "mcg", "ug", "\u03bcg", "g", "kg", "ml", "l", "cc", "meq", "mmol",
-    "cal", "kcal", "calories", "cells", "copies", "cfu", "mm", "steps",
+    "cal", "kcal", "calories?", "cells", "copies", "cfu", "mm", "steps", "lbs?", "pounds?", "bpm", "mmhg",
 )
 _UNIT = rf"\s*(?:/|%|(?:{'|'.join(UNITS)})(?![a-z]))"
-_NOT_A_HOUSE_NUMBER = (
-    rf"(?!(?:{'|'.join(UNITS)}|tab(?:let)?s?|pills?|caps(?:ule)?s?|puffs?|drops?|doses?|times?|"
-    r"minutes?|min|hours?|hrs?|days?|weeks?|months?|years?)\b)"
+_AMOUNT_WORD = (
+    rf"(?:{'|'.join(UNITS)}|tab(?:let)?s?|pills?|caps(?:ule)?s?|puffs?|drops?|doses?|times?|"
+    r"minutes?|min|hours?|hrs?|days?|weeks?|months?|years?)\b"
 )
+_NOT_A_HOUSE_NUMBER = rf"(?!{_AMOUNT_WORD})"
+_NOT_AN_AMOUNT = rf"(?!{_UNIT})(?!\s*{_AMOUNT_WORD})"
 
 # A laboratory count, whose result needs no unit to be recognised as one.
 _COUNT_RESULT = re.compile(
@@ -63,6 +73,8 @@ _DAY_WORD = (
 )
 _DAY = rf"(?:\d{{1,2}}(?:st|nd|rd|th)?|(?:{_DAY_WORD}))"
 _YEAR_SAID = rf"(?:{_YEAR}|'\d{{2}}|nineteen|twenty|two[\s-]thousand)(?!\d)"
+# Several years in a row are a span of time: 1990-2005.
+_NOT_YEARS = rf"(?!{_YEAR}(?:[ -]{_YEAR})+(?![ -]?\d))"
 _DOMAIN_END = r"(?:com|org|net|edu|gov|io|co|us|uk|health|invalid|example)"
 _DIGIT_WORD = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
 
@@ -96,8 +108,11 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         rf"(?<![a-z]){_MONTH}{_SEP}*(?:the\s+)?{_DAY}{_SEP}*(?:of\s+)?{_YEAR_SAID}",
         rf"(?:(?<!\d)(?=\d)|(?<![a-z0-9])){_DAY}{_SEP}*(?:of\s+)?{_MONTH}{_SEP}*{_YEAR_SAID}",
         rf"(?<!\d){_YEAR}{_SEP}*{_MONTH}{_SEP}*{_DAY}(?![\da-z])",
-        rf"(?<![a-z0-9])\d{{1,2}}{_SEP}?{_MONTH}{_SEP}?\d{{2}}(?!\d)(?!{_UNIT})",
-        r"(?<![a-z0-9])(?:dob|d\.\s?o\.\s?b|d o b|date[\s_-]*of[\s_-]*birth|birth[\s_-]*(?:date|day)s?)(?![a-z0-9])",
+        # The same with a two-digit year: 3 Feb, 01 and Feb-03-01 and FEB0301 (but not March 2024).
+        rf"(?<![a-z0-9])\d{{1,2}}(?:st|nd|rd|th)?{_SEP}*(?:of\s+)?{_MONTH}{_SEP}*(?:of\s+)?\d{{2}}(?!\d){_NOT_AN_AMOUNT}",
+        rf"(?<![a-z]){_MONTH}{_SEP}*(?:the\s+)?{_DAY}{_SEP}+(?:of\s+)?\d{{2}}(?!\d){_NOT_AN_AMOUNT}",
+        rf"(?<![a-z]){_MONTH}(?!{_YEAR})\d{{4}}(?!\d){_NOT_AN_AMOUNT}",
+        r"(?<![a-z0-9])(?:dob|d[\s.-]{1,2}o[\s.-]{1,2}b|b-?day|date[\s_-]*of[\s_-]*birth|birth[\s_-]*(?:date|day)s?)(?![a-z0-9])",
         rf"\bborn(?![a-z]).{{0,40}}?(?:(?<![a-z]){_MONTH}|\d{{1,2}}[-/]\d|(?<!\d){_YEAR}(?!\d)|\bnineteen\b|\btwo[\s-]thousand\b)",
         rf"(?<!\d){_YEAR}(?!\d).{{0,40}}\bborn\b",
     )),
@@ -120,6 +135,17 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         rf"[a-z-]{{0,10}}\d{{4}}(?!{_UNIT})",
         rf"(?<!\d)(?<!\d[.,])\d{{5,}}(?!\d)(?!{_UNIT})",
         r"(?<!\d)\d(?:[ -]\d){5,}(?!\d)",
+        r"\bmr\s?#\s?\d",
+        # Digit groups: 1234-5678, 12-345-678. Seven digits, so a range such as 120-130 still goes.
+        # Starts only at the head of a run, which keeps the time linear.
+        rf"(?<!\d)(?<!\d[ -]){_NOT_YEARS}(?=(?:\d[ -]?){{7}})(?=[\d -]*?\d{{3}})"
+        rf"\d+(?:[ -]\d+)+(?!\d)(?!-\d)(?![.,]\d){_NOT_AN_AMOUNT}",
+        # After a record word or a letter prefix, shorter groups too: chart 12-34-56, SYN-123-456.
+        r"(?:\b(?:record|rec|chart|account|acct|hospital|file|case|visit|encounter|claim|accession|specimen|number)"
+        r"[\s:=#.-]{0,5}(?:is\s+)?|\b(?:patient|pt)\s?[:=#]\s?)[a-z-]{0,10}"
+        rf"{_NOT_YEARS}(?:(?=(?:\d[-_.,]?){{5}})|(?=(?:\d[ _.,-]?){{6}}))"
+        rf"\d+(?:[ _.,-]\d+)+(?!\d)(?!-\d){_NOT_AN_AMOUNT}",
+        rf"(?<![a-z0-9])[a-z]{{1,6}}[-_](?=(?:\d[-_]?){{5}})\d+(?:[-_]\d+)+(?!\d){_NOT_AN_AMOUNT}",
         rf"\b{_DIGIT_WORD}(?:[\s,-]+{_DIGIT_WORD}){{4,}}\b",
     )),
     ("address", _any(
@@ -206,9 +232,10 @@ def _id_patterns(value: str) -> list[str]:
 
 def _birthday_patterns(value: str) -> list[str]:
     """Month and day of a listed date of birth, without the year: February 3rd, 3 Feb, february third."""
-    for form in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%B %d, %Y", "%b %d, %Y"):
+    said = " ".join(re.sub(r"(?<=\d)T\d.*", "", value).replace(",", " ").split())
+    for form in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%B %d %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y"):
         try:
-            born: date = datetime.strptime(value.strip(), form).date()
+            born: date = datetime.strptime(said, form).date()
         except ValueError:
             continue
         day = rf"(?:0?{born.day}(?:st|nd|rd|th)?|{_ORDINALS[born.day - 1].replace(' ', '[ -]')})"
