@@ -9,15 +9,19 @@ Known limits. What it cannot see, so the caller must not rely on it for:
 - a third person's name that is neither listed in ``subject.names`` nor introduced by a cue ("my name is",
   "Name:", "Dr. Capitalised"); a listed name misspelled ("Quilon"), joined to an initial ("qmarrowby"), or
   with a digit or look-alike letter swapped in;
-- a birthday said without a four-digit year or a cue ("february third forty eight", "Feb 3"), unless the
-  caller lists the visit's date of birth in ``subject.dates_of_birth`` in a format ``_birthday_patterns``
-  reads. A caller wired to a real frontier must always list it. Even then a bare "2/3" passes;
-- a two-digit year in plain numbers split by spaces ("02 03 01"), "01 Feb 3", a misspelled month;
+- a birthday other than the patient's said without a four-digit year or a cue ("february third forty eight",
+  "Feb 3"), and the patient's own as a bare "2/3". The patient's own is otherwise caught because nothing is
+  sent unless ``subject.dates_of_birth`` lists it in a format ``_birthday_patterns`` reads;
+- a two-digit year in plain numbers split by spaces ("02 03 01"), "01 Feb 3", a misspelled month, or a
+  two-digit year straight before a unit or a decimal ("Feb 3 01 percent");
 - a record number under 5 digits without a label; under 7 digits in groups without a record word
   ("123-456", "12-34-56"); in two-digit groups split by spaces or dots ("12 34 56 78"); split by a dot, a
   slash or several characters ("1234.5678", "chart 1234/5678", "1234 - 5678"); that reads as years
-  ("1990-2005") or as an amount ("1234-5678 mg"); or, straight before a dose, that is short or round
-  ("chart 123-456 2 units", "1230-4560 2 units");
+  ("1990-2005"), as a year and a reading ("2015 987", "2015 980 650") or as an amount ("1234-5678 mg",
+  "123 456 789 mg"); or, straight before a dose, that is
+  two groups with no four-digit one ending in 1-4 or 6-9 ("chart 123-456 2 units", "1235-4565 2 units",
+  "chart 2018 779 2 units"), or three or more that all end in 0 or 5, without a record word
+  ("120 345 780 2 units");
 - unusual phone groupings ("555/014/2233"), and an unknown identifier stored as a number.
 """
 
@@ -180,6 +184,11 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _DIGIT_GROUPS = re.compile(r"(?<!\d)\d+(?:[ -]\d+)+")
+# Three or more groups after a record word or a letter prefix, then another number, such as a dose.
+_LABELLED_GROUPS_THEN_NUMBER = re.compile(
+    rf"(?:{_RECORD_WORD}[a-z-]{{0,10}}|\b(?:patient|pt)\s?[:=#]\s?[a-z-]{{0,10}}|(?<![a-z0-9])[a-z]{{1,6}}[-_])"
+    rf"(\d+(?:[ _.,-]\d+){{2,}}) \d", re.IGNORECASE,
+)
 _OWNS_NEXT_DIGITS = re.compile(rf"(?:(?<![a-z]){_MONTH} ?|\d\.|\b(?:sp)?o)\Z", re.IGNORECASE)
 _AMOUNT_NEXT = re.compile(rf"[.,]\d|{_AMOUNT}", re.IGNORECASE)
 
@@ -216,12 +225,21 @@ def _fold(text: str) -> str:
     return "".join(out)
 
 
+def _is_odd(group: str) -> bool:
+    """Not a year, and not round as doses, ranges and many readings are."""
+    return group[-1] not in "05" and not re.fullmatch(_YEAR, group)
+
+
 def _grouped_record_number(text: str) -> bool:
     """A record number in digit groups with no record word: 1234-5678, 12-345-678, 1234 5678 2 units.
 
     Ranges and lists of readings are digit groups too, so seven digits are needed, and a number that
     belongs to a dose or a duration ("400-600 3 times daily") is set aside before the rest is judged.
+    Three groups or more before a dose may be readings or a record number. Those are refused unless round.
     """
+    for labelled in _LABELLED_GROUPS_THEN_NUMBER.finditer(text):
+        if len(re.findall(r"\d", labelled[1])) >= 6:
+            return True
     for run in _DIGIT_GROUPS.finditer(text):
         # Hyphens bind tighter than spaces: "1234-5678 2-3" is [1234, 5678] then [2, 3].
         chains = [chain.split("-") for chain in run[0].split(" ")]
@@ -232,19 +250,19 @@ def _grouped_record_number(text: str) -> bool:
         before_amount = _AMOUNT_NEXT.match(text, run.end()) is not None
         if before_amount:
             chains.pop()
-        elif len(chains) > 1 and all(re.fullmatch(_YEAR, group) for group in chains[0]) and len(chains[1][0]) <= 3:
-            chains.pop(0)  # "in 2019 140 over 90"
+        if len(chains) > 1 and all(re.fullmatch(_YEAR, group) for group in chains[0]):
+            rest = [group for chain in chains[1:] for group in chain]
+            if len(rest[0]) <= 3 and (len(rest) == 1 or not any(map(_is_odd, rest))):
+                chains.pop(0)  # "in 2019 140 over 90", "in 2019 120 80", but not 2015 987 654.
         groups = [group for chain in chains for group in chain]
         if all(re.fullmatch(_YEAR, group) for group in groups):
             continue
         if before_amount:
-            # Doses and ranges are round numbers. A longer odd number, or three hyphenated groups, is not one.
-            odd = [group for group in groups if group[-1] not in "05" and not re.fullmatch(_YEAR, group)]
-            record_like = any(len(group) >= 4 for group in odd) or (
-                any(len(group) >= 3 for group in odd) and any(len(chain) >= 3 for chain in chains))
+            odd = [group for group in groups if _is_odd(group)]
+            record_like = any(len(group) >= 4 for group in odd) or (len(groups) >= 3 and bool(odd))
         else:
             record_like = any(len(group) >= 3 for group in groups) or any(
-                len(chain) >= 4 and any(group[-1] not in "05" for group in chain) for chain in chains)
+                len(chain) >= 4 and any(map(_is_odd, chain)) for chain in chains)
         if record_like and sum(map(len, groups)) >= 7:
             return True
     return False
@@ -323,6 +341,9 @@ def refusal(outgoing: bytes, subject: VisitDenyList | None, encounter: Encounter
     names = [_name_patterns(name) for name in subject.names if name.strip()]
     if not names or not all(names):
         return "subject_unknown"  # A name we cannot look for is a name we cannot rule out.
+    birthdays = [_birthday_patterns(value) for value in subject.dates_of_birth if value.strip()]
+    if not birthdays or not all(birthdays):
+        return "subject_unknown"  # The same for a birthday: spoken without its year, only this finds it.
     known_name = _whole([pattern for patterns in names for pattern in patterns], _NAME_START, _NAME_END)
     values = (
         *subject.dates_of_birth, *subject.mrns, *subject.phones, *subject.emails, *subject.addresses,
@@ -331,7 +352,7 @@ def refusal(outgoing: bytes, subject: VisitDenyList | None, encounter: Encounter
     )
     known_id = _whole([
         *(pattern for value in values for pattern in _id_patterns(value)),
-        *(pattern for value in subject.dates_of_birth for pattern in _birthday_patterns(value)),
+        *(pattern for patterns in birthdays for pattern in patterns),
     ])
     try:
         payload = json.loads(outgoing.decode("utf-8"), object_pairs_hook=_Object)

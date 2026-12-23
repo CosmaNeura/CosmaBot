@@ -26,7 +26,7 @@ from cosmas_os.application.model_team.pipeline import (
 MED = Candidate("med", "Synthorin 3 units oral daily", (1,), "Synthorin", "three", "oral", "daily")
 DRAFT = Draft(2, (Line(1, "patient", "Synthorin three units"),), (Item("s-01", "med"),))
 RULES = {"synthorin": DoseRule("units", 1, 8)}
-SUBJECT = VisitDenyList(names=("Quillon Marrowby",))
+SUBJECT = VisitDenyList(names=("Quillon Marrowby",), dates_of_birth=("1903-10-29",))
 
 
 def make_seats(candidate=MED, **kwargs):
@@ -319,7 +319,7 @@ def test_identifier_in_a_released_chart_is_held_not_sent():
     assert_refused(*run_frontier(chart=Chart(allergies=("Inventedcillin per Quillon",))), "known_name")
 
 
-@pytest.mark.parametrize("subject", [None, VisitDenyList()])
+@pytest.mark.parametrize("subject", [None, VisitDenyList(), VisitDenyList(names=("Quillon Marrowby",)), VisitDenyList(dates_of_birth=("1903-10-29",))])
 def test_frontier_needs_to_know_whose_visit_it_is(subject):
     assert_refused(*run_frontier(subject=subject), "subject_unknown")
 

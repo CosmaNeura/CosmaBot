@@ -18,7 +18,8 @@ from cosmas_os.log_scrub import scrub_text
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLES = json.loads((ROOT / "clients/extension/test/fixtures/identifier-samples.json").read_text())["samples"]
-NOBODY = VisitDenyList(names=("Zebulon Thackwray",))
+BORN = ("1903-10-29",)
+NOBODY = VisitDenyList(names=("Zebulon Thackwray",), dates_of_birth=BORN)
 KNOWN = {
     "names": "Quillon O'Marrowby", "dates_of_birth": "1901-02-03", "mrns": "SYN-99102", "phones": "555-0142",
     "emails": "quillon@example.invalid", "addresses": "12 Invented Mews", "record_ids": "1234567",
@@ -63,10 +64,11 @@ def check(text, subject=NOBODY, encounter=None):
     "HR 100-110 bpm", "pulse 1100-1200 bpm", "BP 1100 1200 mmHg", "EF 55-60%", "WBC 1200-1500/uL", "seen March2024", "1000-2000.5 mg", "MR 2 views",
     # A range or list of readings, then another number. Held by mistake in review round 4.
     "ibuprofen 400-600 3 times daily", "BP 120-130 2 hours later", "sugars 100-120 3 times a day", "HR 100-110 2 days", "weight 180 190 200 lbs",
-    "sliding scale 150-200 2 units 201-250 4 units", "glucose 105 110 98 120 mg/dL", "glucose 105 112 98 121 mg/dL", "at the visit 130 85 2 weeks ago",
+    "sliding scale 150-200 2 units 201-250 4 units", "sugars 100 120 130 2 units", "at the visit 130 85 2 weeks ago",
     "case 120 80 3 days", "visit 120-130 2 units", "metformin 1000-2000 2 times daily", "taper 100-75-50 2 times daily", "1000-1500 2.5 mg",
     "in 2019 140 over 90", "in 2020 150 was my weight", "in 2019-2020 5 mg", "in 2019 100 200 mg", "2019-2020 140 over 90",
-    "since Feb 3 12.5 mg", "since Feb 3 10-20 mg", "3 Feb 12.5 mg", "99 percent of 2 days", "WBC 12000 120-130", "in 2019 1234-1250 units", "BP 112-121 105 2 hours", "since Feb 3 400-600 daily", "since September 12 400-600 daily", "T 98.6 100-110 today", "SpO2 98 1000 today", "SYN-10-200 mg", "chart 120-130 2 hours",
+    "since Feb 3 12.5 mg", "since Feb 3 10-20 mg", "3 Feb 12.5 mg", "99 percent of 2 days", "WBC 12000 120-130", "in 2019 1234-1250 units", "BP 112-121 2 hours", "in 2019 120 80", "in 2019 118 over 76", "2019-2020 138 over 76", "visit 2 98 72 2 units", "in 2019 140 90 2 units", "in 2019 112 2 units", "since Feb 3 118 76 2 hours", "case 1 2 3 4 days", "visit 100,000 200,000 units",
+    "chart 12-14 2 units", "visit 2019-2020 140 over 90", "since Feb 3 400-600 daily", "since September 12 400-600 daily", "T 98.6 100-110 today", "SpO2 98 1000 today", "SYN-10-200 mg", "chart 120-130 2 hours",
 ])
 def test_clean_clinical_text_still_goes(text):
     assert check(text) is None
@@ -75,6 +77,8 @@ def test_clean_clinical_text_still_goes(text):
 @pytest.mark.parametrize("text", [
     "started 2026-10-01", "heparin 15000 daily", "CPT 99213", "look at pharmacy.com", "I'm Taking Synthorin Daily", "COVID-2019", "Patient Reports nausea", "for 2 decreased sex drive", "taper 10-20-30 mg",
     "epinephrine 1:10000", "1 in 10000", "titrate 500-1000", "metformin 500-1000 2 times daily", "on March 3 98 72 pulse", "sugars 120 130 145", "open 0800-1700", "BP 120-130 80-90 today", "NDC 12345-6789-01", "lot 12345", "Patient Has Diabetes",
+    # Three or more readings before a dose look the same as a record number (owner's choice, 23 Dec 2026).
+    "sugars 112 123 131 2 units", "glucose 105 110 98 120 mg/dL", "BP 112-121 105 2 hours", "in 2019 112 76", "visit 120 80 70 2 units",
 ])
 def test_known_holds_of_clean_text_are_on_record(text):
     """Refused though harmless. The guard holds when it cannot tell."""
@@ -122,6 +126,13 @@ def test_shared_samples_cover_every_shape_kind():
     ("encounter 123-4567", "record_id"), ("pt 1234 5678", "record_id"), ("my number is 1234 5678", "record_id"), ("1234 5678 2 units", "record_id"), ("1234 5678 2.5 units", "record_id"),
     ("1234-5678 3 times daily", "record_id"), ("123-456-789 2 units", "record_id"), ("12-345-678 10 mg", "record_id"), ("on 1230-4561 2 units", "record_id"),
     ("chart 12-34-56 2 units", "record_id"), ("chart 1234 5678 2 units", "record_id"), ("in 2019 1234 5678", "record_id"), ("2012 4567", "record_id"), ("since Feb 3 1234 5678", "record_id"), ("SpO2 1234 5678", "record_id"), ("room 12 345-678", "record_id"), ("SYN123 4567", "record_id"), ("chart 1990-2005-77", "record_id"), ("on 1.234 567-890", "record_id"), ("AB12 345 678", "record_id"), ("since September 12 1234 5678", "record_id"),
+    # Three or more groups straight before a dose; a leading year that is part of the number.
+    ("chart 123 456 789 2 units", "record_id"), ("pt: 123 456 789 2 units", "record_id"), ("my number is 123 456 789 2 units", "record_id"),
+    ("case 123 456 789 2 units", "record_id"), ("pt: 12 34 56 78 2 units", "record_id"), ("number is 12 345 678 2 units", "record_id"),
+    ("SYN-351 673 578 10 mg", "record_id"), ("on 123 456 789 2 units", "record_id"), ("on 12 34 56 78 2 units", "record_id"), ("12 340 671 2 units", "record_id"),
+    ("chart 120 340 560 2 units", "record_id"), ("pt: 120 340 560 2.5 mg", "record_id"), ("SYN-120 340 560 2-3 units", "record_id"), ("syn_120_340_560 2 units", "record_id"),
+    ("chart 120.340.560 2 units", "record_id"), ("chart 12 30 50 2 units", "record_id"), ("chart 12-34-5 2 units", "record_id"), ("chart AB-120 340 560 2 units", "record_id"), ("pt: AB120 340 560 2 units", "record_id"),
+    ("2015 987 654 today", "record_id"), ("on 2024 123 456 he", "record_id"), ("2015 987 654 2 units", "record_id"), ("in 2019 1230 4560", "record_id"),
     ("1234 5678, 2 units", "record_id"), ("on 12-34-56-78", "record_id"), ("01 23 45 67 89", "phone"), ("0033 01 23 45 67 89", "phone"), ("01 23.45 67.89", "phone"),
     ("glucose 105 110, 1234 5678", "record_id"), ("Feb 3 01, 10 mg", "date"),
     ("1234-5678 2-3 units", "record_id"), ("1990-2005-77", "record_id"), ("T 98.6 1234 5678", "record_id"), ("on 1234–5678", "record_id"),
@@ -180,7 +191,7 @@ def test_every_spoken_day_of_a_listed_birthday(day):
     assert check(f"on january {words[day - 1]}", subject) == "known_id"
 
 
-@pytest.mark.parametrize("unit", ["units", "mg", "iu", "/uL", "%", "lbs", "pounds", "bpm"])
+@pytest.mark.parametrize("unit", ["units", "mg", "iu", "/uL", "%", "percent", "lbs", "pounds", "bpm"])
 def test_long_number_passes_only_before_a_unit(unit):
     assert check(f"1200000 {unit}") is None
     assert check("1200000 daily") == "record_id"
@@ -200,7 +211,7 @@ def test_long_number_passes_only_before_a_unit(unit):
 ])
 def test_every_known_value_is_refused_in_the_forms_people_say_it(field, text, kind):
     # Only this field is known, so another field cannot do the work. Without it, only a shape rule could.
-    only = VisitDenyList(**{"names": NOBODY.names, field: (KNOWN[field],)})
+    only = VisitDenyList(**{"names": NOBODY.names, "dates_of_birth": BORN, field: (KNOWN[field],)})
     assert check(text, only) == kind
     assert check(text, NOBODY) not in {"known_name", "known_id"}
 
@@ -208,13 +219,13 @@ def test_every_known_value_is_refused_in_the_forms_people_say_it(field, text, ki
 def test_every_deny_list_field_is_honoured_here_and_in_the_ethics_scan():
     assert {field.name for field in fields(VisitDenyList)} == set(KNOWN)
     for name, value in KNOWN.items():
-        only = VisitDenyList(**{"names": NOBODY.names, name: (value,)})
+        only = VisitDenyList(**{"names": NOBODY.names, "dates_of_birth": BORN, name: (value,)})
         assert check(f"x {value} x", only) in {"known_name", "known_id"}
         assert scan_deny_list(f"x {value} x", only).blocked
 
 
 def test_known_names_match_whole_words_only():
-    subject = VisitDenyList(names=("Rose Ina Lee Sr", "Al IV"))
+    subject = VisitDenyList(names=("Rose Ina Lee Sr", "Al IV"), dates_of_birth=BORN)
     for text in ("rosemary and sclerosed", "in a sleeve", "Bupropion SR and vancomycin IV", "also alone"):
         assert check(text, subject) is None
     for text in ("Rose", "ina", "Lee", "al", "the Lees", "roseina", "InaLee"):
@@ -223,17 +234,17 @@ def test_known_names_match_whole_words_only():
 
 @pytest.mark.parametrize("text", ["delacruz", "de la cruz", "AnneMarie", "annemariedelacruz", "delacruzes", "Anne - Marie", "the Cruzes"])
 def test_compound_names_match_run_together_and_plural(text):
-    assert check(text, VisitDenyList(names=("Anne-Marie De La Cruz",))) == "known_name"
+    assert check(text, VisitDenyList(names=("Anne-Marie De La Cruz",), dates_of_birth=BORN)) == "known_name"
 
 
 @pytest.mark.parametrize("names", [(), ("",), ("  ",), ("X",), ("Jr",), ("Quillon Marrowby", "X"), ("7",)])
 def test_no_usable_name_refuses_even_clean_text(names):
-    assert check("Synthorin three units", VisitDenyList(names=names)) == "subject_unknown"
+    assert check("Synthorin three units", VisitDenyList(names=names, dates_of_birth=BORN)) == "subject_unknown"
 
 
 def test_missing_subject_refuses_and_blank_extra_names_are_ignored():
     assert check("Synthorin three units", None) == "subject_unknown"
-    assert check("Synthorin three units", VisitDenyList(names=("Quillon", ""))) is None
+    assert check("Synthorin three units", VisitDenyList(names=("Quillon", ""), dates_of_birth=(*BORN, ""))) is None
 
 
 @pytest.mark.parametrize("which", ["encounter_id", "patient_id", "visit_id"])
@@ -297,7 +308,8 @@ def test_refusal_kinds_hold_no_payload_text():
 @pytest.mark.parametrize("text", [
     "02 03 01", "february third forty eight", "01 Feb 3", "on Feb 3 he", "on 2/3 he", "on 8812 he", "on 123-456 he", "on 12-34-56 he",
     "chart 1234/5678", "on 1234 - 5678 he", "chart 1990-2005", "1234-5678 mg", "555/014/2233", "Quillon Marrowby said so",
-    "Febuary 3 1901", "on 12 34 56 78 he", "on 12.34.56.78 he", "on 1234.5678 he", "chart 123-456 2 units", "1230-4560 2 units",
+    "Febuary 3 1901", "on 12 34 56 78 he", "on 12.34.56.78 he", "on 1234.5678 he", "chart 123-456 2 units", "1230-4560 2 units", "1235-4565 2 units", "chart 5445 818 2 units",
+    "chart 2018 779 2 units", "120 345 780 2 units", "on 2015 987 he", "2015 980 650 today", "123 456 789 mg", "Feb 3 01 percent", "Feb 3 01.5",
 ])
 def test_known_limits_are_on_record(text):
     """Not caught, as the module docstring says. A rule that starts to catch one must update both lists."""
@@ -307,6 +319,12 @@ def test_known_limits_are_on_record(text):
 @pytest.mark.parametrize("text", ["Quilon said so", "marowby", "qmarrowby", "Quill0n", "on 2/3 he"])
 def test_known_limits_on_listed_values_are_on_record(text):
     assert check(text, SUBJECT) is None
+
+
+@pytest.mark.parametrize("dates", [(), ("",), ("  ",), ("unknown",), ("1948",), ("27/11/1948",), ("1948-02-03", "sometime")])
+def test_no_readable_date_of_birth_refuses_even_clean_text(dates):
+    assert check("Synthorin three units", VisitDenyList(names=NOBODY.names, dates_of_birth=dates)) == "subject_unknown"
+    assert check("Synthorin three units", VisitDenyList(names=NOBODY.names, dates_of_birth=BORN)) is None
 
 
 def test_a_spoken_birthday_needs_the_listed_date_of_birth_or_a_cue():
@@ -323,7 +341,7 @@ def test_a_range_or_reading_before_another_amount_still_goes(reading):
             assert check(f"{lead} {reading} {after}") is None, (lead, reading, after)
 
 
-@pytest.mark.parametrize("number", ["1234 5678", "1234-5678", "123-456-789", "12-345-678", "8812-4467", "9910 2034 11"])
+@pytest.mark.parametrize("number", ["1234 5678", "1234-5678", "123-456-789", "12-345-678", "8812-4467", "9910 2034 11", "123 456 789", "12 345 678", "2015 987 654", "2024-123-456"])
 def test_a_grouped_record_number_is_refused_whatever_follows(number):
     for after in ("", " today", ".", ", 2 units", " 2 units", " 2-3 units", " 2.5 mg", " 3 times daily", " and 10 mg"):
         assert check(f"on {number}{after}") is not None, after

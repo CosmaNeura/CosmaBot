@@ -317,7 +317,7 @@ def run_team(
 ) -> Run:
     """Resolve each item. ``subject`` is this visit's known identifiers; without it nothing goes to the frontier.
 
-    List the visit's date of birth in it: a birthday spoken without a full year is only recognised that way.
+    It must hold the patient's name and date of birth, or every frontier item is held as ``subject_unknown``.
     """
     DraftVersions().store(draft)
     results = tuple(_resolve(draft, item, seats, rules, frontier, subject) for item in draft.items)
