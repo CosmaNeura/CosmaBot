@@ -2,13 +2,13 @@
 
 Wednesday, December 23, 2026. Linux host, Python via `uv`. Synthetic data only. Card `e1-synthetic-run`, John's "C then A" (project chat, 14:21 UTC): run E1 now on the 15 synthetic episodes; convert the November 30 OpenEMR capture afterwards.
 
-**Which code.** Branch `work/e1-synthetic-run` from `main` at `458b156b` (GitHub `main`). The harness fixes in this branch are in commit `7e65b60b`. Every number below was taken from that commit.
+**Which code.** Branch `work/e1-synthetic-run` from `main` at `458b156b` (GitHub `main`). The harness fixes in this branch are in commit `7e65b60b`; the review-fix commit `21986568` changed only tests and docs (`git diff 7e65b60b 21986568 -- src` is empty). The eval and speech numbers are the same at both. Test counts and mutation results are from `21986568` or later.
 
 **Every number here is a harness check, not a model result.** The synthetic backend is a keyword stand-in, and each report says `model_evidence: false`. The scores show that the scorer, the fences, the fake-ticket path and the second app work. They say nothing about MedGemma 2 or Gemma 4. The gap between the two "seats" comes from word lists in `arms.py`.
 
 E1 is a baseline and a bug list, not pass/fail ([template line 735](cosmabot-build-template-v8.md#L735)). The one E1 line with a pass mark, the 16 GB fit check, can only be measured on John's M5.
 
-The last column is filled from John's Mac run. The steps are in the M5 runbook, `docs/cosmabot/m5-gate-runbook.md` on branch `work/m5-gate-runbook` (card `m5-gate-runbook`, not yet on `main`). Each step writes one file into `m5-results.tgz`.
+The last column is filled from John's Mac run. The steps are in the M5 runbook, `docs/cosmabot/m5-gate-runbook.md` on branch `work/m5-gate-runbook` (card `m5-gate-runbook`, not yet on `main`). Each step writes its result files into `m5-results.tgz`.
 
 ## E1 at a glance
 
