@@ -58,11 +58,11 @@ const fill = createFillWorker({
   extensionOrigin: profile.extensionOrigin, extensionId: profile.extensionId,
   allowedPanel: panelSender, tabs: chrome.tabs, storage: chrome.storage.session,
   // One kill stops fill and watch-mode capture in every tab (E0 Finding C).
-  // Every watch message is ingested behind `platform`, so queueing the kill
-  // there keeps arrival order: messages before the kill (an Accept clicked
+  // Every watch message is one reaction on `platform`; the kill is one more,
+  // attached directly to it (not to a derived promise), so it keeps arrival order: messages before the kill (an Accept clicked
   // while the worker was waking included) are handled first, then stopped;
   // messages after it are refused.
-  onKill: () => { void platform.catch(() => {}).then(() => watch.kill()); },
+  onKill: () => { void platform.then(() => watch.kill(), () => watch.kill()); },
   api: async (path, body) => {
     const response = await boxCall(getClerk, fetch, path, body);
     return response.state === 'connected' ? response.result : null;

@@ -541,13 +541,22 @@ test('service worker: a kill landing while the worker wakes also stops an Accept
   let wake;
   const sw = await loadServiceWorker({platform: () => new Promise(resolve => { wake = resolve; })});
   const panel = {id: profile.extensionId, url: `${profile.extensionOrigin}/panel.html`};
+  const nextTask = () => new Promise(resolve => setImmediate(resolve));
+  // Each message arrives in its own task, as in Chrome, all while the worker wakes.
   const accepted = sw.message({watch: true, t: 'watch-control', action: 'accept'}, sender(1));
-  const killed = await sw.message({type: 'synthetic-fill', action: 'kill'}, panel);
-  assert.equal(killed.state, 'killed');
+  await nextTask();
+  const killed = sw.message({type: 'synthetic-fill', action: 'kill'}, panel);
+  await nextTask();
+  const afterKill = sw.message({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender(1));
+  await nextTask();
   wake({os: 'linux'});
+  assert.equal((await killed).state, 'killed');
   await accepted;
-  await new Promise(resolve => setImmediate(resolve));
-  const late = await sw.message({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender(1));
+  // Sent after the kill, so refused even though the worker was still waking.
+  const sentAfterKill = await afterKill;
+  assert.equal(sentAfterKill.ignored, true);
+  assert.equal(sentAfterKill.killed, true);
+  const late = await sw.message({watch: true, t: 'act', a: {type: 'click', ts: 2}}, sender(1));
   assert.equal(late.ignored, true);
   assert.equal(late.killed, true);
   // A consent given after the kill still records.
