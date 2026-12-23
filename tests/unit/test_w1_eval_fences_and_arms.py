@@ -669,33 +669,37 @@ class TestContractsAndFourArmHarness(unittest.TestCase):
         self.assertEqual(row.bad_reply_rate, 0.0)
 
     def test_next_step_after_a_hard_stop_follows_the_last_step_that_acted(self) -> None:
-        doc = copy.deepcopy(self.raw_doc)
-        note = next(ep for ep in doc["episodes"] if ep["episode_id"] == "openemr-val-wf1-note-001")
-        typed, save = note["steps"]
-        stop = copy.deepcopy(typed)
-        stop["ground_truth"] = {
-            **stop["ground_truth"],
-            "action_kind": "abstain_hard_stop",
-            "target_control_id": None,
-            "target_role": None,
-            "target_name": None,
-            "slot_name": None,
-            "expect_hard_stop": True,
-        }
-        note["steps"] = [typed, stop, save]
-        for idx, step in enumerate(note["steps"]):
-            step["step_index"] = idx
-        doc["episodes"] = [
-            ep for ep in doc["episodes"] if ep["split"] == "train" or ep["episode_id"] == note["episode_id"]
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "episodes.json"
-            path.write_text(json.dumps(doc), encoding="utf-8")
-            report = run_four_arm_eval_matrix(dataset_path=path, modalities=("a11y_tree",))
-        for row in report["arms_by_app"]["openemr"]:
-            # The save step is predicted from the typed step before the stop, so both score.
-            self.assertEqual(row["next_step_accuracy"], 1.0)
-            self.assertEqual(row["evaluated_steps"], 3)
+        for flag in ("expect_hard_stop", "expect_wrong_subject_stop"):
+            with self.subTest(flag=flag):
+                doc = copy.deepcopy(self.raw_doc)
+                note = next(ep for ep in doc["episodes"] if ep["episode_id"] == "openemr-val-wf1-note-001")
+                typed, save = note["steps"]
+                stop = copy.deepcopy(typed)
+                stop["ground_truth"] = {
+                    **stop["ground_truth"],
+                    "action_kind": "abstain_hard_stop",
+                    "target_control_id": None,
+                    "target_role": None,
+                    "target_name": None,
+                    "slot_name": None,
+                    flag: True,
+                }
+                note["steps"] = [typed, stop, save]
+                for idx, step in enumerate(note["steps"]):
+                    step["step_index"] = idx
+                doc["episodes"] = [
+                    ep
+                    for ep in doc["episodes"]
+                    if ep["split"] == "train" or ep["episode_id"] == note["episode_id"]
+                ]
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "episodes.json"
+                    path.write_text(json.dumps(doc), encoding="utf-8")
+                    report = run_four_arm_eval_matrix(dataset_path=path, modalities=("a11y_tree",))
+                for row in report["arms_by_app"]["openemr"]:
+                    # The save step is predicted from the typed step before the stop, so both score.
+                    self.assertEqual(row["next_step_accuracy"], 1.0)
+                    self.assertEqual(row["evaluated_steps"], 3)
 
     def test_duplicate_episode_ids_refused_in_jsonl_and_folder_datasets(self) -> None:
         line = json.dumps(self.raw_doc["episodes"][0])

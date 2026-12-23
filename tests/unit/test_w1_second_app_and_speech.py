@@ -165,7 +165,6 @@ class TestUnseenSecondAppServer(unittest.TestCase):
         self.assertEqual(record["medication_strength"], "Atorvastatin 20 mg tablet")
         self.assertNotIn("SYNTH-PIN-9900", json.dumps(record))
 
-
     def test_a_bad_body_length_is_refused_and_the_server_keeps_answering(self) -> None:
         body = b"submit_action=save_draft&clinical_summary=Invented+follow-up"
         with SecondAppHttpServer(host="127.0.0.1", port=0) as srv:

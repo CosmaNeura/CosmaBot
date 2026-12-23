@@ -92,7 +92,7 @@ The speech numbers are a check of the scorer on 87 invented words. `peak_memory_
 
 Fixed in this branch (commit `7e65b60b`, inside `src/cosmas_os/eval_harness/`):
 
-1. **A live run asked the model three times per step.** The overall row and each app's row were separate runs. On the Mac that tripled run time and fake-ticket traffic, and with a real model the three slices could disagree. Now each arm asks once and every slice is scored from those replies. Stand-in scores are unchanged; acknowledgments drop from 24 to 12.
+1. **A live run asked the model twice per step.** The overall row and each app's row were separate runs, so every step was asked once for the overall row and once for its app's row. On the Mac that doubled run time and fake-ticket traffic, and with a real model the overall row could disagree with the app rows. Now each arm asks once and every slice is scored from those replies. Stand-in scores are unchanged; acknowledgments drop from 24 to 12.
 2. **An empty slice reported 0 ms latency.** 0 ms reads as inside E2's 3-second limit. It now reports `null`, like every other unmeasured rate.
 3. **A non-numeric `Content-Length` crashed App #2's POST handler.** It now answers 400 `bad_body_length`, and the server keeps serving.
 
@@ -119,7 +119,7 @@ All from `/home/bashboard/projects/CosmaBot-e1-synthetic-run`, synthetic data, n
 | `uv run python -m cosmas_os.eval_harness run-speech` | exit 0; section 4 |
 | `serve-second-app` on `127.0.0.1:8765` plus `curl` | section 2 |
 | `uv run ruff check src tests`; `uv run pyright src` | clean; 0 errors |
-| `uv run pytest tests/unit/test_w1_eval_fences_and_arms.py tests/unit/test_w1_eval_prompt_contract.py tests/unit/test_w1_second_app_and_speech.py` | 45 passed, 400 subtests |
+| `uv run pytest tests/unit/test_w1_eval_fences_and_arms.py tests/unit/test_w1_eval_prompt_contract.py tests/unit/test_w1_second_app_and_speech.py` | 45 passed, 402 subtests |
 | Runbook branch `tests/unit/test_m5_gate_scripts.py` against this branch's harness | 76 passed |
 | Backend suites through `scripts/check-backend-local.py` | see the card's chat for the final results |
 
@@ -132,9 +132,10 @@ All in files that `python-tests-migrate` already collects (the `backend-*` shard
 | M1 Score each app's row with a fresh run again | `test_each_step_is_asked_once_per_arm_and_every_slice_reads_that_reply` |
 | M2 Empty slice reports `latency_p50_ms` 0.0 | `test_unmeasured_slices_report_none_and_synthetic_scores_are_not_model_evidence` |
 | M3 Empty slice reports `latency_p95_ms` 0.0 | the same |
-| M4 A slice is scored from every app's replies | 6 tests, including both above |
+| M4 A slice is scored from every app's replies | 6 failures, including both tests above |
 | M5 A slice counts every app's fake tickets | `test_each_step_is_asked_once_per_arm_and_every_slice_reads_that_reply` |
 | M6 A slice counts every app's episodes | the same, and one other |
-| M7 The recipe predictor takes a hard-stop step as the previous step | `test_next_step_after_a_hard_stop_follows_the_last_step_that_acted` |
+| M7 The recipe predictor takes a hard-stop step as the previous step | `test_next_step_after_a_hard_stop_follows_the_last_step_that_acted` (hard-stop subtest) |
+| M7b The recipe predictor takes a wrong-subject stop as the previous step | the same test (wrong-subject subtest) |
 | M8 `score_arm` for one app asks the model about every app's steps | `test_each_step_is_asked_once_per_arm_and_every_slice_reads_that_reply` |
 | M9 A non-numeric `Content-Length` raises again | `test_a_bad_body_length_is_refused_and_the_server_keeps_answering` |
