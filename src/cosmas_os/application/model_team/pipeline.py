@@ -315,7 +315,10 @@ def run_team(
     draft: Draft, *, seats: Seats, rules: Mapping[str, DoseRule], frontier: Frontier | None = None,
     subject: VisitDenyList | None = None,
 ) -> Run:
-    """Resolve each item. ``subject`` is this visit's known identifiers; without it nothing goes to the frontier."""
+    """Resolve each item. ``subject`` is this visit's known identifiers; without it nothing goes to the frontier.
+
+    List the visit's date of birth in it: a birthday spoken without a full year is only recognised that way.
+    """
     DraftVersions().store(draft)
     results = tuple(_resolve(draft, item, seats, rules, frontier, subject) for item in draft.items)
     discussed = {drug for result in results for drug in result.mentioned_drugs}

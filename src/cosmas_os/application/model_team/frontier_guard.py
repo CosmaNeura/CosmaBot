@@ -7,14 +7,17 @@ When unsure it refuses, so some clean text is held (any full date, a bare count 
 
 Known limits. What it cannot see, so the caller must not rely on it for:
 - a third person's name that is neither listed in ``subject.names`` nor introduced by a cue ("my name is",
-  "Name:", "Dr. Capitalised"), a digit or look-alike letter swapped into a name;
-- a short date: a two-digit year in plain numbers split by spaces ("02 03 01") or said in words ("february
-  third forty eight"), a year-first two-digit year with a one-digit day ("01 Feb 3"), a birthday without its
-  year or a cue when the visit's date of birth is not listed or is stored in an unread format, and a listed
-  birthday as bare numbers ("2/3");
-- a record number under 5 digits without a label, under 7 digits in groups without a record word
-  ("123-456", "12-34-56"), in groups split by a slash or by several characters ("chart 1234/5678",
-  "1234 - 5678"), or that reads as years ("1990-2005") or as an amount ("1234-5678 mg");
+  "Name:", "Dr. Capitalised"); a listed name misspelled ("Quilon"), joined to an initial ("qmarrowby"), or
+  with a digit or look-alike letter swapped in;
+- a birthday said without a four-digit year or a cue ("february third forty eight", "Feb 3"), unless the
+  caller lists the visit's date of birth in ``subject.dates_of_birth`` in a format ``_birthday_patterns``
+  reads. A caller wired to a real frontier must always list it. Even then a bare "2/3" passes;
+- a two-digit year in plain numbers split by spaces ("02 03 01"), "01 Feb 3", a misspelled month;
+- a record number under 5 digits without a label; under 7 digits in groups without a record word
+  ("123-456", "12-34-56"); in two-digit groups split by spaces or dots ("12 34 56 78"); split by a dot, a
+  slash or several characters ("1234.5678", "chart 1234/5678", "1234 - 5678"); that reads as years
+  ("1990-2005") or as an amount ("1234-5678 mg"); or, straight before a dose, that is short or round
+  ("chart 123-456 2 units", "1230-4560 2 units");
 - unusual phone groupings ("555/014/2233"), and an unknown identifier stored as a number.
 """
 
@@ -42,7 +45,7 @@ _LINE_NUMBER_PATHS = frozenset({("cited_lines", "*", "line_id"), ("draft_item", 
 # Words that make a preceding number an amount. Closed list.
 UNITS = (
     "units?", "iu", "u", "mg", "mcg", "ug", "\u03bcg", "g", "kg", "ml", "l", "cc", "meq", "mmol",
-    "cal", "kcal", "calories?", "cells", "copies", "cfu", "mm", "steps", "lbs?", "pounds?", "bpm", "mmhg",
+    "cal", "kcal", "calories?", "cells", "copies", "cfu", "mm", "steps", "lbs?", "pounds?", "bpm", "mmhg", "percent",
 )
 _UNIT = rf"\s*(?:/|%|(?:{'|'.join(UNITS)})(?![a-z]))"
 _AMOUNT_WORD = (
@@ -50,7 +53,9 @@ _AMOUNT_WORD = (
     r"minutes?|min|hours?|hrs?|days?|weeks?|months?|years?)\b"
 )
 _NOT_A_HOUSE_NUMBER = rf"(?!{_AMOUNT_WORD})"
-_NOT_AN_AMOUNT = rf"(?!{_UNIT})(?!\s*{_AMOUNT_WORD})"
+_AMOUNT = rf"(?:{_UNIT}|\s*{_AMOUNT_WORD})"
+# Not a dose or duration, nor the start of one: "10 mg", "12.5 mg", "10-20 mg", "10-20 3 times".
+_NOT_AN_AMOUNT = rf"(?!\.\d)(?!(?:-\d+(?:[ -]\d+)*(?:\.\d+)?)?{_AMOUNT})"
 
 # A laboratory count, whose result needs no unit to be recognised as one.
 _COUNT_RESULT = re.compile(
@@ -74,7 +79,11 @@ _DAY_WORD = (
 _DAY = rf"(?:\d{{1,2}}(?:st|nd|rd|th)?|(?:{_DAY_WORD}))"
 _YEAR_SAID = rf"(?:{_YEAR}|'\d{{2}}|nineteen|twenty|two[\s-]thousand)(?!\d)"
 # Several years in a row are a span of time: 1990-2005.
-_NOT_YEARS = rf"(?!{_YEAR}(?:[ -]{_YEAR})+(?![ -]?\d))"
+_NOT_YEARS = rf"(?!{_YEAR}(?:[ -]{_YEAR})+(?!\d))"
+_RECORD_WORD = (
+    r"\b(?:record|rec|chart|account|acct|hospital|file|case|visit|encounter|claim|accession|specimen|number)"
+    r"[\s:=#.-]{0,5}(?:is\s+)?"
+)
 _DOMAIN_END = r"(?:com|org|net|edu|gov|io|co|us|uk|health|invalid|example)"
 _DIGIT_WORD = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
 
@@ -120,6 +129,7 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?<!\d)(?:\+?1[\s.-]*)?\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}(?!\d)",
         r"\+\d[\d\s().-]{6,}\d",
         rf"(?<![\d.,/-])[2-9]\d{{2}}[-. ]\d{{4}}(?!\d)(?!{_UNIT})",
+        r"(?<!\d)0\d(?:[ .]\d{2}){4}(?!\d)",
     )),
     ("record_id", _any(
         r"(?<![a-z0-9])(?:mrn|m\.\s?r\.\s?n|m r n)(?![a-z])",
@@ -135,18 +145,16 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         rf"[a-z-]{{0,10}}\d{{4}}(?!{_UNIT})",
         rf"(?<!\d)(?<!\d[.,])\d{{5,}}(?!\d)(?!{_UNIT})",
         r"(?<!\d)\d(?:[ -]\d){5,}(?!\d)",
-        r"\bmr\s?#\s?\d",
-        # Digit groups: 1234-5678, 12-345-678. Seven digits, so a range such as 120-130 still goes.
-        # Starts only at the head of a run, which keeps the time linear.
-        rf"(?<!\d)(?<!\d[ -]){_NOT_YEARS}(?=(?:\d[ -]?){{7}})(?=[\d -]*?\d{{3}})"
-        rf"\d+(?:[ -]\d+)+(?!\d)(?!-\d)(?![.,]\d){_NOT_AN_AMOUNT}",
-        # After a record word or a letter prefix, shorter groups too: chart 12-34-56, SYN-123-456.
-        r"(?:\b(?:record|rec|chart|account|acct|hospital|file|case|visit|encounter|claim|accession|specimen|number)"
-        r"[\s:=#.-]{0,5}(?:is\s+)?|\b(?:patient|pt)\s?[:=#]\s?)[a-z-]{0,10}"
-        rf"{_NOT_YEARS}(?:(?=(?:\d[-_.,]?){{5}})|(?=(?:\d[ _.,-]?){{6}}))"
-        rf"\d+(?:[ _.,-]\d+)+(?!\d)(?!-\d){_NOT_AN_AMOUNT}",
-        rf"(?<![a-z0-9])[a-z]{{1,6}}[-_](?=(?:\d[-_]?){{5}})\d+(?:[-_]\d+)+(?!\d){_NOT_AN_AMOUNT}",
         rf"\b{_DIGIT_WORD}(?:[\s,-]+{_DIGIT_WORD}){{4,}}\b",
+        r"\bmr\s?#\s?\d",
+        # Digit groups after a record word or a letter prefix: chart 12-34-56, SYN-123-456. Without either,
+        # see _grouped_record_number. ``(?>`` keeps a run whole, so its last group cannot be dropped to match.
+        rf"(?:{_RECORD_WORD}|\b(?:patient|pt)\s?[:=#]\s?)[a-z-]{{0,10}}"
+        rf"{_NOT_YEARS}(?:(?=(?:\d[-_.,]?){{5}})|(?=(?:\d[ _.,-]?){{6}}))"
+        rf"(?>\d+(?:[ _.,-]\d+)+){_NOT_AN_AMOUNT}",
+        # The same straight before a dose: chart 12-34-56 2 units. Two groups could be a range.
+        rf"{_RECORD_WORD}[a-z-]{{0,10}}(?>\d+(?:-\d+){{2,}}) \d",
+        rf"(?<![a-z0-9])[a-z]{{1,6}}[-_](?=(?:\d[-_]?){{5}})(?>\d+(?:[-_]\d+)+){_NOT_AN_AMOUNT}",
     )),
     ("address", _any(
         rf"(?<!\d)\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}(?:[\w.'-]+\s+){{1,5}}"
@@ -170,6 +178,10 @@ _SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         flags=0,
     )),
 )
+
+_DIGIT_GROUPS = re.compile(r"(?<!\d)\d+(?:[ -]\d+)+")
+_OWNS_NEXT_DIGITS = re.compile(rf"(?:(?<![a-z]){_MONTH} ?|\d\.|\b(?:sp)?o)\Z", re.IGNORECASE)
+_AMOUNT_NEXT = re.compile(rf"[.,]\d|{_AMOUNT}", re.IGNORECASE)
 
 # Suffixes and titles that are also clinical words (SR, IV, MD).
 _NOT_NAME_PARTS = frozenset({"jr", "sr", "ii", "iii", "iv", "mr", "mrs", "ms", "mx", "miss", "dr", "md"})
@@ -202,6 +214,40 @@ def _fold(text: str) -> str:
             char = " "
         out.append(char)
     return "".join(out)
+
+
+def _grouped_record_number(text: str) -> bool:
+    """A record number in digit groups with no record word: 1234-5678, 12-345-678, 1234 5678 2 units.
+
+    Ranges and lists of readings are digit groups too, so seven digits are needed, and a number that
+    belongs to a dose or a duration ("400-600 3 times daily") is set aside before the rest is judged.
+    """
+    for run in _DIGIT_GROUPS.finditer(text):
+        # Hyphens bind tighter than spaces: "1234-5678 2-3" is [1234, 5678] then [2, 3].
+        chains = [chain.split("-") for chain in run[0].split(" ")]
+        if len(chains[0]) == 1 and len(chains[0][0]) <= 2 and _OWNS_NEXT_DIGITS.search(
+            text[max(0, run.start() - 12):run.start()]
+        ):
+            chains.pop(0)  # The 3 of "Feb 3 400-600", the 6 of "98.6 100-110", the 2 of "SpO2 98".
+        before_amount = _AMOUNT_NEXT.match(text, run.end()) is not None
+        if before_amount:
+            chains.pop()
+        elif len(chains) > 1 and all(re.fullmatch(_YEAR, group) for group in chains[0]) and len(chains[1][0]) <= 3:
+            chains.pop(0)  # "in 2019 140 over 90"
+        groups = [group for chain in chains for group in chain]
+        if all(re.fullmatch(_YEAR, group) for group in groups):
+            continue
+        if before_amount:
+            # Doses and ranges are round numbers. A longer odd number, or three hyphenated groups, is not one.
+            odd = [group for group in groups if group[-1] not in "05" and not re.fullmatch(_YEAR, group)]
+            record_like = any(len(group) >= 4 for group in odd) or (
+                any(len(group) >= 3 for group in odd) and any(len(chain) >= 3 for chain in chains))
+        else:
+            record_like = any(len(group) >= 3 for group in groups) or any(
+                len(chain) >= 4 and any(group[-1] not in "05" for group in chain) for chain in chains)
+        if record_like and sum(map(len, groups)) >= 7:
+            return True
+    return False
 
 
 def _name_patterns(name: str) -> list[str]:
@@ -304,4 +350,6 @@ def refusal(outgoing: bytes, subject: VisitDenyList | None, encounter: Encounter
             for kind, shape in _SHAPES:
                 if shape.search(unexplained):
                     return kind
+            if _grouped_record_number(unexplained):
+                return "record_id"
     return None
