@@ -122,7 +122,7 @@ test('panel: after a kill the kill button stays usable so it can stop a recordin
   await refresh();
   controls.kill.handlers.click({isTrusted: true});
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(status.textContent, 'Fill and watch recording stopped for this extension session.');
+  assert.equal(status.textContent, 'Fill stopped for this extension session. Watch recording paused; recording again needs a new consent.');
   assert.equal(controls.pause.disabled, true);
   assert.equal(controls.takeover.disabled, true);
   assert.equal(controls.kill.disabled, false);
@@ -157,6 +157,11 @@ test('kill pauses recording in every tab at once and broadcasts the kill to each
   // A tab that never consented is left alone: still waiting for consent.
   assert.equal(h.bucket(4).session.state, STATES.NEEDS_CONSENT);
   assert.equal(h.bucket(4).killed, undefined);
+
+  // A repeated kill is a no-op: no second broadcast.
+  h.sent.length = 0;
+  h.worker.kill();
+  assert.deepEqual(h.sent, []);
 });
 
 test('capture messages arriving after the kill are not stored; captured data stays as a pause leaves it', () => {
@@ -187,6 +192,7 @@ test('a killed session refuses resume and accept; Stop then a fresh consent reco
   h.worker.kill();
 
   assert.deepEqual(h.control(1, 'resume'), {state: STATES.PAUSED, capturing: false, killed: true, storage: 'memory'});
+  assert.deepEqual(h.sent.at(-1), [1, {watch: true, t: 'watch-state', state: STATES.PAUSED, killed: true}]);
   assert.deepEqual(h.control(1, 'accept'), {state: STATES.PAUSED, capturing: false, killed: true, storage: 'memory'});
   assert.deepEqual(h.send(1, {t: 'watch-hello'}), {state: STATES.PAUSED, capturing: false, killed: true, storage: 'memory'});
   assert.equal(h.send(1, {t: 'act', a: {type: 'click', ts: 2}}).ignored, true);
@@ -471,7 +477,7 @@ test('content: a capture refused because of the kill shows the killed banner, no
 
 // ---- The real service worker wiring ----
 
-async function loadServiceWorker() {
+async function loadServiceWorker({platform = async () => ({os: 'linux'})} = {}) {
   const bundle = await build({
     absWorkingDir: new URL('..', import.meta.url).pathname,
     entryPoints: ['src/worker.mjs'], bundle: true, format: 'esm', write: false, platform: 'node',
@@ -487,7 +493,7 @@ async function loadServiceWorker() {
   const session = {};
   const previous = globalThis.chrome;
   globalThis.chrome = {
-    runtime: {id: profile.extensionId, getPlatformInfo: async () => ({os: 'linux'}),
+    runtime: {id: profile.extensionId, getPlatformInfo: platform,
       onConnect: event('connect'), onMessage: event('message')},
     tabs: {onRemoved: event('removed'), onReplaced: event('replaced'), onUpdated: event('updated'),
       sendMessage: async (tabId, message) => { sent.push([tabId, message]); }},
@@ -529,4 +535,22 @@ test('service worker: the panel kill message stops watch recording in every tab'
     const resumed = await sw.message({watch: true, t: 'watch-control', action: 'resume'}, sender(tab));
     assert.equal(resumed.state, STATES.PAUSED);
   }
+});
+
+test('service worker: a kill landing while the worker wakes also stops an Accept clicked just before it', async () => {
+  let wake;
+  const sw = await loadServiceWorker({platform: () => new Promise(resolve => { wake = resolve; })});
+  const panel = {id: profile.extensionId, url: `${profile.extensionOrigin}/panel.html`};
+  const accepted = sw.message({watch: true, t: 'watch-control', action: 'accept'}, sender(1));
+  const killed = await sw.message({type: 'synthetic-fill', action: 'kill'}, panel);
+  assert.equal(killed.state, 'killed');
+  wake({os: 'linux'});
+  await accepted;
+  await new Promise(resolve => setImmediate(resolve));
+  const late = await sw.message({watch: true, t: 'act', a: {type: 'click', ts: 1}}, sender(1));
+  assert.equal(late.ignored, true);
+  assert.equal(late.killed, true);
+  // A consent given after the kill still records.
+  const fresh = await sw.message({watch: true, t: 'watch-control', action: 'accept'}, sender(2));
+  assert.equal(fresh.state, STATES.RECORDING);
 });

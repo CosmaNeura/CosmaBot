@@ -7,7 +7,7 @@ const messages = {
   unknown: 'Fill interrupted. Review the fixture before continuing.',
   paused: 'Fill paused.',
   manual: 'You have control of the fixture.',
-  killed: 'Fill and watch recording stopped for this extension session.',
+  killed: 'Fill stopped for this extension session. Watch recording paused; recording again needs a new consent.',
   rejected: 'Fill rejected.',
   refused: 'Fill unavailable. Refresh the proposal and check the fixture.'
 };

@@ -128,7 +128,7 @@ export function createWatchWorker({
    */
   function kill() {
     for (const bucket of [...buckets.values()]) {
-      if (bucket.stopping) continue;
+      if (bucket.stopping || bucket.killed) continue;
       const {state} = bucket.session;
       if (state === STATES.RECORDING || state === STATES.PAUSED) {
         bucket.session.pause();
