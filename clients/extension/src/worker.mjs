@@ -57,6 +57,8 @@ async function readFixture() {
 const fill = createFillWorker({
   extensionOrigin: profile.extensionOrigin, extensionId: profile.extensionId,
   allowedPanel: panelSender, tabs: chrome.tabs, storage: chrome.storage.session,
+  // One kill stops fill and watch-mode capture in every tab (E0 Finding C).
+  onKill: () => watch.kill(),
   api: async (path, body) => {
     const response = await boxCall(getClerk, fetch, path, body);
     return response.state === 'connected' ? response.result : null;

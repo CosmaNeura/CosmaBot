@@ -3,7 +3,12 @@ import {FIXTURE_PATH} from '../executor/fill.mjs';
 const path = '/workspace/synthetic-fill';
 const pendingKey = 'syntheticFillPending';
 
-export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api, rpcTimeout = 3500}) {
+/**
+ * onKill runs synchronously inside the panel's kill, before any await, so the
+ * same click also stops watch-mode capture (E0 Finding C).
+ */
+export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api, rpcTimeout = 3500,
+  onKill = null}) {
   const fixtureURL = extensionOrigin + FIXTURE_PATH;
   let fixture = null;
   let tabId;
@@ -68,7 +73,11 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       draft = null;
       state = 'killed';
       try {
-        fixture?.postMessage({command: 'kill'});
+        try {
+          onKill?.();
+        } finally {
+          fixture?.postMessage({command: 'kill'});
+        }
       } finally {
         await storage.set({syntheticFillKilled: true});
       }
