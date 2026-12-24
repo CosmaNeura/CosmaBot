@@ -79,13 +79,21 @@ export function computePatientGuardToken(doc) {
   if (!banner.pid || (!banner.name && !banner.dob)) {
     return {ok: false, reason: 'banner-incomplete'};
   }
+  return {ok: true, token: patientGuardTokenFor(banner)};
+}
+
+/**
+ * The patient-guard token for banner values. The one place its material is built, so the chart read
+ * and the chart-field subject can be compared.
+ * @param {{name?: string|null, dob?: string|null, pid?: string|null}} values
+ */
+export function patientGuardTokenFor({name, dob, pid}) {
   const material = [
-    normalizeLabel(banner.name || ''),
-    normalizeLabel(banner.dob || ''),
-    String(banner.pid || ''),
+    normalizeLabel(name || ''),
+    normalizeLabel(dob || ''),
+    String(pid || ''),
   ].join('|');
-  const token = sha256Short(material, 32);
-  return {ok: true, token};
+  return sha256Short(material, 32);
 }
 
 function findBanner(doc) {

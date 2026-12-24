@@ -5,7 +5,8 @@
  * The only way to outgoing bytes is review → approve → release:
  * 1. `prepareChartFieldReview` builds the fixed field list from a chart read, checks every cell for
  *    identifiers (identifiers.mjs) and holds any item with a hit, with a reason the panel shows.
- *    The kept items and the held counts are written as canonical bytes, and hashed.
+ *    The subject must give the chart read's patient-guard token. The kept items and the held counts
+ *    are written as canonical bytes, and hashed.
  * 2. `approveChartFieldReview` takes what the panel showed, rebuilds its bytes and refuses any difference.
  * 3. `releaseApprovedChartPayload` reads the chart again and releases only when the same patient, the same
  *    subject and byte-identical content give the approved hash. An approval is used once, released or not.
@@ -17,6 +18,7 @@
 
 import {sha256Hex} from './sha256.mjs';
 import {identifierRefusal, refusalReason, subjectMatcher} from './identifiers.mjs';
+import {patientGuardTokenFor} from './patient-guard.mjs';
 
 const SECTIONS = Object.freeze(['meds', 'allergies', 'problems', 'vitals']);
 const FIELDS = Object.freeze({
@@ -44,20 +46,24 @@ const usedApprovals = new WeakSet();
  */
 function candidateFields(snapshot, quotedVitalKinds) {
   const quoted = new Set((quotedVitalKinds || []).map((kind) => String(kind).toLowerCase()));
-  const items = (section) => (snapshot?.[section]?.state === 'found' ? (snapshot[section].items || []) : []);
+  // Each entry keeps its row in the chart, so a held item points at the row the clinician sees.
+  const items = (section) => (snapshot?.[section]?.state === 'found' ? (snapshot[section].items || []) : [])
+    .map((item, row) => ({item, row}));
+  const keep = (section, list) => list.map(({item, row}) => ({row, fields: pick(section, item)}));
   const pick = (section, item) => Object.fromEntries(
     // null stays null (Python skips None too); any other non-string is kept as it is and held unreadable.
     FIELDS[section].map((field) => [field, item?.[field] == null ? null : item[field]]),
   );
   return {
     // Decision 22 A: only meds with a non-empty dose may leave the laptop.
-    meds: items('meds').filter((med) => hasNonEmptyDose(med?.dose))
-      .map((med) => ({...pick('meds', med), dose: typeof med.dose === 'string' ? med.dose.trim() : med.dose})),
-    allergies: items('allergies').map((item) => pick('allergies', item)),
-    problems: items('problems').map((item) => pick('problems', item)),
-    vitals: quoted.size === 0 ? [] : items('vitals')
-      .filter((vital) => quoted.has(String(vital?.kind).toLowerCase()))
-      .map((item) => pick('vitals', item)),
+    meds: keep('meds', items('meds').filter(({item}) => hasNonEmptyDose(item?.dose)))
+      .map(({row, fields}) => ({row, fields: {
+        ...fields, dose: typeof fields.dose === 'string' ? fields.dose.trim() : fields.dose,
+      }})),
+    allergies: keep('allergies', items('allergies')),
+    problems: keep('problems', items('problems')),
+    vitals: quoted.size === 0 ? [] : keep('vitals', items('vitals')
+      .filter(({item}) => quoted.has(String(item?.kind).toLowerCase()))),
   };
 }
 
@@ -138,6 +144,11 @@ function deepFreeze(value) {
   return value;
 }
 
+function subjectToken(subject) {
+  const first = (name) => (Array.isArray(subject?.[name]) && typeof subject[name][0] === 'string' ? subject[name][0] : '');
+  return patientGuardTokenFor({name: first('names'), dob: first('datesOfBirth'), pid: first('recordIds')});
+}
+
 function subjectFingerprint(subject) {
   const field = (name) => (Array.isArray(subject?.[name]) ? subject[name].map(String) : []);
   const keys = ['names', 'datesOfBirth', 'mrns', 'phones', 'emails', 'addresses', 'recordIds', 'facilityNames'];
@@ -169,16 +180,18 @@ export function prepareChartFieldReview(chartRead, options = {}) {
   }
   const matcher = subjectMatcher(options.subject);
   if (!matcher.ok) return {ok: false, reason: matcher.kind};
+  // The subject must be the patient on screen: its banner values give the chart read's guard token.
+  if (subjectToken(options.subject) !== chartRead.patientGuardToken) return {ok: false, reason: 'subject-mismatch'};
   const candidates = candidateFields(chartRead.snapshot, options.quotedVitalKinds);
   const document = {held: {}};
   const held = [];
   for (const section of SECTIONS) {
     document[section] = [];
-    candidates[section].forEach((item, index) => {
-      const hit = heldCell(section, item, matcher);
-      if (hit) held.push({section, index, field: hit.field, kind: hit.kind, reason: refusalReason(hit.kind)});
-      else document[section].push(item);
-    });
+    for (const {row, fields} of candidates[section]) {
+      const hit = heldCell(section, fields, matcher);
+      if (hit) held.push({section, index: row, field: hit.field, kind: hit.kind, reason: refusalReason(hit.kind)});
+      else document[section].push(fields);
+    }
     document.held[section] = held.filter((entry) => entry.section === section).length;
   }
   const bytes = canonicalChartFieldBytes(document);

@@ -12,14 +12,19 @@ checked for identifiers first. There is still no sender: nothing here makes a ne
    it with its section, index, field, kind and a plain reason ("Held: it looks like a phone number.").
    Nothing is rewritten. The bytes end with `"held":{"meds":n,…}`, so a receiver can see that a list
    is incomplete, and the hash covers those counts. `subject` comes from
-   `chartSubjectFromBanner(readPatientBanner(doc))`. It is used for the one check and never stored.
+   `chartSubjectFromBanner(readPatientBanner(doc))`. It is used for the one check and never stored. It
+   must be the patient on screen: its name, DOB and PID must give the chart read's patient-guard token
+   (`patientGuardTokenFor`, the one place that token is built), or the review is refused
+   `subject-mismatch`. A held entry's `index` is the item's row in the chart, counting rows that never
+   reach the payload (a med with no dose, an unquoted vital).
 2. `approveChartFieldReview(review, {shownSections})` takes the document the panel rendered,
    canonicalises it itself, and refuses unless the result equals the review's bytes. An edited,
    missing, reordered or extra row, an extra field or a changed held count is refused.
 3. `releaseApprovedChartPayload(approval, {chartRead, quotedVitalKinds, subject})` is the only way to
    outgoing bytes. It needs a fresh chart read. It refuses `patient-changed` (patient-guard token),
    `subject-changed` (banner subject fingerprint) and `stale` (rebuilt bytes have another hash). An
-   approval is used up by the first release attempt, whether it succeeds or is refused.
+   approval is used up by the first release attempt, whether it succeeds or is refused. One review may
+   be approved more than once; each approval releases once (one tap, one release).
 
 Reviews and approvals live in module-private WeakMaps. A copied or hand-made object is refused. They
 do not cross realms: an approval made in the side panel cannot be released in the service worker
@@ -79,7 +84,7 @@ Once #478 is on main, add two Python tests:
 - The ported regexes keep Python's `\d` as ASCII after `fold`. `fold` maps any other script's decimal
   digit to ASCII.
 
-## Mutations tried (each killed)
+## Mutations tried (59, each killed)
 
 Each guard was inverted, deleted, or had its constant changed, one at a time, and the three chart test
 files were run. Every mutation was killed by the tests named.
@@ -97,7 +102,7 @@ files were run. Every mutation was killed by the tests named.
 | P9 release: re-prepare refusal ignored | an approval is bound to its patient and subject, and is used up by any attempt |
 | P10 prepare: unread chart accepted | nothing is approvable without a chart read and a usable subject |
 | P11 prepare: unusable subject accepted | nothing is approvable without a chart read and a usable subject |
-| P12 prepare: hits not held | the E0 probe in an allergy is held with a reason, not rewritten and not silently dropped |
+| P12 prepare: hits not held | a held item points at its own row in the chart |
 | P13 cell length off by one | null cells stay null, other non-text cells and over-long cells are held unreadable |
 | P14 long cell checked | null cells stay null, other non-text cells and over-long cells are held unreadable |
 | P15 null cell not skipped | the exact approved payload is released once, as the bytes that were shown |
@@ -113,6 +118,13 @@ files were run. Every mutation was killed by the tests named.
 | P25 subject fingerprint constant | an approval is bound to its patient and subject, and is used up by any attempt |
 | P26 audit for forged review | a copied or hand-made review or approval is refused |
 | P27 validator: non-text accepted as parse input | canonical bytes and their validator refuse every other shape |
+| P28 prepare: subject not tied to chart patient | the subject must be the patient whose chart was read |
+| P29 held index counts filtered rows | a held item points at its own row in the chart |
+| P30 fingerprint drops recordIds | an approval is bound to its patient and subject, and is used up by any attempt |
+| P31 fingerprint drops datesOfBirth | an approval is bound to its patient and subject, and is used up by any attempt |
+| P32 fingerprint drops mrns | an approval is bound to its patient and subject, and is used up by any attempt |
+| P33 subject token ignores pid | the exact approved payload is released once, as the bytes that were shown |
+| G1 guard token ignores DOB | the subject must be the patient whose chart was read |
 | I1 broken rules not refused | rules that cannot be compiled hold everything as an error |
 | I2 no-name subject accepted | nothing is approvable without a chart read and a usable subject |
 | I3 unreadable DOB accepted | nothing is approvable without a chart read and a usable subject |

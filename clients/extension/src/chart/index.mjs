@@ -5,6 +5,7 @@ export {
   computePatientGuardToken,
   canonicalizePid,
   chartSubjectFromBanner,
+  patientGuardTokenFor,
 } from './patient-guard.mjs';
 export {findSectionRoots, sectionLooksEmpty, sectionRootFrom} from './sections.mjs';
 export {readChart} from './read.mjs';

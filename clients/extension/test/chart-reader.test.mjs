@@ -12,6 +12,7 @@ import {
   previewChartFieldPayload,
   buildChartFieldAuditRecord,
   chartSubjectFromBanner,
+  patientGuardTokenFor,
   sectionLooksEmpty,
   sectionRootFrom,
   readPatientBanner,
@@ -258,8 +259,9 @@ test('the review excludes meds with null, empty, or whitespace-only doses', () =
     lastNote: {state: 'empty', note: null},
     vitals: {state: 'empty', items: []},
   };
+  const token = patientGuardTokenFor({name: 'Morgan Examplepatient', dob: '07/04/1975', pid: 'ZZTEST-22018'});
   const read = (snap) => prepareChartFieldReview(
-    {ok: true, snapshot: snap, patientGuardToken: 'token-a'}, {subject: UNDATED_SUBJECT},
+    {ok: true, snapshot: snap, patientGuardToken: token}, {subject: UNDATED_SUBJECT},
   ).review.sections.meds;
   const meds = read(snapshot);
   assert.deepEqual(meds.map((m) => m.name), ['Lisinopril', 'Metformin']);

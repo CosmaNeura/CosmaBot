@@ -15,12 +15,18 @@ import {
   readPatientBanner,
   releaseApprovedChartPayload,
   validateChartFieldBytes,
+  patientGuardTokenFor,
 } from '../src/chart/index.mjs';
 import {parseHtml} from './dom-mock.mjs';
 
 const PROBE = 'Penicillin per daughter Invented Person 555-0142';
 const SUBJECT = Object.freeze({names: ['Quillon Marrowby'], datesOfBirth: ['02/03/1961'], recordIds: ['SYN-40417']});
 const OTHER_SUBJECT = Object.freeze({names: ['Zebulon Thackwray'], datesOfBirth: ['10/29/1953'], recordIds: ['SYN-55120']});
+const tokenOf = (subject) => patientGuardTokenFor({
+  name: subject.names[0], dob: subject.datesOfBirth[0], pid: subject.recordIds[0],
+});
+const TOKEN = tokenOf(SUBJECT);
+const OTHER_TOKEN = tokenOf(OTHER_SUBJECT);
 
 function snapshot(changes = {}) {
   return {
@@ -37,7 +43,7 @@ function snapshot(changes = {}) {
   };
 }
 
-function chartRead(snap = snapshot(), token = 'guard-token-a') {
+function chartRead(snap = snapshot(), token = TOKEN) {
   return {ok: true, snapshot: snap, patientGuardToken: token};
 }
 
@@ -159,7 +165,7 @@ test('an edit to the chart after approval is refused as stale', () => {
 test('an approval is bound to its patient and subject, and is used up by any attempt', () => {
   let {approval} = approved();
   // Another patient with the very same lists: only the patient guard tells them apart.
-  assert.deepEqual(release(approval, chartRead(snapshot(), 'guard-token-b')), {ok: false, reason: 'patient-changed'});
+  assert.deepEqual(release(approval, chartRead(snapshot(), OTHER_TOKEN)), {ok: false, reason: 'patient-changed'});
   assert.deepEqual(release(approval), {ok: false, reason: 'approval-used'});
 
   ({approval} = approved());
@@ -175,9 +181,17 @@ test('an approval is bound to its patient and subject, and is used up by any att
   assert.deepEqual(release(approval, chartRead(), {...OPTIONS, subject: undefined}), {ok: false, reason: 'subject-changed'});
 
   ({approval} = approved());
-  assert.deepEqual(release(approval, {ok: true, snapshot: null, patientGuardToken: 'guard-token-a'}),
+  assert.deepEqual(release(approval, {ok: true, snapshot: null, patientGuardToken: TOKEN}),
     {ok: false, reason: 'chart-unread'});
   assert.deepEqual(release(approval), {ok: false, reason: 'approval-used'});
+
+  // Each field of the subject is bound on its own, including those outside the patient-guard token.
+  for (const change of [{recordIds: ['SYN-40418']}, {datesOfBirth: ['02/04/1961']}, {names: ['Quillon Marrowbe']},
+    {mrns: ['SYN-88121']}, {phones: ['555-0199']}]) {
+    ({approval} = approved());
+    assert.deepEqual(release(approval, chartRead(), {...OPTIONS, subject: {...SUBJECT, ...change}}),
+      {ok: false, reason: 'subject-changed'}, JSON.stringify(change));
+  }
 
   ({approval} = approved());
   assert.deepEqual(release(approval, chartRead(snapshot({problems: {state: 'empty', items: []}}))),
@@ -185,10 +199,38 @@ test('an approval is bound to its patient and subject, and is used up by any att
   assert.deepEqual(release(approval), {ok: false, reason: 'approval-used'});
 });
 
+test('the subject must be the patient whose chart was read', () => {
+  // Another patient's banner values on this chart read: the name and record checks would look for the wrong person.
+  assert.deepEqual(prepareChartFieldReview(chartRead(), {...OPTIONS, subject: OTHER_SUBJECT}),
+    {ok: false, reason: 'subject-mismatch'});
+  for (const change of [{recordIds: ['SYN-40418']}, {datesOfBirth: ['02/04/1961']}, {names: ['Quillon Marrowbe']},
+    {recordIds: []}]) {
+    assert.deepEqual(prepareChartFieldReview(chartRead(), {...OPTIONS, subject: {...SUBJECT, ...change}}),
+      {ok: false, reason: 'subject-mismatch'}, JSON.stringify(change));
+  }
+  // Extra known values beyond the banner's are allowed: they only widen the check.
+  assert.equal(prepareChartFieldReview(chartRead(), {...OPTIONS, subject: {...SUBJECT, mrns: ['SYN-88121']}}).ok, true);
+  assert.equal(prepareChartFieldReview(chartRead(snapshot(), OTHER_TOKEN), {...OPTIONS, subject: OTHER_SUBJECT}).ok, true);
+});
+
+test('a held item points at its own row in the chart', () => {
+  const review = reviewOf(chartRead(snapshot({
+    meds: {state: 'found', items: [
+      {name: 'NoDose', dose: null, route: 'PO', frequency: 'daily', status: 'Active'},
+      {name: 'Lisinopril', dose: '10 mg', route: 'PO', frequency: 'daily', status: 'call 555-014-2233'},
+    ]},
+    vitals: {state: 'found', items: [
+      {kind: 'HR', value: '72', unit: 'bpm', date: null},
+      {kind: 'BP', value: '128/82', unit: 'mmHg', date: '2026-12-01'},
+    ]},
+  })));
+  assert.deepEqual(review.held.map((entry) => [entry.section, entry.index]), [['meds', 1], ['vitals', 1]]);
+});
+
 test('nothing is approvable without a chart read and a usable subject', () => {
   for (const read of [undefined, null, {ok: false, snapshot: null, patientGuardToken: null},
     {ok: true, snapshot: snapshot(), patientGuardToken: null}, {ok: true, snapshot: snapshot(), patientGuardToken: ''},
-    {ok: true, snapshot: null, patientGuardToken: 'guard-token-a'}]) {
+    {ok: true, snapshot: null, patientGuardToken: TOKEN}]) {
     assert.deepEqual(prepareChartFieldReview(read, OPTIONS), {ok: false, reason: 'chart-unread'});
   }
   for (const subject of [undefined, {names: ['Jr'], datesOfBirth: ['02/03/1961']},
@@ -197,6 +239,7 @@ test('nothing is approvable without a chart read and a usable subject', () => {
   }
   const preview = previewChartFieldPayload(chartRead(), {quotedVitalKinds: ['BP']});
   assert.equal(preview.ok, false);
+  assert.equal(previewChartFieldPayload(chartRead(), {...OPTIONS, subject: OTHER_SUBJECT}).reason, 'subject-mismatch');
   assert.deepEqual(preview.sections, []);
   assert.ok(!JSON.stringify(preview).includes('Lisinopril'));
 });
