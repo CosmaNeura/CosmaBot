@@ -73,6 +73,9 @@ const CONSENT_STORAGE = Object.freeze({
 
 const CONSENT_STORAGE_DEFAULT = 'Stays on this device.';
 
+const KILLED =
+  'Recording stopped by the kill switch. Nothing is captured. To record again, stop this session and accept again.';
+
 const CUSTODY_UNAVAILABLE =
   'Recording requires the local Mac capture host and an unlocked Keychain. Nothing was recorded.';
 
@@ -176,7 +179,7 @@ function indicatorBadge(doc, state) {
  * Watch only — no fill or programmatic page actions.
  */
 export function mountWatchBanner(doc, {
-  state, custodyUnavailable, storage, onAccept, onPause, onResume, onStop,
+  state, custodyUnavailable, storage, killed = false, onAccept, onPause, onResume, onStop,
 }) {
   const {host, shadow} = ensureHost(doc);
   shadow.replaceChildren();
@@ -220,6 +223,9 @@ export function mountWatchBanner(doc, {
     const pause = button(doc, 'pause');
     pause.addEventListener('click', trustedClick(onPause), true);
     actions.append(pause);
+  } else if (state === STATES.PAUSED && killed === true) {
+    // The kill switch latched this session: no Resume, only Stop.
+    setStatus(KILLED);
   } else if (state === STATES.PAUSED) {
     setStatus('Watch mode: paused. No DOM or actions are captured.');
     const resume = button(doc, 'resume');
@@ -255,6 +261,10 @@ export function consentSummaryText(storage) {
   return consentSummaryFor(storage);
 }
 
+
+export function killedText() {
+  return KILLED;
+}
 
 export function custodyUnavailableText() {
   return CUSTODY_UNAVAILABLE;

@@ -18,6 +18,7 @@ export function bootWatchContent({
   window: win = globalThis,
   runtime = globalThis.chrome?.runtime,
   isTop = detectTop(win),
+  record,
 } = {}) {
   if (!isWatchOrigin(win.location?.origin || '')) return null;
   if (!runtime?.sendMessage) return null;
@@ -25,6 +26,7 @@ export function bootWatchContent({
   const session = createSession(STATES.NEEDS_CONSENT);
   let banner = null;
   let custodyUnavailable = false;
+  let killed = false;
   let storage;
 
   const send = (message, onReply) => {
@@ -47,9 +49,10 @@ export function bootWatchContent({
     window: win,
     session,
     send: message => send(message, response => {
-      if (response?.ignored && response.state !== session.state) applyState(response.state);
+      if (response?.ignored && response.state !== session.state) applyState(response.state, response.killed);
     }),
     isTop,
+    record,
   });
 
   function renderBanner() {
@@ -59,10 +62,10 @@ export function bootWatchContent({
     if (!doc?.documentElement) return;
     const control = action => send({t: 'watch-control', action}, response => {
       takeReplyMeta(response);
-      if (response?.state) applyState(response.state);
+      if (response?.state) applyState(response.state, response.killed);
     });
     banner = mountWatchBanner(doc, {
-      state: session.state, custodyUnavailable, storage,
+      state: session.state, custodyUnavailable, storage, killed,
       onAccept() { control('accept'); },
       onStop() { control('stop'); },
       onPause() { control('pause'); },
@@ -70,8 +73,9 @@ export function bootWatchContent({
     });
   }
 
-  function applyState(next) {
+  function applyState(next, isKilled = false) {
     if (!next) return;
+    killed = isKilled === true;
     session.sync(next);
     capture.sync();
     renderBanner();
@@ -80,7 +84,7 @@ export function bootWatchContent({
   function onMessage(message, _sender, reply) {
     if (!message || message.watch !== true) return;
     if (message.t === 'watch-state' && message.state) {
-      applyState(message.state);
+      applyState(message.state, message.killed);
       reply?.({ok: true});
     }
   }
@@ -93,7 +97,7 @@ export function bootWatchContent({
     try {
       runtime.sendMessage({watch: true, t: 'watch-hello'}, response => {
         takeReplyMeta(response);
-        if (response?.state) applyState(response.state);
+        if (response?.state) applyState(response.state, response.killed);
         else renderBanner();
       });
     } catch { /* ignore */ }

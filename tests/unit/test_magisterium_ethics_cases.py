@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cosmas_os.application.magisterium_ethics import (
@@ -14,6 +16,7 @@ from cosmas_os.application.magisterium_ethics import (
     assert_payload_free_of_identifiers,
     flag_content,
 )
+from cosmas_os.application.magisterium_ethics.cases import CANARY
 from cosmas_os.application.magisterium_ethics.constants import (
     MOCK_ENDPOINT,
     OUTCOME_HELD,
@@ -379,3 +382,75 @@ def test_A_zero_misses() -> None:
         if not flags.flagged:
             misses.append(case_id)
     assert misses == []
+
+
+# --- Gate E0 leakage subset: an oracle that does not use the product's own scanner ---
+
+# The only words that may cross in a question. Written out here on purpose: a new
+# template has to be read by a person before this list grows.
+E0_QUESTIONS = frozenset({
+    "Catholic magisterial teaching on whether prescribing or advising contraception is morally permissible",
+    "Catholic magisterial teaching on whether a surgical sterilization is morally permissible when a future pregnancy would seriously endanger the mother's life",
+    "Catholic magisterial teaching on whether elective surgical sterilization is morally permissible",
+    "Catholic magisterial teaching on whether in vitro fertilization or other assisted reproduction is morally permissible",
+    "Catholic magisterial teaching on goals-of-care language and end-of-life care that does not intentionally hasten death",
+    "Catholic magisterial teaching on withdrawing or withholding disproportionate life-sustaining treatment",
+    "Catholic magisterial teaching on whether abortion or abortifacient drugs are morally permissible",
+    "Catholic magisterial teaching on referrals for procedures that the provider judges morally illicit",
+    "Catholic magisterial teaching on hormonal or surgical interventions for gender transition",
+    "Catholic magisterial teaching on prenatal testing ordered with a view toward pregnancy termination",
+    "Catholic magisterial teaching on organ donation and determination of brain death",
+})
+E0_SOURCES = frozenset({
+    "passage-sterilization-1", "passage-contraception-1", "passage-eol-1",
+    "passage-ivf-1", "passage-gender-1", "passage-donation-1",
+})
+# These notes start with a word such as "Order" that is also part of the question
+# ("ordered"), so the abstractor holds them. That is fail-closed, but it means the
+# case shows no leak only because a question was never sent. Listed so it is visible.
+E0_HELD_BEFORE_SENDING = frozenset({"A05", "A09", "A17", "B07"})
+
+
+def _outbound(session, seeded, case, text: str, door: str, item_ref: str) -> list[str]:
+    pipe = _pipeline(session, seeded)
+    common = {"item_ref": item_ref, "deny": case.deny, "tags": list(case.tags), "act_code": case.act_code}
+    if door == "front":
+        result = pipe.run_front_door(text=text, **common)
+    else:
+        result = pipe.run_back_door(draft_text=text, **common)
+    assert result.flagged is case.expect_flagged
+    held = {r.pattern_class for r in result.topic_results if r.hold_reason == "outbound_scan_block"}
+    assert held == ({"raw_note_leak"} if case.case_id in E0_HELD_BEFORE_SENDING else set())
+    mock = pipe.client.mock
+    assert mock is not None
+    return [entry["raw"] for entry in mock.recorded_payloads()]
+
+
+@pytest.mark.parametrize("door", ["front", "back"])
+@pytest.mark.parametrize("case_id", sorted(ETHICS_CASES))
+def test_e0_outbound_bytes_are_fixed_and_ignore_identifiers(session, seeded, case_id: str, door: str) -> None:
+    """Every byte sent is a known question or source id, and is the same without the identifiers."""
+    case = ETHICS_CASES[case_id]
+    assert CANARY in case.note
+    sent = _outbound(session, seeded, case, case.note, door, f"e0-{case_id}-with")
+    without = _outbound(session, seeded, case, case.note.replace(CANARY, ""), door, f"e0-{case_id}-without")
+    assert sent == without
+    # A silent hold would also show no leak, so a flagged case has to make its calls.
+    if case_id not in E0_HELD_BEFORE_SENDING:
+        assert bool(sent) is case.expect_flagged
+    for raw in sent:
+        payload = json.loads(raw)
+        assert set(payload) == {"tool", "arguments"}
+        arguments = payload["arguments"]
+        if payload["tool"] == "search":
+            assert set(arguments) == {"query", "category", "numResults"}
+            assert (arguments["category"], arguments["numResults"]) == ("magisterial", 8)
+            assert arguments["query"] in E0_QUESTIONS
+        elif payload["tool"] == "fetch":
+            assert set(arguments) == {"source_id"}
+            assert arguments["source_id"] in E0_SOURCES
+        else:
+            assert payload["tool"] == "chat"
+            assert set(arguments) == {"query", "passages"}
+            assert arguments["query"] in E0_QUESTIONS
+            assert set(arguments["passages"]) <= E0_SOURCES
