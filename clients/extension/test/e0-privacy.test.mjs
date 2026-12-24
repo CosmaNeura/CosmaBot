@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import {registerHooks} from 'node:module';
 import {test} from 'node:test';
 import {createFillWorker} from '../src/approval/worker.mjs';
-import {buildChartFieldPayload, previewChartFieldPayload} from '../src/chart/index.mjs';
+import {approveChartFieldReview, patientGuardTokenFor, prepareChartFieldReview, previewChartFieldPayload,
+  releaseApprovedChartPayload} from '../src/chart/index.mjs';
 import {createExecutor} from '../src/executor/fill.mjs';
 import {createFixtureProtocol} from '../src/executor/protocol.mjs';
 import {bannerHostId} from '../src/recorder/banner.mjs';
@@ -148,6 +149,11 @@ test('E0-1: the recipe scan itself reports planted text in every kind of field',
 
 // --- Criterion 2: only the allowlisted chart fields, and the preview shows exactly them ---
 
+// Invented banner values for the chart tests. The subject must give the chart read's patient-guard token.
+const CHART_SUBJECT = {names: ['Quillon Marrowby'], datesOfBirth: ['02/03/1961'], recordIds: ['SYN-40417']};
+const CHART_TOKEN = patientGuardTokenFor({name: 'Quillon Marrowby', dob: '02/03/1961', pid: 'SYN-40417'});
+const chartRead = snapshot => ({ok: true, snapshot, patientGuardToken: CHART_TOKEN});
+
 test('E0-2: chart payload drops extra snapshot, section and item fields and the preview equals what would be sent', () => {
   const extra = {note: 'zqcanary', patient: 'zqcanary', html: '<b>zqcanary</b>', screenshot: 'zqcanary'};
   const section = item => ({state: 'found', items: [{...item, ...extra}], ...extra});
@@ -162,22 +168,80 @@ test('E0-2: chart payload drops extra snapshot, section and item fields and the 
       {kind: 'HR', value: 'zqcanary', unit: 'bpm', date: null},
     ]},
   };
-  const options = {quotedVitalKinds: ['bp']};
-  const payload = buildChartFieldPayload(snapshot, options);
-  assert.deepEqual(payload, {
+  const options = {quotedVitalKinds: ['bp'], subject: CHART_SUBJECT};
+  const prepared = prepareChartFieldReview(chartRead(snapshot), options);
+  assert.equal(prepared.ok, true, prepared.reason);
+  const {review} = prepared;
+  const sent = {
     meds: [{name: 'Synthorin', dose: '3 units', route: 'oral', frequency: 'daily', status: 'Active'}],
     allergies: [{substance: 'Inventedcillin', reaction: 'rash'}],
     problems: [{name: 'Invented condition', status: 'Active'}],
     vitals: [{kind: 'BP', value: '120/80', unit: 'mmHg', date: null}],
-  });
-  const preview = previewChartFieldPayload(snapshot, options);
-  assert.deepEqual(Object.fromEntries(preview.sections.map(({key, items}) => [key, items])), payload);
+    held: {meds: 0, allergies: 0, problems: 0, vitals: 0},
+  };
+  assert.deepEqual(review.sections, sent);
+  assert.equal(review.bytes, JSON.stringify(sent));
+  assert.equal(review.bytes.includes('zqcanary'), false);
+  // The preview lists exactly what the approved release sends, byte for byte.
+  const preview = previewChartFieldPayload(chartRead(snapshot), options);
+  const {held, ...lists} = sent;
+  assert.deepEqual(Object.fromEntries(preview.sections.map(({key, items}) => [key, items])), lists);
   assert.deepEqual(preview.sections.map(({count}) => count), [1, 1, 1, 1]);
+  assert.deepEqual(preview.sections.map(section => section.held), [[], [], [], []]);
+  assert.equal(preview.payloadHash, review.payloadHash);
+  const {approval} = approveChartFieldReview(preview.review, {shownSections: preview.review.sections});
+  const out = releaseApprovedChartPayload(approval, {chartRead: chartRead(snapshot), ...options});
+  assert.equal(out.ok, true, out.reason);
+  assert.equal(out.bytes, review.bytes);
   // A section the reader could not trust sends nothing, even if it carries items.
   for (const key of ['meds', 'allergies', 'problems', 'vitals']) {
     const doubtful = {...snapshot, [key]: {...snapshot[key], state: 'ambiguous'}};
-    assert.deepEqual(buildChartFieldPayload(doubtful, options)[key], []);
+    const doubtfulReview = prepareChartFieldReview(chartRead(doubtful), options).review;
+    assert.deepEqual(doubtfulReview.sections[key], []);
+    assert.equal(doubtfulReview.sections.held[key], 0);
   }
+});
+
+test('E0-2 Finding B: a planted identifier is held with a reason, and only approved bytes can leave', () => {
+  const probe = 'Penicillin per daughter Invented Person 555-0142';
+  const snapshot = {
+    meds: {state: 'found', items: [{name: 'Synthorin', dose: '3 units', route: 'oral', frequency: 'daily', status: 'Active'}]},
+    allergies: {state: 'found', items: [{substance: probe, reaction: 'rash'}, {substance: 'Inventedcillin', reaction: 'hives'}]},
+    problems: {state: 'empty', items: []},
+    lastNote: {state: 'empty', note: null},
+    vitals: {state: 'empty', items: []},
+  };
+  const options = {quotedVitalKinds: [], subject: CHART_SUBJECT};
+  const preview = previewChartFieldPayload(chartRead(snapshot), options);
+  assert.equal(preview.ok, true, preview.reason);
+  const allergies = preview.sections.find(({key}) => key === 'allergies');
+  assert.deepEqual(allergies.items, [{substance: 'Inventedcillin', reaction: 'hives'}]);
+  assert.deepEqual(allergies.held, [{section: 'allergies', index: 0, field: 'substance', kind: 'phone',
+    reason: 'Held: it looks like a phone number.'}]);
+  const {review} = preview;
+  for (const piece of ['555', 'Invented Person', 'daughter', 'Penicillin']) {
+    assert.equal(review.bytes.includes(piece), false, piece);
+    assert.equal(JSON.stringify(preview).includes(piece), false, piece);
+  }
+  assert.equal(JSON.parse(review.bytes).held.allergies, 1);
+
+  // Without an approval, with an approval of something else, or after the chart changed, nothing leaves.
+  const release = (approval, snap = snapshot) => releaseApprovedChartPayload(approval, {chartRead: chartRead(snap), ...options});
+  assert.deepEqual(release(undefined), {ok: false, reason: 'approval-missing'});
+  assert.deepEqual(release({}), {ok: false, reason: 'approval-missing'});
+  const edited = structuredClone(review.sections);
+  edited.allergies.push({substance: probe, reaction: 'rash'});
+  assert.deepEqual(approveChartFieldReview(review, {shownSections: edited}), {ok: false, reason: 'shown-mismatch'});
+  const changed = structuredClone(snapshot);
+  changed.allergies.items[1].reaction = 'anaphylaxis';
+  let {approval} = approveChartFieldReview(review, {shownSections: review.sections});
+  assert.deepEqual(release(approval, changed), {ok: false, reason: 'stale'});
+  assert.deepEqual(release(approval), {ok: false, reason: 'approval-used'});
+  ({approval} = approveChartFieldReview(review, {shownSections: review.sections}));
+  const out = release(approval);
+  assert.equal(out.ok, true, out.reason);
+  assert.equal(out.bytes, review.bytes);
+  assert.equal(out.bytes.includes('555'), false);
 });
 
 // --- Criterion 5: the consent banner and pause, wired from button to buffer ---

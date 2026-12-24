@@ -59,7 +59,7 @@ only when its kind depends on Python's set order. The JS check must give every r
 untrimmed set (50,818 rows) on this host on 24 Dec 2026 gave 0 mismatches. That run used `PYTHONPATH`
 on a checkout of `origin/work/e0-egress-guards`.
 
-Once #478 is on main, add two Python tests:
+#478 is now on main (merged in a84f6fc1). Both scripts reproduce the committed files byte for byte. Two Python tests are still to add:
 - `tests/unit/test_frontier_guard_js_parity.py`: rerun `export-identifier-rules.py` and diff the result
   against `identifier-rules.generated.mjs`, then re-grade every row of `identifier-parity-cases.json`
   with `refusal`.
