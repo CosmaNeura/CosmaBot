@@ -90,7 +90,9 @@ In another terminal:
 uv run python -m http.server 8765 --bind 127.0.0.1 --directory clients/extension/fixture
 ```
 
-The API binds `127.0.0.1:8766`. It accepts exactly the fixed extension Origin,
+The API binds `127.0.0.1:8766`. The build refuses any other
+host for it (`loopback.mjs`), because page text is posted there: moving it needs a
+gate E0 re-test. It accepts exactly the fixed extension Origin,
 exact loopback Host and a loopback client, including on preflight. Clerk JWTs
 must have the exact extension `azp`, development issuer, active session,
 configured organization and a currently active local human-to-Box binding.
