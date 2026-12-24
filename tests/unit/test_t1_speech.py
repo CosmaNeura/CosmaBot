@@ -1,4 +1,8 @@
+import contextlib
 import json
+import socket
+import subprocess
+import urllib.request
 from dataclasses import replace
 from pathlib import Path
 
@@ -329,3 +333,56 @@ def test_optional_iphone12_receipt_has_no_gate(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("sys.argv", ["speech_t1", "--iphone12", str(receipt)])
     main()
     assert json.loads(capsys.readouterr().out)["phone_gate"] == "reference only"
+
+
+@pytest.fixture
+def network_attempts(monkeypatch):
+    """Record and refuse every socket, name lookup and child process this test tries."""
+    attempts = []
+
+    def refuse(name):
+        def call(*_args, **_kwargs):
+            attempts.append(name)
+            raise OSError(f"network refused: {name}")
+        return call
+
+    for name in ("connect", "connect_ex", "sendto", "bind"):
+        monkeypatch.setattr(socket.socket, name, refuse(name))
+    for name in ("getaddrinfo", "create_connection"):
+        monkeypatch.setattr(socket, name, refuse(name))
+    monkeypatch.setattr(subprocess, "Popen", refuse("Popen"))
+    return attempts
+
+
+def test_e0_speech_arms_open_no_network_while_holding_audio(visit, network_attempts, monkeypatch, capsys):
+    """E0: the Linux speech code (fake recognizers) has no path that carries audio out."""
+    from cosmas_os.eval_harness.speech_baseline import run_speech_baseline_bundle
+    from cosmas_os.speech_t1.__main__ import main
+
+    turns, proposals, payload = visit
+    arms = run_pairing(
+        b"synthetic stand-in", label_roles(turns, lambda _: proposals), FakeRecognizers(payload),
+        [Term("metformin", "drug")], frozenset({"metformin"}),
+        lambda text, _: dict(enumerate(text.split(" | "), 1)),
+        lambda diff, _: Vote(diff.line, diff.term_number, "medasr"), lambda *_: True, ("metformin",),
+    )
+    assert set(arms) == {"P1-regions", "P1-mix", "P2", "P3"}
+    assert "synthetic stand-in" not in repr(arms)
+    local = [arm for arm in run_speech_baseline_bundle()["arms"] if arm["is_local"]]
+    assert len(local) == 2 and all(arm["audio_egress_bytes"] == 0 for arm in local)
+    monkeypatch.setattr("sys.argv", ["speech_t1", str(FIXTURE.with_name("unmeasured.json"))])
+    main()
+    assert json.loads(capsys.readouterr().out)["phone_gate"] == "missing"
+    assert network_attempts == []
+
+
+def test_e0_network_recorder_sees_a_swallowed_attempt(network_attempts):
+    for attempt in (
+        lambda: urllib.request.urlopen("http://127.0.0.1:9/"),
+        lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", 9)),
+        lambda: subprocess.run(["true"], check=False),
+    ):
+        before = len(network_attempts)
+        with contextlib.suppress(OSError):
+            attempt()
+        assert len(network_attempts) > before
