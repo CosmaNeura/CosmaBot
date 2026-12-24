@@ -101,7 +101,7 @@ Docs: update `g1-spine-verdict.md` Finding A (now wired behind the flags, with f
 - `guardFill(message, run)` takes no sign-out flag. `worker.mjs` sends sign-out to the fill worker as Pause, so Pause covers it.
 - Taken from the plan review's optional notes: a halt-pending counter, so a Pause still being handled by the fill worker already halts a new send; a relay timeout of 40 s, above the host's 30 s; one test that pins ticket-key reuse (the same stored recipe sent twice records one ack); and the spawned valid-env test asserts that no model and no ticket request was made.
 - `transport.mjs` checks an already-aborted signal before it sends.
-- After the merge review (round 1): rebased on `main` at `1b8618fd` (#475, #476). #475's service-worker harness in `kill-stops-recording.test.mjs` now defines `__DESKTOP_PAIRING__: 'false'`. `wired-spine.test.mjs` bundles and runs the shipped `src/worker.mjs` with the flag on and off, so its routing of Kill, Pause, Take over and sign-out, and its `afterPersist` call, are tested. Two unreachable branches in `host-relay.mjs` and the unused `ticketId` parameter of `isTicketedReply` are gone.
+- After the merge review (round 1): rebased on `main` at `5d669451` (#474–#478; `build.mjs` took #478's in-memory build and egress check, keeping the `__DESKTOP_PAIRING__` define and the `desktopPairing` audit field). #475's service-worker harness in `kill-stops-recording.test.mjs` now defines `__DESKTOP_PAIRING__: 'false'`. `wired-spine.test.mjs` bundles and runs the shipped `src/worker.mjs` with the flag on and off, so its routing of Kill, Pause, Take over and sign-out, and its `afterPersist` call, are tested. Two unreachable branches in `host-relay.mjs` and the unused `ticketId` parameter of `isTicketedReply` are gone.
 
 Files outside the brief's named places, with the reason:
 - `clients/extension/src/approval/worker.mjs`: read-only `halted()` accessor.
@@ -112,8 +112,8 @@ Files outside the brief's named places, with the reason:
 - `tests/unit/test_extension_client.py`: both sides of the build flag in the built bundle audit.
 - `docs/cosmabot/g1-spine-verdict.md`: Finding A status and moved citations.
 
-Checks run on this host (Linux, Dec 24, 2026, rebased on `main` at `1b8618fd`):
-- `cd clients/extension && corepack pnpm test`, and `node --test test/*.test.mjs`: 189 tests, 188 pass, 1 skip (Mac-only `raw-custody.test.mjs`).
+Checks run on this host (Linux, Dec 24, 2026, rebased on `main` at `5d669451`):
+- `cd clients/extension && corepack pnpm test`, and `node --test test/*.test.mjs`: 196 tests, 195 pass, 1 skip (includes #478's `box-api-loopback.test.mjs`, which runs the real `build.mjs`) (Mac-only `raw-custody.test.mjs`).
 - `cd clients/desktop/runtime-host`: lint, typecheck and build ok, and `node --test ./*.test.mjs ./providers/*.test.mjs ./native-messaging/*.test.mjs`: 107 tests, 106 pass, 1 skip (Mac-only reader).
 - `cd clients/desktop/ticket-transport && node --test ./*.test.mjs`: 13 pass.
 - `uv run ruff check src tests` clean; `uv run pyright src` 0 errors; `uv run pytest tests/unit/test_extension_client.py`: 2 passed.
