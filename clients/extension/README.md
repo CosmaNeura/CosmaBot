@@ -90,7 +90,9 @@ In another terminal:
 uv run python -m http.server 8765 --bind 127.0.0.1 --directory clients/extension/fixture
 ```
 
-The API binds `127.0.0.1:8766`. It accepts exactly the fixed extension Origin,
+The API binds `127.0.0.1:8766`. The build refuses any other
+host for it (`loopback.mjs`), because page text is posted there: moving it needs a
+gate E0 re-test. It accepts exactly the fixed extension Origin,
 exact loopback Host and a loopback client, including on preflight. Clerk JWTs
 must have the exact extension `azp`, development issuer, active session,
 configured organization and a currently active local human-to-Box binding.
@@ -183,4 +185,4 @@ this implementation.
 
 For an empty dedicated extension proof database, use `uv run python clients/extension/run-local.py --init --fill` with the local development profile described above. Run the launcher with `--fill` to enable the synthetic F-8 API. In the built extension, sign in with the development account and open the invented form from the side panel. Use **Prepare fill** to review the proposal. The fixture has no save or submit actions.
 
-To teach a recipe, click **Watch me** in the invented form, change the subject and category, then click **Save demonstration**. The extension stores the structure locally and uses the current F-8 draft values when running the recipe. The side panel's **Approve fill** runs the approved field changes after the fixture passes its dry run. **Take over** stops the attempt and leaves the form available for manual editing. **Stop fill for this session** locks out new attempts for the rest of the extension session.
+To teach a recipe, click **Watch me** in the invented form, change the subject and category, then click **Save demonstration**. The extension stores the structure locally and uses the current F-8 draft values when running the recipe. The side panel's **Approve fill** runs the approved field changes after the fixture passes its dry run. **Take over** stops the attempt and leaves the form available for manual editing. **Stop fill and recording for this session** locks out new fill attempts for the rest of the extension session and pauses watch recording in every tab at once. A killed recording cannot be resumed: stop it, then accept the consent banner again to record anew. The button stays available after a kill so it can stop a recording started again that way.

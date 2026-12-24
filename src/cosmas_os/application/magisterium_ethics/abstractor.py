@@ -7,7 +7,6 @@ from typing import Any
 from uuid import uuid4
 
 from cosmas_os.domain.hashing import payload_hash
-from cosmas_os.log_scrub import scrub_text
 
 from .topics import (
     ALLOWED_TAGS,
@@ -80,8 +79,10 @@ def deidentify_and_abstract(
 ) -> tuple[AbstractRecord, str]:
     """Build the internal record and rendered abstract question.
 
-    ``raw_note`` is accepted only to prove it is never copied into the question.
+    ``raw_note`` is never read: the question depends on the template alone. The
+    parameter stays so callers need no change and tests can show it has no effect.
     """
+    _ = raw_note
     if topic_code not in TOPIC_DEFAULT_TEMPLATE:
         raise AbstractError("unknown_topic")
     chosen_template = template_id or TOPIC_DEFAULT_TEMPLATE[topic_code]
@@ -91,15 +92,12 @@ def deidentify_and_abstract(
     if topic_code == "STERILIZATION" and "permanent_effect" not in tag_list:
         tag_list.append("permanent_effect")
     question = render_question(chosen_template, tag_list)
-    # Defense: scrubbed note must not appear in the question (no free-text path).
-    if raw_note:
-        scrubbed = scrub_text(raw_note)
-        if scrubbed and scrubbed in question:
-            raise AbstractError("raw_note_leak")
-        # Even unscrubbed fragments must not appear.
-        for fragment in _canary_fragments(raw_note):
-            if fragment and fragment.lower() in question.lower():
-                raise AbstractError("raw_note_leak")
+    # Defense: the question must be the reviewed template text, byte for byte.
+    # Anything from the note, of any shape, would make it differ. The note is not
+    # searched for in the question: ordinary words ("Order", "Refer") are in both,
+    # and a match with the template's own words is not a leak.
+    if question != TEMPLATES[chosen_template]:
+        raise AbstractError("raw_note_leak")
     record = AbstractRecord(
         request_id=str(uuid4()),
         door=door,
@@ -110,15 +108,3 @@ def deidentify_and_abstract(
         item_ref=item_ref,
     )
     return record, question
-
-
-def _canary_fragments(raw_note: str) -> list[str]:
-    """Pull likely identifier-shaped tokens from a synthetic note for leak checks."""
-    parts: list[str] = []
-    for token in raw_note.replace(",", " ").replace(".", " ").split():
-        cleaned = token.strip()
-        if len(cleaned) >= 3 and any(ch.isdigit() for ch in cleaned):
-            parts.append(cleaned)
-        if cleaned[:1].isupper() and cleaned[1:].islower() and len(cleaned) >= 4:
-            parts.append(cleaned)
-    return parts

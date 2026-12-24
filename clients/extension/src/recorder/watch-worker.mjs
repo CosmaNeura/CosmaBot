@@ -104,10 +104,41 @@ export function createWatchWorker({
     }
   });
 
-  function broadcast(tabId, state) {
+  function broadcast(tabId, state, killed = false) {
     if (!tabs?.sendMessage || tabId == null) return;
-    try { tabs.sendMessage(tabId, {watch: true, t: 'watch-state', state})?.catch(() => {}); }
+    const message = {watch: true, t: 'watch-state', state, ...(killed ? {killed: true} : {})};
+    try { tabs.sendMessage(tabId, message)?.catch(() => {}); }
     catch { /* tab has no content script */ }
+  }
+
+  /** Session snapshot plus the kill mark, so the banner hides Resume. */
+  function snapshotOf(bucket) {
+    const snapshot = bucket.session.snapshot();
+    return bucket.killed ? {...snapshot, killed: true} : snapshot;
+  }
+
+  /**
+   * The panel's kill switch (E0 Finding C). Synchronous: every recording
+   * session in every tab leaves capturing before this returns, so a capture
+   * message handled after the kill is ignored, not stored or forwarded.
+   * Captured data stays exactly where a pause leaves it (memory buffer or Mac
+   * host session, same expiry, same Stop). A killed session never resumes;
+   * recording again takes Stop and a fresh consent, as on a first start.
+   * A consent still waiting for the Mac host is dropped (nothing was captured).
+   */
+  function kill() {
+    for (const bucket of [...buckets.values()]) {
+      if (bucket.stopping || bucket.killed) continue;
+      const {state} = bucket.session;
+      if (state === STATES.RECORDING || state === STATES.PAUSED) {
+        bucket.session.pause();
+        bucket.killed = true;
+        broadcast(bucket.tabId, STATES.PAUSED, true);
+      } else if (bucket.opening) {
+        bucket.killed = true;
+        expire(bucket);
+      }
+    }
   }
 
   /**
@@ -189,6 +220,7 @@ export function createWatchWorker({
           return bucket.session.snapshot();
         }).catch(() => {
           lost();
+          if (bucket.killed) return {state: STATES.NEEDS_CONSENT, capturing: false};
           return {state: STATES.NEEDS_CONSENT, custodyUnavailable: true};
         });
         return bucket.opening;
@@ -199,9 +231,9 @@ export function createWatchWorker({
       return stopAndMaybePersist(bucket, tabId);
     }
     else if (action === 'pause') bucket.session.pause();
-    else if (action === 'resume') bucket.session.resume();
-    broadcast(tabId, bucket.session.state);
-    return bucket.session.snapshot();
+    else if (action === 'resume' && !bucket.killed) bucket.session.resume();
+    broadcast(tabId, bucket.session.state, bucket.killed);
+    return snapshotOf(bucket);
   }
 
   function ingest(message, sender) {
@@ -213,12 +245,12 @@ export function createWatchWorker({
 
     let result;
     if (message.t === 'watch-hello' || message.t === 'watch-state-request') {
-      result = bucket.session.snapshot();
+      result = snapshotOf(bucket);
     } else if (message.t === 'watch-control') {
       if (sender.frameId !== 0) result = {state: 'request_refused'};
       else result = control(bucket, message.action, tabId);
     } else if (!bucket.session.capturing) {
-      result = {state: bucket.session.state, ignored: true};
+      result = {state: bucket.session.state, ignored: true, ...(bucket.killed ? {killed: true} : {})};
     } else if (message.t === 'rr' && Array.isArray(message.events)) {
       if (bucket.raw) {
         result = bucket.raw.append('rr', message.events).then(() => ({ok: true}));
@@ -262,6 +294,7 @@ export function createWatchWorker({
 
   return {
     ingest,
+    kill,
     dump,
     bucketFor,
     get buckets() { return buckets; },

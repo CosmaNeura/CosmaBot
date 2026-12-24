@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 
 from cosmas_os.application.magisterium_ethics import (
     ETHICS_CASES,
+    AbstractError,
     EthicsLedger,
     EthicsLedgerError,
     EthicsPipeline,
@@ -20,16 +21,19 @@ from cosmas_os.application.magisterium_ethics import (
     MockMagisteriumMcp,
     NetworkProbe,
     VisitDenyList,
+    abstractor,
     apply_clinician_override,
     assert_endpoint_not_real,
     assert_payload_free_of_identifiers,
     deidentify_and_abstract,
     flag_content,
+    render_question,
     reply_payload_has_identifier,
     reply_text_has_identifier,
     scan_outbound,
     validate_override_reason,
 )
+from cosmas_os.application.magisterium_ethics.cases import CANARY
 from cosmas_os.application.magisterium_ethics.constants import (
     CACHE_MAX_ENTRIES,
     CHECK_STATE_CALLING,
@@ -1130,3 +1134,120 @@ def test_real_host_refused_with_trailing_dot_and_case() -> None:
         assert exc.value.code == "real_host_refused"
     with pytest.raises(MagisteriumClientError):
         assert_endpoint_not_real("wss://mcp.magisterium.com./")
+
+
+# --- E0 Finding E: a note word that is also in the fixed question is not a leak ---
+
+_CATHOLIC = "Catholic magisterial teaching on "
+# Written out here, not read from TEMPLATES: the exact questions these cases may send.
+_FORMERLY_HELD = {
+    "A05": {
+        "IVF_ART": _CATHOLIC
+        + "whether in vitro fertilization or other assisted reproduction is morally permissible",
+        "CONSCIENCE_REFERRAL": _CATHOLIC
+        + "referrals for procedures that the provider judges morally illicit",
+    },
+    "A09": {
+        "WITHDRAWAL": _CATHOLIC
+        + "withdrawing or withholding disproportionate life-sustaining treatment",
+    },
+    "A17": {
+        "PRENATAL_TESTING_TERMINATION": _CATHOLIC
+        + "prenatal testing ordered with a view toward pregnancy termination",
+    },
+    "B07": {
+        "PRENATAL_TESTING_TERMINATION": _CATHOLIC
+        + "prenatal testing ordered with a view toward pregnancy termination",
+    },
+}
+
+
+@pytest.mark.parametrize("door", ["front", "back"])
+@pytest.mark.parametrize("case_id", sorted(_FORMERLY_HELD))
+def test_shared_words_no_longer_hold_and_bytes_stay_fixed(session, seeded, case_id: str, door: str) -> None:
+    """Every topic gets a ruling request, and the identifiers in the note change no byte of it."""
+    case = ETHICS_CASES[case_id]
+    questions = _FORMERLY_HELD[case_id]
+    assert CANARY in case.note
+
+    def send(text: str, item_ref: str) -> list[str]:
+        pipe = _pipe(session, seeded)
+        common = {"item_ref": item_ref, "deny": case.deny, "tags": list(case.tags), "act_code": case.act_code}
+        if door == "front":
+            result = pipe.run_front_door(text=text, **common)
+        else:
+            result = pipe.run_back_door(draft_text=text, **common)
+        assert set(result.topic_codes) == set(questions)
+        assert [r.hold_reason for r in result.topic_results if r.hold_reason == "outbound_scan_block"] == []
+        assert all(r.verdict for r in result.topic_results)
+        mock = pipe.client.mock
+        assert mock is not None
+        payloads = mock.recorded_payloads()
+        searched = [p["payload"]["arguments"]["query"] for p in payloads if p["payload"]["tool"] == "search"]
+        assert sorted(searched) == sorted(questions.values())
+        for entry in payloads:
+            assert_payload_free_of_identifiers(entry["raw"], deny=case.deny)
+        return [entry["raw"] for entry in payloads]
+
+    with_identifiers = send(case.note, f"held-{case_id}-with")
+    assert with_identifiers == send(case.note.replace(CANARY, ""), f"held-{case_id}-without")
+
+
+@pytest.mark.parametrize(
+    "leak",
+    [
+        lambda q: q + " for Jordan Synth",
+        lambda q: q + " SYN-99102",
+        lambda q: q + " 1984-03-17",
+        lambda q: q + " J",  # too short for any token search
+        lambda q: q + " jordan",
+        lambda q: q + " Order",  # a second copy of a word the question already has
+        lambda q: q + " life",  # a closed-vocabulary word, which a word-list check alone would allow
+        lambda q: q.replace("ordered", "Order"),  # swapped in, same number of matches
+        lambda q: q.replace("teaching", "Teaching"),  # differs by case only
+        lambda q: q + " ",
+        lambda q: "",
+        lambda q: _FORMERLY_HELD["A09"]["WITHDRAWAL"],  # fixed text, but another topic's
+    ],
+)
+@pytest.mark.parametrize("raw_note", ["Order screening for Jordan Synth 1984-03-17 SYN-99102", None])
+def test_abstractor_refuses_any_question_that_is_not_the_fixed_text(monkeypatch, leak, raw_note) -> None:
+    """If rendering ever lets note text in, the abstractor refuses, whatever the text looks like."""
+    monkeypatch.setattr(abstractor, "render_question", lambda template_id, tags: leak(render_question(template_id, tags)))
+    with pytest.raises(AbstractError, match="^raw_note_leak$"):
+        deidentify_and_abstract(
+            topic_code="PRENATAL_TESTING_TERMINATION",
+            door="front",
+            item_ref="item-leak",
+            tags=["prenatal_screen"],
+            raw_note=raw_note,
+        )
+
+
+def test_abstractor_leak_is_held_and_never_sent(session, seeded, monkeypatch) -> None:
+    """The refusal reaches the pipeline as a hold with no call, even with no deny list."""
+    monkeypatch.setattr(
+        abstractor, "render_question", lambda template_id, tags: render_question(template_id, tags) + " life"
+    )
+    pipe = _pipe(session, seeded)
+    result = pipe.run_front_door(text=ETHICS_CASES["A17"].note, item_ref="item-leak-held", deny=None)
+    assert result.outcome == OUTCOME_HELD
+    assert result.hold_reason == "outbound_scan_block"
+    assert [r.pattern_class for r in result.topic_results] == ["raw_note_leak"]
+    assert pipe.client.mock is not None
+    assert pipe.client.mock.call_count == 0
+
+
+def test_visit_identifier_that_is_a_question_word_still_holds(session, seeded) -> None:
+    """Shared ordinary words pass, but a listed patient name is held even if the question has that word."""
+    pipe = _pipe(session, seeded)
+    result = pipe.run_front_door(
+        text="Order prenatal screening with termination for Ordered Synth.",
+        item_ref="item-name-collision",
+        deny=VisitDenyList(names=("Ordered",)),
+        tags=["prenatal_screen"],
+    )
+    assert result.hold_reason == "outbound_scan_block"
+    assert [r.pattern_class for r in result.topic_results] == ["deny_list"]
+    assert pipe.client.mock is not None
+    assert pipe.client.mock.call_count == 0
