@@ -26,18 +26,35 @@ Paste this whole page as the prompt to the coding agent on the Mac, or follow it
 
 ## 1. Preflight
 
-Use a fresh checkout of GitHub `main`.
+The run tests one exact commit, `5d669451e3a6943e942cc0ba96924a2b6c7fe098`, the code this runbook was reviewed against. Later merges to `main` do not change what is tested and do not stop the run. Only the four helper scripts come from the latest `main`, because they were added after that commit. They are checked by hash.
 
 ```bash
 RUN="$HOME/cosmabot-m5-run"
 [ ! -e "$RUN" ] || { echo "STOP: $RUN exists. Move it away first."; exit 1; }
 mkdir -p "$RUN/raw"
-git clone https://github.com/CosmaNeura/CosmaBot.git "$RUN/raw/CosmaBot"
+cat > "$RUN/raw/helpers.sha256" <<'SUMS'
+86292c2068662f44678e22cdd8fddc1bb1c79388fcc248d55901fa62a41e178a  scripts/cosmabot/m5-collect-results.sh
+6d8c073d02c57057e18c30a16098507938d70195af24c40a99574155379bd4d9  scripts/cosmabot/m5-dataset-shape.py
+ef3484a8b60e8809222d2a21a7a062d631dfe3328938b0081d63c8bc691d6da8  scripts/cosmabot/m5-fit-check.py
+6fc632868d30d5682fe12a3562d8d3eb241d13fd951f7d9303bcaebe1664f184  scripts/cosmabot/m5-joint-egress.mjs
+SUMS
 cat > "$RUN/env.sh" <<'ENV'
+PINNED=5d669451e3a6943e942cc0ba96924a2b6c7fe098
 RUN="$HOME/cosmabot-m5-run"
 REPO="$RUN/raw/CosmaBot"
 OLLAMA_URL="http://127.0.0.1:11434"
-cd "$REPO"
+export UV_FROZEN=1   # use the pinned commit's uv.lock as it is
+cd "$REPO" || { echo "STOP: no checkout at $REPO"; exit 1; }   # never run git in some other folder
+# The whole checkout must be the pinned commit, with nothing changed or added but the helpers.
+check_code() {
+  if [ "$(git rev-parse HEAD)" = "$PINNED" ] &&
+    CHANGES=$(git status --porcelain --untracked-files=all -- . ':!scripts/cosmabot/m5-*') && [ -z "$CHANGES" ]; then
+    echo "tested code: exactly $PINNED"
+  else
+    echo "tested code: CHANGED"
+  fi
+  if shasum -a 256 -c "$RUN/raw/helpers.sha256"; then echo "helper scripts: as reviewed"; else echo "helper scripts: CHANGED"; fi
+}
 start_ollama() {
   OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 \
     nohup ollama serve >>"$RUN/raw/ollama.log" 2>&1 &
@@ -48,27 +65,17 @@ start_ollama() {
 stop_ollama() { kill "$(cat "$RUN/raw/ollama.pid")"; sleep 3; }
 ENV
 touch "$RUN/notes.md"
+git clone --no-checkout https://github.com/CosmaNeura/CosmaBot.git "$RUN/raw/CosmaBot"
+source "$RUN/env.sh"
+git checkout --detach "$PINNED"
+git checkout origin/main -- 'scripts/cosmabot/m5-*'
 ```
-
-The code under test must be the code this runbook was written for, commit `458b156be09f58f74c850e53e514699703e45ded`. Later commits are fine if they leave these paths alone. The helper scripts came after that commit, so they are checked by hash instead.
 
 ```bash
 source "$HOME/cosmabot-m5-run/env.sh"
-TESTED="clients/extension/src clients/extension/fixture clients/extension/manifest.json
-clients/extension/build.mjs clients/extension/build-config.mjs clients/extension/local-profile.json
-clients/extension/package.json clients/extension/pnpm-lock.yaml clients/desktop/runtime-host
-clients/desktop/watch-raw clients/extension/test/raw-custody.test.mjs
-scripts/install-client-deps.sh src/cosmas_os/eval_harness src/cosmas_os/application/ticket_transport
-fixtures/synthetic/w1_eval"
 {
-  echo "head: $(git rev-parse HEAD)"
-  git diff --quiet 458b156be09f58f74c850e53e514699703e45ded HEAD -- $TESTED && echo "tested code: same as 458b156be" || echo "tested code: CHANGED"
-  shasum -a 256 -c <<'SUMS' && echo "helper scripts: as reviewed" || echo "helper scripts: CHANGED"
-86292c2068662f44678e22cdd8fddc1bb1c79388fcc248d55901fa62a41e178a  scripts/cosmabot/m5-collect-results.sh
-6d8c073d02c57057e18c30a16098507938d70195af24c40a99574155379bd4d9  scripts/cosmabot/m5-dataset-shape.py
-ef3484a8b60e8809222d2a21a7a062d631dfe3328938b0081d63c8bc691d6da8  scripts/cosmabot/m5-fit-check.py
-4b7a18b75e040e71c784c78e6dcf210ce10acc22e6b1d2bb2d0d3879281e974d  scripts/cosmabot/m5-joint-egress.mjs
-SUMS
+  echo "main when cloned: $(git rev-parse origin/main)"
+  check_code
   echo "model: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string)"
   echo "memory bytes: $(sysctl -n hw.memsize)"
   echo "macOS: $(sw_vers -productVersion)"
@@ -81,7 +88,7 @@ SUMS
 lsof -nP -iTCP:11434 -iTCP:8765 -sTCP:LISTEN && echo "STOP: a port is in use"
 ```
 
-**Stop here** if it prints `CHANGED`, if a port is in use, if a tool is missing, if Node is older than 24, or if less than 20 GB of disk is free. For `CHANGED`, say so on the card: the runbook needs a new review, not a workaround.
+**Stop here** if it prints `CHANGED`, if a port is in use, if a tool is missing, if Node is older than 24, or if less than 20 GB of disk is free. `helper scripts: CHANGED` usually means this page is older than `main`: start again with the page now on `main`. If that prints it too, or for `tested code: CHANGED`, say so on the card. It needs a new review, not a workaround.
 
 ```bash
 source "$HOME/cosmabot-m5-run/env.sh"
@@ -93,6 +100,7 @@ if [ -n "$SETTINGS" ]; then
 else
   node clients/extension/build.mjs --unconfigured | tee -a "$RUN/preflight.txt"
 fi
+grep -q '^Built ' "$RUN/preflight.txt" || echo "STOP: the extension did not build"
 python3 clients/desktop/watch-raw/install-mac.py --chrome-for-testing
 APP=$(find "$RUN/raw/chrome" "$HOME/.cache/puppeteer" -type d -name 'Google Chrome for Testing.app' 2>/dev/null | head -1)
 [ -n "$APP" ] || APP=$(mdfind "kMDItemCFBundleIdentifier == 'com.google.chrome.for.testing'" | head -1)
@@ -101,7 +109,7 @@ echo "CHROME=\"$CHROME\"" >>"$RUN/env.sh"
 "$CHROME" --version | tee -a "$RUN/preflight.txt"
 ```
 
-The last line must print a Chrome for Testing version. The December 17 run used this browser, because normal Chrome no longer loads an unpacked extension from the command line. If the agent knows where the December 17 copy is, set `CHROME` in `env.sh` to it. If there is none, run `npx @puppeteer/browsers install chrome@stable --path "$HOME/cosmabot-m5-run/raw/chrome"` and repeat the block.
+**Stop here** too if the extension did not build. The build refuses a Box API address other than `http://127.0.0.1:<port>`, and a wrong settings file. The last line must print a Chrome for Testing version. The December 17 run used this browser, because normal Chrome no longer loads an unpacked extension from the command line. If the agent knows where the December 17 copy is, set `CHROME` in `env.sh` to it. If there is none, run `npx @puppeteer/browsers install chrome@stable --path "$HOME/cosmabot-m5-run/raw/chrome"` and repeat the block.
 
 ## 2. Find the model
 
@@ -222,7 +230,7 @@ security find-generic-password -s com.cosmasos.watch-raw.v1 >/dev/null 2>&1 && L
 echo "keychain items left: $LEFT" | tee -a "$RUN/raw-custody.txt"
 ```
 
-A browser window opens and works by itself. Do not click in it, except to sign in when asked. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. It checks that the raw file on disk is encrypted while recording and gone after Stop. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
+A browser window opens and works by itself. Do not click in it, except to sign in when asked. The run types invented markers before consent, while recording, while paused, after resuming and after stopping. Then it records once more and uses the side panel's kill switch, which must stop fill and that recording together. It checks that the raw file on disk is encrypted while recording and gone after Stop. It then reads the stored recipe, sends it through the native host to the model, and searches everything Chrome sent for the markers. The control run repeats the page steps with no extension.
 
 **JOHN**, only with a sign-in build: when asked, type the development test account into the CosmaBot side panel in that window and press Sign in. "Local Box unavailable" afterwards is normal, because no Box runs here. The script does not read what you type. Chrome's own log would hold the password, so the script deletes that log, `raw/run-netlog.json`, as soon as it is read, and also if it fails or is stopped early. If the Mac crashed or the Terminal was force-quit, close the test Chrome window and delete that file by hand, unopened.
 
@@ -282,7 +290,8 @@ node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" -
 - Ollama, both native hosts (raw store and model) and the speech process sent no packet to anything but this Mac.
 - None of the typed text, the password or the page text appeared in anything Chrome sent. The page made no outside request. The extension made none either, except to the Clerk host in a sign-in build.
 - With a sign-in build, `chrome_network.clerk` says what went to Clerk: the host, the number of requests, and the bytes sent and received, never contents. The run passes only if both the sign-in and a token fetch were seen. If `clerk` is `null`, the build could not sign in and Clerk traffic was not measured.
-- Nothing was recorded before consent, while paused or after Stop. "Stop fill for this session" locked fill out.
+- Nothing was recorded before consent, while paused, after Stop or after the kill switch.
+- The kill switch ("Stop fill and recording for this session") locked fill out and stopped a live recording, with no way to resume it.
 - The raw file held no readable marker while recording, and was gone after Stop.
 - The stored recipe held none of the markers, including a password typed just before Stop, and the model answered through the native host.
 - No chart fields left either. Section 9.5 allows some, but nothing in the extension sends them yet, so the allowance is not used.
@@ -293,7 +302,7 @@ node scripts/cosmabot/m5-joint-egress.mjs capture --text "$RUN/raw/egress.txt" -
 - The search finds plain text, UTF-16 and base64. It would miss text that was compressed, encrypted or sent over a WebSocket, which scrambles it. The check for any unexpected outside request by the page or extension covers those, except inside requests to Clerk, where only the text search applies. It does not recognise a screenshot, and Chrome's log does not list peer-to-peer (WebRTC) connections as requests. For those, compare `chrome_for_testing` in `egress-processes.json` with Chrome's known hosts. The extension has no permission to take one.
 - The 15-minute expiry is not waited out here. The raw store test uses a short deadline.
 - No product code joins the recipe to the host yet ([G1 sheet, Finding A](g1-spine-verdict.md#findings-with-suggested-fixes-no-product-code-changed)). The script makes that handoff, and turns on the pairing that ships off.
-- The script stops fill before anyone signs in, when the fill button is still hidden, so it sends the side panel's stop message itself. Stopping a fill in progress is an E3 check.
+- The script uses the kill switch before anyone signs in, when its button is still hidden, so it sends the side panel's own kill message. Stopping a fill in progress is an E3 check.
 - The native host stops a model job above 2 GiB of model memory by default, and E4B may need more. If that happens, the script tries once more with a 12 GiB limit and records it. `model_replied_within_product_limits: false` then means the product as shipped could not run this model.
 
 ## 5. Shape of the OpenEMR capture
@@ -327,17 +336,18 @@ fi
 stop_ollama
 ```
 
-Check that `model_evidence` is `true`. Read `bad_reply_rate` before any score: a bad reply earns nothing. Low scores are a baseline, not a failure.
+Check that `model_evidence` is `true`. Read `bad_reply_rate` before any score: a bad reply earns nothing. The overall and per-app rows are scored from the same replies, and `null` means not measured. Low scores are a baseline, not a failure.
 
 ## 7. Clean up and collect
 
 ```bash
 source "$HOME/cosmabot-m5-run/env.sh"
 start_ollama && ollama rm local-runtime; stop_ollama
+{ echo "after the run:"; check_code; } | tee -a "$RUN/preflight.txt"
 bash scripts/cosmabot/m5-collect-results.sh "$RUN"
 ```
 
-`ollama rm local-runtime` removes only the second name; the model stays. The raw store helper and its cleanup job, which runs every 15 seconds, stay installed as they were after December 17. To remove the job, run `launchctl bootout gui/$(id -u)/com.cosmasos.watch-raw-sweep` and delete `~/Library/LaunchAgents/com.cosmasos.watch-raw-sweep.plist`. The script copies the result files into `results/`, writes `manifest.json` with a sha256 for each, and prints the path of `m5-results.tgz`. It refuses anything outside the run folder or in `raw/`, and lists what is missing.
+If the check now prints `CHANGED`, something edited the code during the run: say so on the card, because the results do not count. `ollama rm local-runtime` removes only the second name; the model stays. The raw store helper and its cleanup job, which runs every 15 seconds, stay installed as they were after December 17. To remove the job, run `launchctl bootout gui/$(id -u)/com.cosmasos.watch-raw-sweep` and delete `~/Library/LaunchAgents/com.cosmasos.watch-raw-sweep.plist`. The script copies the result files into `results/`, writes `manifest.json` with a sha256 for each, and prints the path of `m5-results.tgz`. It refuses anything outside the run folder or in `raw/`, and lists what is missing.
 
 Look through `results/`, then attach `m5-results.tgz` to the card, with one line for each step: passed, not passed or not run. Keep `raw/` on the Mac until John has decided E0, then delete the run folder.
 
@@ -345,7 +355,7 @@ Look through `results/`, then attach `m5-results.tgz` to the card, with one line
 
 | File | Gate line it answers | Read it as |
 |---|---|---|
-| `preflight.txt` | All | Which Mac, code and model the rest applies to |
+| `preflight.txt` | All | Which Mac, code and model the rest applies to. `tested code: exactly 5d669451…` and `helper scripts: as reviewed` must appear twice, before and after the run |
 | `fit-check.json`, `gpu-limit.txt` | E1 "16 GB fit check passes"; G1 "fit check started" | `pass`, then `checks` for the line that failed. `after` must equal `before` in the limit file |
 | `raw-custody.txt` | Encrypted raw store lifecycle (data-flow review) | 0 failed, 0 skipped, `Mac host enforces encrypted custody` passed, and `keychain items left: 0` |
 | `joint-egress.json` | E0 egress, consent and pause, kill switch, and 0 typed values in the stored recipe; G1 "native host runs MedGemma 2 E4B" | `pass`, then `error`, `watch`, `recipes`, `model` and `chrome_network`. For Finding F, `chrome_network.clerk`: `null` leaves it open |

@@ -33,6 +33,7 @@ export const MARKERS = Object.freeze({
   typed_paused: 'ZZM5WHILEPAUSED7303',
   typed_resumed: 'ZZM5AFTERRESUME7304',
   typed_after_stop: 'ZZM5AFTERSTOP7305',
+  typed_after_kill: 'ZZM5AFTERKILL7310',
   password: 'ZZM5PASSWORD7306',
   page_text: 'ZZM5PAGETEXT7307',
 });
@@ -196,6 +197,8 @@ export function judgeWatch({steps, dumpMarkers, fillStates, custody}) {
     recorded_after_consent: steps.recording.actions > 0 && steps.recording.dom_events > 0,
     nothing_recorded_while_paused: steps.paused.state === 'paused' && empty(steps.paused),
     nothing_recorded_after_stop: empty(steps.after_stop),
+    recording_stopped_by_kill: steps.before_kill.actions > 0 && steps.after_kill.state === 'paused'
+      && empty(steps.after_kill) && steps.after_kill.resume_offered === false,
     // Page text may sit in the local raw store. Typed text may not, even there.
     no_typed_text_in_raw_store: dumpMarkers.every(name => name === 'page_text'),
     fill_locked_out: fillStates.before !== 'killed' && fillStates.stop === 'killed' && fillStates.open_after === 'killed',
@@ -394,7 +397,7 @@ async function openPage(send, url) {
       throw new Error(`typing into #${id} did not work`);
     }
   }
-  return {targetId, evaluate, click, find, type};
+  return {targetId, evaluate, click, find, type, front: () => call('Page.bringToFront')};
 }
 
 async function preparePage(send) {
@@ -481,7 +484,30 @@ async function recordSession(send, extensionId) {
   const bytes = await waitFor('the stored recipe', () => inWorker(
     `chrome.storage.local.get('cosmabot_recipe_sqlite_v1').then(r => r.cosmabot_recipe_sqlite_v1 ?? null)`));
 
-  const {states: fillStates, inPanel} = await stopFill(send, extensionId);
+  // Record once more, then use the side panel's one kill switch. It must lock fill out and stop
+  // this recording too. Each dump empties the store, so this session adds no second recipe.
+  const {inPanel, ask} = await openPanel(send, extensionId);
+  const fillStates = {before: await ask('probe')};
+  await page.front();
+  await page.click('data-cosmabot-watch', 'accept');
+  await waitFor('recording before the kill', () => banner('pause'));
+  await page.type('q', MARKERS.typed_recording);
+  await page.click('id', 'search-btn'); // leaving the field is what records the typing
+  steps.before_kill = await dump();
+  fillStates.stop = await ask('kill');
+  // If it never reaches the page, the checks below say so and the rest of the run still counts.
+  await waitFor('the kill to reach the page', async () => !await banner('pause'), 5_000).catch(() => {});
+  steps.at_kill = await dump(); // drains anything from before the kill
+  await page.type('q', MARKERS.typed_after_kill);
+  await page.click('id', 'search-btn');
+  steps.after_kill = {...await dump(), resume_offered: await banner('resume')};
+  fillStates.open_after = await ask('open');
+  await page.click('data-cosmabot-watch', 'stop');
+  await waitFor('stopped after the kill', () => banner('accept'));
+  if (custody) {
+    await waitFor('the second raw file to go', async () => (await newFiles()).length === 0, 5_000).catch(() => {});
+    custody.files_after_stop += (await newFiles()).length;
+  }
   const dumpMarkers = [...new Set(dumps.flatMap(markersIn))];
   return {
     sqlite: Uint8Array.from(bytes),
@@ -492,11 +518,11 @@ async function recordSession(send, extensionId) {
 }
 
 /**
- * "Stop fill for this session", sent from the real side panel. The button is hidden until
- * sign-in, so the panel's own message is sent directly. It
- * shows the lock-out holds. Stopping a fill in progress is E3 and is not shown here.
+ * Open the real side panel. Its "Stop fill and recording for this session" button is hidden until
+ * sign-in, so the caller sends the panel's own messages with `ask`. Stopping a fill in progress is
+ * E3 and is not shown here.
  */
-async function stopFill(send, extensionId) {
+async function openPanel(send, extensionId) {
   const url = `chrome-extension://${extensionId}/panel.html`;
   const opener = await openPage(send, url);
   const {targetInfos: before} = await send('Target.getTargets');
@@ -508,7 +534,10 @@ async function stopFill(send, extensionId) {
     (await send('Runtime.evaluate', {awaitPromise: true, returnByValue: true, expression}, sessionId)).result.value;
   const ask = async action =>
     (await inPanel(`chrome.runtime.sendMessage({type: 'synthetic-fill', action: '${action}'})`))?.state ?? null;
-  return {states: {before: await ask('probe'), stop: await ask('kill'), open_after: await ask('open')}, inPanel};
+  // Listen from the start: someone may sign in before they are asked to.
+  await waitFor('the sign-in form', () => inPanel(`Boolean(document.querySelector('#signin'))`));
+  await inPanel(`document.querySelector('#signin').addEventListener('submit', () => { globalThis.__m5Submitted = true; })`);
+  return {inPanel, ask};
 }
 
 /**
@@ -516,7 +545,6 @@ async function stopFill(send, extensionId) {
  * panel hides its form once Clerk accepts the sign-in, even with no local Box running.
  */
 export async function waitForSignIn(inPanel) {
-  await inPanel(`document.querySelector('#signin').addEventListener('submit', () => { globalThis.__m5Submitted = true; })`);
   console.log('JOHN: sign in now, in the CosmaBot side panel of the open Chrome window. Waiting up to 5 minutes.');
   await waitFor('the sign-in', () => inPanel(`globalThis.__m5Submitted === true
     && document.querySelector('#signin').hidden && !document.querySelector('#status').textContent.startsWith('Working')`),

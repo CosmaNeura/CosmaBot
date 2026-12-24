@@ -573,6 +573,7 @@ def watch_inputs() -> dict[str, Any]:
         "steps": {
             "before_consent": step("needs_consent"), "recording": step("recording", 5, 2),
             "paused": step("paused"), "after_stop": step("needs_consent"),
+            "before_kill": step("recording", 5, 2), "after_kill": step("paused") | {"resume_offered": False},
         },
         "dumpMarkers": ["page_text"],
         "fillStates": {"before": "disabled", "stop": "killed", "open_after": "killed"},
@@ -595,6 +596,11 @@ def test_watch_passes_with_and_without_a_mac_store() -> None:
         ("steps.paused.actions", 1, "nothing_recorded_while_paused"),
         ("steps.paused.state", "recording", "nothing_recorded_while_paused"),
         ("steps.after_stop.dom_events", 1, "nothing_recorded_after_stop"),
+        ("steps.before_kill.actions", 0, "recording_stopped_by_kill"),  # nothing was recording to stop
+        ("steps.after_kill.state", "recording", "recording_stopped_by_kill"),
+        ("steps.after_kill.actions", 1, "recording_stopped_by_kill"),
+        ("steps.after_kill.dom_events", 1, "recording_stopped_by_kill"),
+        ("steps.after_kill.resume_offered", True, "recording_stopped_by_kill"),
         ("dumpMarkers", ["page_text", "password"], "no_typed_text_in_raw_store"),
         ("fillStates.before", "killed", "fill_locked_out"),
         ("fillStates.stop", None, "fill_locked_out"),
@@ -675,3 +681,93 @@ def test_runbook_pins_every_helper_script_as_it_is_now() -> None:
         f"scripts/cosmabot/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest() for path in SCRIPTS.glob("m5-*")
     }
     assert len(actual) == 4 and pins == actual
+
+
+RUNBOOK = SCRIPTS.parents[1] / "docs" / "cosmabot" / "m5-gate-runbook.md"
+
+
+@pytest.fixture
+def pinned_run(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """The runbook's own preflight, against an invented repository where `main` moved on after the pin."""
+    origin, home = tmp_path / "origin", tmp_path / "home"
+    origin.mkdir()
+    home.mkdir()
+    env = os.environ | {"HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*args: str) -> str:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        return subprocess.run(["git", *identity, *args], cwd=origin, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    (origin / "product.txt").write_text("reviewed")
+    git("add", ".")
+    git("commit", "-qm", "pinned")
+    pin = git("rev-parse", "HEAD")
+    (origin / "product.txt").write_text("merged later")
+    (origin / "later.txt").write_text("merged later")
+    (origin / "scripts" / "cosmabot").mkdir(parents=True)
+    for helper in SCRIPTS.glob("m5-*"):
+        (origin / "scripts" / "cosmabot" / helper.name).write_bytes(helper.read_bytes())
+    git("add", ".")
+    git("commit", "-qm", "later")
+    page = RUNBOOK.read_text(encoding="utf-8")
+    clone = page.split("```bash\n")[1].split("```")[0]
+    pinned = next(line for line in clone.splitlines() if line.startswith("PINNED="))
+    assert len(pinned) == len("PINNED=") + 40 and page.count(pinned.removeprefix("PINNED=")) == 2
+    clone = clone.replace("https://github.com/CosmaNeura/CosmaBot.git", str(origin)).replace(pinned, f"PINNED={pin}")
+    subprocess.run(["bash", "-c", clone], env=env, check=True, capture_output=True)
+    return home / "cosmabot-m5-run", env
+
+
+def check_code(run: Path, env: dict[str, str], first: str = ":") -> list[str]:
+    done = subprocess.run(
+        ["bash", "-c", f'source "{run}/env.sh"\n{first}\ncheck_code'], env=env, capture_output=True, text=True, check=False
+    )
+    return [line.split(": ")[1].split(" ")[0] for line in done.stdout.splitlines() if line.startswith(("tested", "helper"))]
+
+
+def test_runbook_tests_the_pinned_commit_even_after_main_moved_on(pinned_run: tuple[Path, dict[str, str]]) -> None:
+    run, env = pinned_run
+    checkout = run / "raw" / "CosmaBot"
+    assert (checkout / "product.txt").read_text() == "reviewed"
+    assert not (checkout / "later.txt").exists()
+    assert check_code(run, env) == ["exactly", "as"]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("echo x >>product.txt", ["CHANGED", "as"]),
+        ("echo x >>product.txt; git add product.txt", ["CHANGED", "as"]),
+        ("echo x >extra.py", ["CHANGED", "as"]),
+        ("mkdir -p scripts/cosmabot; echo x >scripts/cosmabot/json.py", ["CHANGED", "as"]),
+        ("git checkout -q --detach origin/main", ["CHANGED", "as"]),
+        ("git() { [ \"$1\" != status ] && command git \"$@\"; }", ["CHANGED", "as"]),  # a failed look is not a clean one
+        ("echo x >>scripts/cosmabot/m5-fit-check.py", ["exactly", "CHANGED"]),
+        ("rm scripts/cosmabot/m5-joint-egress.mjs", ["exactly", "CHANGED"]),
+    ],
+)
+def test_runbook_refuses_any_other_code(pinned_run: tuple[Path, dict[str, str]], change: str, expected: list[str]) -> None:
+    run, env = pinned_run
+    assert check_code(run, env, change) == expected
+
+
+def test_runbook_checks_the_code_before_and_after_the_run() -> None:
+    blocks = [part.split("```")[0] for part in RUNBOOK.read_text(encoding="utf-8").split("```bash\n")[1:]]
+    checks = [i for i, block in enumerate(blocks) if "  check_code\n" in block or " check_code;" in block]
+    collects = [i for i, block in enumerate(blocks) if "m5-collect-results.sh \"$RUN\"" in block]
+    assert checks == [1, len(blocks) - 1] and collects == [len(blocks) - 1]
+    assert blocks[-1].index("check_code") < blocks[-1].index("m5-collect-results.sh")
+
+
+def test_runbook_preflight_never_touches_another_repository_when_the_clone_fails(tmp_path: Path) -> None:
+    clone = RUNBOOK.read_text(encoding="utf-8").split("```bash\n")[1].split("```")[0]
+    clone = clone.replace("https://github.com/CosmaNeura/CosmaBot.git", str(tmp_path / "missing"))
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "git").write_text(f'#!/bin/sh\necho "$1" >>"{tmp_path}/git-calls"\nexit 128\n')
+    (tools / "git").chmod(0o755)
+    env = os.environ | {"HOME": str(tmp_path), "PATH": f"{tools}:{os.environ['PATH']}"}
+    done = subprocess.run(["bash", "-c", clone], env=env, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert done.returncode == 1 and "STOP: no checkout" in done.stdout
+    assert (tmp_path / "git-calls").read_text() == "clone\n"
