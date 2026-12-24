@@ -10,8 +10,11 @@ import {
   openExtensionRecipeStore,
   persistWatchDump,
 } from './recipes/index.mjs';
+import {createSpineWiring} from './recipes/spine-wiring.mjs';
 
 const config = __CLERK_CONFIG__;
+// G1 spine: off unless built with COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED=1.
+const desktopPairing = __DESKTOP_PAIRING__ === true;
 // Register tab listeners synchronously at worker startup. On macOS the host
 // must confirm custody before the worker broadcasts recording consent.
 let mac = true;
@@ -37,7 +40,10 @@ const watch = createWatchWorker({
   openRawSession: (expiresAt, lost) => openMacRawSession(chrome.runtime, expiresAt, lost),
   async finishSession(dump) {
     const store = await getRecipeStore();
-    return persistWatchDump(dump, {store, embedder});
+    const result = await persistWatchDump(dump, {store, embedder});
+    // Not awaited: the stop reply is not delayed, and result is returned unchanged.
+    void spine.afterPersist(result, store);
+    return result;
   },
 });
 
@@ -69,6 +75,9 @@ const fill = createFillWorker({
   }
 });
 chrome.runtime.onConnect.addListener(fill.connect);
+const spine = createSpineWiring({
+  enabled: desktopPairing, runtime: chrome.runtime, fill, storage: chrome.storage.session,
+});
 
 async function recipesStatus() {
   try {
@@ -92,11 +101,14 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     return true;
   }
   if (message?.type === 'synthetic-fill') {
-    fill.request(message, sender).then(reply, () => reply({state: 'refused'}));
+    spine.guardFill(message, () => fill.request(message, sender))
+      .then(reply, () => reply({state: 'refused'}));
     return true;
   }
   const handle = async () => {
-    if (message?.type === 'sign-out' && panelSender(sender)) await fill.request({action: 'pause'}, sender);
+    if (message?.type === 'sign-out' && panelSender(sender)) {
+      await spine.guardFill({action: 'pause'}, () => fill.request({action: 'pause'}, sender));
+    }
     return handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture, recipesStatus});
   };
   handle().then(reply, () => reply({state: 'request_refused'}));
@@ -107,3 +119,4 @@ chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true}).catch(() => {}
 // Test/dev hook (service worker global). Synthetic sessions only.
 globalThis.__cosmabotWatchDump = (tabId, origin) => watch.dump(tabId, origin);
 globalThis.__cosmabotRecipeStatus = () => recipesStatus();
+globalThis.__cosmabotSpineStatus = () => spine.status();

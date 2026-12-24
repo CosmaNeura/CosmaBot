@@ -125,3 +125,36 @@ test('http path returns schema errors fail closed for malformed bodies', async (
     await server.close();
   }
 });
+
+test('an aborted signal stops a ticket exchange before it reaches the source; a live one does not', async (t) => {
+  const server = await startFakeTicketLoopbackServer();
+  t.after(() => server.close());
+  const client = createTicketTransportClient({baseUrl: server.baseUrl, enabled: true});
+  const stopped = new AbortController();
+  stopped.abort();
+  await assert.rejects(
+    client.requestTicket({ticketId: 'synth-ticket-openemr-lab-001', idempotencyKey: 'synth-idem-abort-1', signal: stopped.signal}),
+    {code: 'aborted'},
+  );
+  await assert.rejects(
+    client.acknowledgeTicket({
+      ticketId: 'synth-ticket-openemr-lab-001', idempotencyKey: 'synth-idem-abort-2',
+      deliverIdempotencyKey: 'synth-idem-abort-1', signal: stopped.signal,
+    }),
+    {code: 'aborted'},
+  );
+  assert.deepEqual(server.source.recorded_acks(), []);
+
+  const live = new AbortController();
+  const ticket = await client.requestTicket({
+    ticketId: 'synth-ticket-openemr-lab-001', idempotencyKey: 'synth-idem-abort-3', signal: live.signal,
+  });
+  assert.equal(ticket.message_type, 'ticket.deliver');
+  // Aborting while the request is in flight rejects the call.
+  const inflight = new AbortController();
+  const pending = client.requestTicket({
+    ticketId: 'synth-ticket-openemr-lab-002', idempotencyKey: 'synth-idem-abort-4', signal: inflight.signal,
+  });
+  inflight.abort();
+  await assert.rejects(pending);
+});

@@ -4,7 +4,7 @@
  * Pairing defaults OFF; only health/handshake reply when off
  * (docs/flight-plans/extension-and-desktop.md §4).
  */
-import {validateRecipe} from '../../extension/src/recipes/validate.mjs';
+import {hostRecipeMetadata} from '../../extension/src/recipes/host-metadata.mjs';
 import {PROTOCOL_VERSION, HOST_NAME, PAIRING_REQUIRED_KINDS} from './constants.mjs';
 import {createPairingState, PairingError} from './pairing.mjs';
 import {parseRequest, SchemaError} from './schema.mjs';
@@ -12,6 +12,9 @@ import {createBoundedRelay, RelayError} from './relay.mjs';
 import {createMemoryWatchdog, WatchdogError} from './watchdog.mjs';
 import {assertModelProvider, ProviderError} from './providers/provider.mjs';
 import {createStubModelProvider} from './providers/stub.mjs';
+import {
+  TicketHandoffError, assertTicketOption, handOffTicket, isTicketableRequestId,
+} from './ticket-handoff.mjs';
 
 /**
  * @param {{
@@ -24,12 +27,18 @@ import {createStubModelProvider} from './providers/stub.mjs';
  *   maxSwapGrowthBytes?: number,
  *   readMemory?: () => {rssBytes: number, swapUsedBytes: number},
  *   pollIntervalMs?: number,
+ *   ticket?: {transport: import('../ticket-transport/transport.mjs').TicketTransport, ticketId: string},
  * }} [options]
  */
 export function createRuntimeHost(options = {}) {
   const pairing = createPairingState({enabled: options.pairingEnabled === true});
   const provider = options.provider ?? createStubModelProvider();
   assertModelProvider(provider);
+  const ticket = assertTicketOption(options.ticket);
+  // The stub skips the recipe check, so it must never be able to earn a ticket.
+  if (ticket && provider.id === 'stub') {
+    throw new TicketHandoffError('bad_config', 'ticket hand-off needs a non-stub provider');
+  }
 
   const relay = createBoundedRelay({
     maxInFlight: options.maxInFlight,
@@ -108,6 +117,9 @@ export function createRuntimeHost(options = {}) {
       };
     }
     if (request.kind === 'model.infer') {
+      if (ticket && !isTicketableRequestId(request.id)) {
+        throw new SchemaError('bad_request', 'request id cannot key a ticket');
+      }
       const prompt = providerPrompt(request.payload.prompt);
       const inference = await watchdog.run(
         async (jobSignal) => provider.complete({prompt, signal: jobSignal}),
@@ -116,29 +128,32 @@ export function createRuntimeHost(options = {}) {
       if (typeof inference?.text !== 'string') {
         throw new ProviderError('bad_response', 'model provider returned no text');
       }
+      const result = {text: inference.text, provider: provider.id};
+      if (ticket) result.ticket = await handOffTicket(ticket, request.id, signal);
       return {
         version: PROTOCOL_VERSION,
         id: request.id,
         ok: true,
         kind: 'model.infer',
-        result: {
-          text: inference.text,
-          provider: provider.id,
-        },
+        result,
       };
     }
     throw new SchemaError('bad_type', `unsupported kind ${request.kind}`);
   }
 
-  /** Only closed-enum action kinds from a valid recipe cross into a real model service. */
+  /**
+   * Only closed-enum action kinds from a stored-shape recipe cross into a real
+   * model service. The fence is the extension's own hostRecipeMetadata.
+   */
   function providerPrompt(prompt) {
     if (provider.id === 'stub') return prompt;
     let recipe;
     try { recipe = JSON.parse(prompt); } catch { /* refused below */ }
-    if (!validateRecipe(recipe).ok) {
+    const checked = hostRecipeMetadata(recipe);
+    if (!checked.ok) {
       throw new SchemaError('bad_request', 'expected a structured recipe');
     }
-    return JSON.stringify({actions: recipe.actions.map(action => action.kind)});
+    return JSON.stringify({actions: checked.metadata.actions.map(action => action.kind)});
   }
 
   return {
@@ -168,7 +183,8 @@ function failureResponse(id, error) {
     error instanceof PairingError ||
     error instanceof RelayError ||
     error instanceof WatchdogError ||
-    error instanceof ProviderError;
+    error instanceof ProviderError ||
+    error instanceof TicketHandoffError;
   return {
     version: PROTOCOL_VERSION,
     id: id ?? null,

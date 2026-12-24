@@ -115,6 +115,11 @@ test('paired non-stub model receives only action kinds from validated recipes', 
       nearest_interactive: {role: null, name: null, tag: null}, locator: {css: null, tag: null}}}],
     outcome: {end_screen: 0, success: true, signal: 'unknown'},
   };
+  // A kept title or label is page text: schema-valid, but not the stored #462 shape.
+  assert.equal((await infer(JSON.stringify(recipe))).error.code, 'bad_request');
+  assert.deepEqual(calls, []);
+  recipe.screens[0].title = '';
+  recipe.actions[0].target.name = null;
   assert.equal((await infer(JSON.stringify(recipe))).ok, true);
   assert.deepEqual(calls, [{actions: ['click']}]);
 });

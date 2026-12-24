@@ -48,7 +48,7 @@ function assertLoopbackBaseUrl(baseUrl) {
   return `http://127.0.0.1${port ? `:${port}` : ''}`;
 }
 
-function postJson(baseUrl, path, bodyBytes, requestImpl) {
+function postJson(baseUrl, path, bodyBytes, requestImpl, signal) {
   const target = new URL(path, `${baseUrl}/`);
   return new Promise((resolve, reject) => {
     const req = requestImpl(
@@ -58,6 +58,7 @@ function postJson(baseUrl, path, bodyBytes, requestImpl) {
         port: target.port,
         path: target.pathname,
         method: 'POST',
+        ...(signal ? {signal} : {}),
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': bodyBytes.byteLength,
@@ -90,8 +91,8 @@ function postJson(baseUrl, path, bodyBytes, requestImpl) {
 /**
  * Seam the CB-03 (or later) runtime host will call.
  * @typedef {object} TicketTransport
- * @property {(input: {ticketId: string, idempotencyKey: string, purpose?: string}) => Promise<object>} requestTicket
- * @property {(input: {ticketId: string, idempotencyKey: string, deliverIdempotencyKey: string}) => Promise<object>} acknowledgeTicket
+ * @property {(input: {ticketId: string, idempotencyKey: string, purpose?: string, signal?: AbortSignal}) => Promise<object>} requestTicket
+ * @property {(input: {ticketId: string, idempotencyKey: string, deliverIdempotencyKey: string, signal?: AbortSignal}) => Promise<object>} acknowledgeTicket
  * @property {() => boolean} isEnabled
  */
 
@@ -111,10 +112,11 @@ export function createTicketTransportClient(options) {
   const flag = createTransportFlag({enabled: options.enabled === true});
   const requestImpl = options.requestImpl ?? httpRequest;
 
-  async function exchange(path, message) {
+  async function exchange(path, message, signal) {
     flag.assertEnabled();
+    if (signal?.aborted) throw new TicketTransportError('aborted', 'ticket exchange aborted');
     const body = encodeMessage(message);
-    const response = await postJson(baseUrl, path, body, requestImpl);
+    const response = await postJson(baseUrl, path, body, requestImpl, signal);
     const parsed = parseMessage(response.body);
     return parsed;
   }
@@ -129,7 +131,7 @@ export function createTicketTransportClient(options) {
     /**
      * Request a synthetic ticket from the cloud-side source (fake today).
      */
-    async requestTicket({ticketId, idempotencyKey, purpose = 'fill_eval'} = {}) {
+    async requestTicket({ticketId, idempotencyKey, purpose = 'fill_eval', signal} = {}) {
       const message = {
         schema_version: SCHEMA_VERSION,
         message_type: MESSAGE_TYPE_REQUEST,
@@ -137,7 +139,7 @@ export function createTicketTransportClient(options) {
         idempotency_key: idempotencyKey,
         purpose,
       };
-      const result = await exchange('/v1/ticket/request', message);
+      const result = await exchange('/v1/ticket/request', message, signal);
       if (result.message_type === MESSAGE_TYPE_ERROR) {
         return result;
       }
@@ -149,7 +151,7 @@ export function createTicketTransportClient(options) {
     /**
      * Ack a delivered ticket. Records once per idempotency key on the source.
      */
-    async acknowledgeTicket({ticketId, idempotencyKey, deliverIdempotencyKey} = {}) {
+    async acknowledgeTicket({ticketId, idempotencyKey, deliverIdempotencyKey, signal} = {}) {
       const message = {
         schema_version: SCHEMA_VERSION,
         message_type: MESSAGE_TYPE_ACK,
@@ -157,7 +159,7 @@ export function createTicketTransportClient(options) {
         idempotency_key: idempotencyKey,
         deliver_idempotency_key: deliverIdempotencyKey,
       };
-      const result = await exchange('/v1/ticket/ack', message);
+      const result = await exchange('/v1/ticket/ack', message, signal);
       if (result.message_type === MESSAGE_TYPE_ERROR) {
         return result;
       }

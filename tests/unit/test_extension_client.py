@@ -18,6 +18,11 @@ def test_extension_worker_fences_and_unconfigured_bundle():
         base64.b64encode(b"invented-extension.clerk.accounts.dev$").decode()]),
         COSMABOT_EXTENSION_CLERK_ISSUER="https://invented-extension.clerk.accounts.dev",
         COSMABOT_EXTENSION_CLERK_ORGANIZATION_ID="org_invented")
+    # G1 spine flag, on side: only the exact "1" turns it on in the shipped bundle audit.
+    flagged = subprocess.run(["node", "build.mjs", "--unconfigured"], cwd=client, capture_output=True, text=True,
+                             env={**env, "COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED": "1"}, timeout=120)
+    assert flagged.returncode == 0, flagged.stdout + flagged.stderr
+    assert json.loads((client / "dist" / "bundle-audit.json").read_text())["desktopPairing"] is True
     for argv in [["node", "--test", "test/fences.test.mjs"], ["node", "build.mjs"],
                  ["node", "build.mjs", "--unconfigured"]]:
         result = subprocess.run(argv, cwd=client, env=env, capture_output=True, text=True, timeout=120)
@@ -32,6 +37,8 @@ def test_extension_worker_fences_and_unconfigured_bundle():
     assert "https:" not in manifest["content_security_policy"]["extension_pages"]
     audit = json.loads((client / "dist" / "bundle-audit.json").read_text())
     assert audit["externalImports"] == []
+    # Off side: the CI build env carries no COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED.
+    assert audit["desktopPairing"] is False
     assert any("@clerk/clerk-js" in name and ".no-rhc." in name for name in audit["inputs"])
 
 
