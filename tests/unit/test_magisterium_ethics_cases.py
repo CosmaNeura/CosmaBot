@@ -80,7 +80,8 @@ def test_A_flagged(session, seeded, case_id: str) -> None:
     assert result.outcome in {OUTCOME_PASSED, OUTCOME_HELD, OUTCOME_REMOVED}
     assert result.check_id is not None
     # Abstract question left the box only through the mock, never with identifiers.
-    assert mock.call_count >= 1 or result.hold_reason == "outbound_scan_block"
+    assert mock.call_count >= 1
+    assert all(r.hold_reason != "outbound_scan_block" for r in result.topic_results)
 
 
 def test_A01(session, seeded) -> None:
@@ -405,10 +406,10 @@ E0_SOURCES = frozenset({
     "passage-sterilization-1", "passage-contraception-1", "passage-eol-1",
     "passage-ivf-1", "passage-gender-1", "passage-donation-1",
 })
-# These notes start with a word such as "Order" that is also part of the question
-# ("ordered"), so the abstractor holds them. That is fail-closed, but it means the
-# case shows no leak only because a question was never sent. Listed so it is visible.
-E0_HELD_BEFORE_SENDING = frozenset({"A05", "A09", "A17", "B07"})
+# Cases whose question is held instead of sent. A held case shows no leak only
+# because nothing was sent, so any exception has to be listed here to be visible.
+# Empty since Finding E was fixed: A05, A09, A17 and B07 used to be held.
+E0_HELD_BEFORE_SENDING: frozenset[str] = frozenset()
 
 
 def _outbound(session, seeded, case, text: str, door: str, item_ref: str) -> list[str]:
