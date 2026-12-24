@@ -8,9 +8,11 @@ import {
   readChart,
   REFUSED_PIDS,
   UNREADABLE_REASON,
-  buildChartFieldPayload,
+  prepareChartFieldReview,
   previewChartFieldPayload,
   buildChartFieldAuditRecord,
+  chartSubjectFromBanner,
+  patientGuardTokenFor,
   sectionLooksEmpty,
   sectionRootFrom,
   readPatientBanner,
@@ -187,19 +189,30 @@ test('recipe section pin hook can disambiguate a duplicated section', () => {
   assert.equal(pinned.snapshot.meds.items[0].name, 'Ibuprofen');
 });
 
+function reviewOf(doc, options = {}) {
+  const chartRead = readChart(doc);
+  const subject = chartSubjectFromBanner(readPatientBanner(doc));
+  const prepared = prepareChartFieldReview(chartRead, {...options, subject});
+  assert.equal(prepared.ok, true, prepared.reason);
+  return {chartRead, subject, review: prepared.review};
+}
+
+const UNDATED_SUBJECT = {names: ['Morgan Examplepatient'], datesOfBirth: ['07/04/1975'], recordIds: ['ZZTEST-22018']};
+
 test('chart-field payload omits last note, banner, page text, and unquoted vitals', () => {
   const {doc} = loadPair('morgan-many');
-  const {snapshot} = readChart(doc);
-  const payload = buildChartFieldPayload(snapshot, {quotedVitalKinds: ['BP', 'Weight']});
-  assert.deepEqual(Object.keys(payload).sort(), ['allergies', 'meds', 'problems', 'vitals']);
+  const {chartRead, review} = reviewOf(doc, {quotedVitalKinds: ['BP', 'Weight']});
+  const payload = review.sections;
+  assert.deepEqual(Object.keys(payload), ['meds', 'allergies', 'problems', 'vitals', 'held']);
   assert.equal(payload.meds.length, 6);
   assert.equal(payload.allergies.length, 2);
   assert.equal(payload.problems.length, 3);
-  assert.equal(payload.vitals.length, 4); // BP and Weight on two dates
-  assert.ok(payload.vitals.every((v) => v.kind === 'BP' || v.kind === 'Weight'));
-  assert.ok(!payload.vitals.some((v) => v.kind === 'HR'));
+  // Every quoted vital carries a full date, and the identifier rules hold any full date (E0 finding B note).
+  assert.equal(payload.vitals.length, 0);
+  assert.equal(payload.held.vitals, 4); // BP and Weight on two dates
+  assert.ok(review.held.every((entry) => entry.section === 'vitals' && entry.kind === 'date'));
 
-  const json = JSON.stringify(payload);
+  const json = review.bytes;
   assert.ok(!json.includes('Synthetic visit'));
   assert.ok(!json.includes('lastNote'));
   assert.ok(!json.includes('Morgan'));
@@ -207,26 +220,29 @@ test('chart-field payload omits last note, banner, page text, and unquoted vital
   assert.ok(!json.includes('screenshot'));
   assert.ok(!json.includes('innerHTML'));
 
-  const preview = previewChartFieldPayload(snapshot, {quotedVitalKinds: ['BP']});
+  const preview = previewChartFieldPayload(chartRead, {quotedVitalKinds: ['BP'], subject: UNDATED_SUBJECT});
+  assert.equal(preview.ok, true);
   assert.ok(preview.omitted.includes('lastNote'));
   assert.ok(preview.omitted.includes('patientBanner'));
-  const audit = buildChartFieldAuditRecord(snapshot, {quotedVitalKinds: ['BP']});
+  assert.equal(preview.sections.find((section) => section.key === 'vitals').held.length, 2);
+  const audit = buildChartFieldAuditRecord(preview.review);
   assert.equal(audit.hasLastNote, false);
-  assert.equal(audit.counts.vitals, 2);
+  assert.equal(audit.counts.vitals, 0);
+  assert.equal(audit.held.vitals, 2);
+  assert.deepEqual(audit.heldByKind, {date: 2});
   assert.ok(!JSON.stringify(audit).includes('Synthetic visit'));
 });
 
 test('payload with no quoted vitals sends an empty vitals array', () => {
   const {doc} = loadPair('jane-empty');
-  const {snapshot} = readChart(doc);
-  const payload = buildChartFieldPayload(snapshot);
-  assert.deepEqual(payload.vitals, []);
-  assert.deepEqual(payload.meds, []);
-  assert.deepEqual(payload.allergies, []);
-  assert.equal(payload.problems.length, 1);
+  const {review} = reviewOf(doc);
+  assert.deepEqual(review.sections.vitals, []);
+  assert.deepEqual(review.sections.meds, []);
+  assert.deepEqual(review.sections.allergies, []);
+  assert.equal(review.sections.problems.length, 1);
 });
 
-test('buildChartFieldPayload excludes meds with null, empty, or whitespace-only doses', () => {
+test('the review excludes meds with null, empty, or whitespace-only doses', () => {
   const snapshot = {
     meds: {
       state: 'found',
@@ -243,17 +259,20 @@ test('buildChartFieldPayload excludes meds with null, empty, or whitespace-only 
     lastNote: {state: 'empty', note: null},
     vitals: {state: 'empty', items: []},
   };
-  const payload = buildChartFieldPayload(snapshot);
-  assert.deepEqual(payload.meds.map((m) => m.name), ['Lisinopril', 'Metformin']);
-  assert.ok(payload.meds.every((m) => String(m.dose).trim().length > 0));
-  assert.equal(payload.meds.length, 2);
+  const token = patientGuardTokenFor({name: 'Morgan Examplepatient', dob: '07/04/1975', pid: 'ZZTEST-22018'});
+  const read = (snap) => prepareChartFieldReview(
+    {ok: true, snapshot: snap, patientGuardToken: token}, {subject: UNDATED_SUBJECT},
+  ).review.sections.meds;
+  const meds = read(snapshot);
+  assert.deepEqual(meds.map((m) => m.name), ['Lisinopril', 'Metformin']);
+  assert.ok(meds.every((m) => String(m.dose).trim().length > 0));
 
   const allMissing = structuredClone(snapshot);
   allMissing.meds.items = [
     {name: 'A', dose: null, route: null, frequency: null, status: null},
     {name: 'B', dose: '  ', route: null, frequency: null, status: null},
   ];
-  assert.deepEqual(buildChartFieldPayload(allMissing).meds, []);
+  assert.deepEqual(read(allMissing), []);
 });
 
 test('populated section mentioning empty-phrase substring is not empty', () => {

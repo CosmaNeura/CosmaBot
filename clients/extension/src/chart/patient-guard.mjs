@@ -79,13 +79,21 @@ export function computePatientGuardToken(doc) {
   if (!banner.pid || (!banner.name && !banner.dob)) {
     return {ok: false, reason: 'banner-incomplete'};
   }
+  return {ok: true, token: patientGuardTokenFor(banner)};
+}
+
+/**
+ * The patient-guard token for banner values. The one place its material is built, so the chart read
+ * and the chart-field subject can be compared.
+ * @param {{name?: string|null, dob?: string|null, pid?: string|null}} values
+ */
+export function patientGuardTokenFor({name, dob, pid}) {
   const material = [
-    normalizeLabel(banner.name || ''),
-    normalizeLabel(banner.dob || ''),
-    String(banner.pid || ''),
+    normalizeLabel(name || ''),
+    normalizeLabel(dob || ''),
+    String(pid || ''),
   ].join('|');
-  const token = sha256Short(material, 32);
-  return {ok: true, token};
+  return sha256Short(material, 32);
 }
 
 function findBanner(doc) {
@@ -139,4 +147,16 @@ function extractPid(banner, text) {
   if (preferred) return preferred[1];
   const mrn = text.match(MRN_RE);
   return mrn ? mrn[1] : null;
+}
+
+/**
+ * The known values the chart-field identifier check looks for, from a banner read. Held in memory for
+ * one check; never store, log or send it. A refused banner gives null (nothing can be checked).
+ * @param {ReturnType<typeof readPatientBanner>} banner
+ * @returns {import('./identifiers.mjs').Subject | null}
+ */
+export function chartSubjectFromBanner(banner) {
+  if (!banner || banner.refused) return null;
+  const one = (value) => (typeof value === 'string' && value.trim() ? [value] : []);
+  return {names: one(banner.name), datesOfBirth: one(banner.dob), recordIds: one(banner.pid)};
 }
