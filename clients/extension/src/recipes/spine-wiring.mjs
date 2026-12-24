@@ -54,14 +54,14 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
   }
 
   /**
-   * Run a fill request. Kill, Pause, Take over and sign-out stop the relay first,
-   * synchronously, before the fill worker handles them (even before its sender check).
+   * Run a fill request. Kill, Pause and Take over stop the relay first,
+   * synchronously, before the fill worker handles them (even before its sender
+   * check, so it errs toward stopping). Sign-out reaches the fill worker as Pause.
    * @param {{action?: string}} message
-   * @param {{signOut?: boolean}} context
    * @param {() => Promise<any>} run
    */
-  async function guardFill(message, context, run) {
-    const halting = context?.signOut === true || HALTING_ACTIONS.includes(message?.action);
+  async function guardFill(message, run) {
+    const halting = HALTING_ACTIONS.includes(message?.action);
     if (!halting) return run();
     haltsPending++;
     relay.stop();

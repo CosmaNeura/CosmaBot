@@ -23,15 +23,6 @@ function deepEqual(a, b) {
   return keysA.every(key => Object.prototype.hasOwnProperty.call(b, key) && deepEqual(a[key], b[key]));
 }
 
-function hasNoPageText(recipe) {
-  for (const screen of recipe.screens) {
-    if (screen.title !== '') return false;
-    if (screen.landmarks.some(landmark => landmark.name !== undefined && landmark.name !== null)) return false;
-  }
-  return recipe.actions.every(action =>
-    action.target.name === null && action.target.nearest_interactive.name === null);
-}
-
 /** Rebuilt from the schema's keys only, never spread from the input. */
 function rebuild(recipe) {
   return {
@@ -72,9 +63,10 @@ function rebuild(recipe) {
  */
 export function hostRecipeMetadata(recipe) {
   if (!validateRecipe(recipe).ok) return {ok: false, reason: 'schema'};
-  // The #462 strip must change nothing: every role, tag, css and url_pattern is already bare.
+  // The #462 strip must change nothing. It sets every title to '' and every name
+  // to null, and reduces role, tag, css and url_pattern to bare structure, so a
+  // no-op strip means no page text of any kind is left.
   if (!deepEqual(stripPhi(recipe), recipe)) return {ok: false, reason: 'not_stripped'};
-  if (!hasNoPageText(recipe)) return {ok: false, reason: 'page_text'};
   return {ok: true, metadata: rebuild(recipe)};
 }
 

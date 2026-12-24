@@ -101,13 +101,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     return true;
   }
   if (message?.type === 'synthetic-fill') {
-    spine.guardFill(message, {}, () => fill.request(message, sender))
+    spine.guardFill(message, () => fill.request(message, sender))
       .then(reply, () => reply({state: 'refused'}));
     return true;
   }
   const handle = async () => {
     if (message?.type === 'sign-out' && panelSender(sender)) {
-      await spine.guardFill({action: 'pause'}, {signOut: true}, () => fill.request({action: 'pause'}, sender));
+      await spine.guardFill({action: 'pause'}, () => fill.request({action: 'pause'}, sender));
     }
     return handleMessage(message, sender, {getClerk, fetcher: fetch, readFixture, recipesStatus});
   };
