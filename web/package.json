@@ -6,15 +6,18 @@
   "packageManager": "pnpm@9.15.9+sha512.68046141893c66fad01c079231128e9afb89ef87e2691d69e4d40eee228988295fd4682181bae55b58418c3a253bde65a505ec7c5f9403ece5cc3cd37dcf2531",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
-    "build:beta": "node scripts/validate-beta-build.mjs && tsc -b && vite build && node scripts/render-beta-nginx.mjs",
-    "build:enrollment": "node scripts/validate-enrollment-build.mjs && tsc -b && vite build && node scripts/render-enrollment-nginx.mjs",
+    "build": "tsc -b && vite build && node scripts/assert-no-hds-demo-in-dist.mjs",
+    "build:beta": "node scripts/validate-beta-build.mjs && tsc -b && vite build && node scripts/render-beta-nginx.mjs && node scripts/assert-no-hds-demo-in-dist.mjs",
+    "build:enrollment": "node scripts/validate-enrollment-build.mjs && tsc -b && vite build && node scripts/render-enrollment-nginx.mjs && node scripts/assert-no-hds-demo-in-dist.mjs",
     "test": "vitest run",
     "preview": "vite preview",
     "ux:lab": "vite --config vite.ux-lab.config.ts",
     "ux:lab:build": "vite build --config vite.ux-lab.config.ts",
     "ux:acceptance": "vite --config vite.ux-acceptance.config.ts",
-    "ux:acceptance:build": "tsc -p ux-acceptance/tsconfig.json && vite build --config vite.ux-acceptance.config.ts"
+    "ux:acceptance:build": "tsc -p ux-acceptance/tsconfig.json && vite build --config vite.ux-acceptance.config.ts",
+    "hds-demo:lab": "vite --config vite.hds-demo-lab.config.ts",
+    "hds-demo:lab:build": "vite build --config vite.hds-demo-lab.config.ts",
+    "hds-demo:e2e": "COSMABOT_HDS_DEMO_ENABLED=true pnpm exec vite-node --config vite.hds-demo-lab.config.ts src/hds-demo/run-live-e2e.ts"
   },
   "dependencies": {
     "@clerk/react": "6.15.0",
@@ -26,9 +29,11 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "hds-lib": "git+https://github.com/healthdatasafe/hds-lib-js.git#2.138.0",
     "jsdom": "^25.0.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.3",
+    "vite-node": "3.2.4",
     "vitest": "^3.0.0"
   }
 }
