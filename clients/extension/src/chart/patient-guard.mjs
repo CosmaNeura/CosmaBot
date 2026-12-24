@@ -140,3 +140,15 @@ function extractPid(banner, text) {
   const mrn = text.match(MRN_RE);
   return mrn ? mrn[1] : null;
 }
+
+/**
+ * The known values the chart-field identifier check looks for, from a banner read. Held in memory for
+ * one check; never store, log or send it. A refused banner gives null (nothing can be checked).
+ * @param {ReturnType<typeof readPatientBanner>} banner
+ * @returns {import('./identifiers.mjs').Subject | null}
+ */
+export function chartSubjectFromBanner(banner) {
+  if (!banner || banner.refused) return null;
+  const one = (value) => (typeof value === 'string' && value.trim() ? [value] : []);
+  return {names: one(banner.name), datesOfBirth: one(banner.dob), recordIds: one(banner.pid)};
+}
