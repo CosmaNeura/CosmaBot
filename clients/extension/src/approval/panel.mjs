@@ -7,7 +7,7 @@ const messages = {
   unknown: 'Fill interrupted. Review the fixture before continuing.',
   paused: 'Fill paused.',
   manual: 'You have control of the fixture.',
-  killed: 'Fill stopped for this extension session.',
+  killed: 'Fill stopped for this extension session. Watch recording paused; recording again needs a new consent.',
   rejected: 'Fill rejected.',
   refused: 'Fill unavailable. Refresh the proposal and check the fixture.'
 };
@@ -52,7 +52,9 @@ export function attachApprovalPanel(document, send) {
     actions.retry.hidden = response?.state !== 'failed';
     actions.save.hidden = true;
     actions.pause.disabled = actions.takeover.disabled = response?.state === 'killed';
-    actions.kill.disabled = response?.state === 'killed';
+    // Kill stays available after a kill: it also stops watch recording that
+    // was started again with a fresh consent (E0 Finding C).
+    actions.kill.disabled = false;
   }
 
   async function request(action, details = {}) {
