@@ -12,3 +12,11 @@ export function resolveBuild(env, unconfigured = false) {
     return {publishableKey, organization, issuer};
   } catch { throw new Error('CosmaBot development Clerk configuration required'); }
 }
+
+/**
+ * G1 spine flag (desktop_extension_pairing_enabled) for the extension build.
+ * On only for the exact string '1'; anything else, including unset, is off.
+ */
+export function resolveDesktopPairing(env) {
+  return env?.COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED === '1';
+}

@@ -185,5 +185,10 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     }
   }
 
-  return {connect, request};
+  /** Read-only: Kill, Pause or Take over is in force (the G1 spine relay stays stopped). */
+  function halted() {
+    return stopped || state === 'killed' || state === 'paused' || state === 'manual';
+  }
+
+  return {connect, request, halted};
 }
