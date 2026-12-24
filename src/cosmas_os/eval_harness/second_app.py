@@ -435,7 +435,10 @@ class SecondAppHttpServer:
                     return
 
                 subject_id, screen, _, _ = route
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
                 if length <= 0 or length > 32_768:
                     self._send_json(400, {"ok": False, "error": "bad_body_length"})
                     return
