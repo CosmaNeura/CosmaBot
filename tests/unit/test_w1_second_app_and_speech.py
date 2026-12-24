@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import tempfile
 import unittest
@@ -163,6 +164,31 @@ class TestUnseenSecondAppServer(unittest.TestCase):
         self.assertEqual(record["_status"], "staged")
         self.assertEqual(record["medication_strength"], "Atorvastatin 20 mg tablet")
         self.assertNotIn("SYNTH-PIN-9900", json.dumps(record))
+
+    def test_a_bad_body_length_is_refused_and_the_server_keeps_answering(self) -> None:
+        body = b"submit_action=save_draft&clinical_summary=Invented+follow-up"
+        with SecondAppHttpServer(host="127.0.0.1", port=0) as srv:
+            host, port = srv.base_url.removeprefix("http://").split(":")
+            path = "/medplum/subjects/mp-401/encounter-note"
+            for length in ("abc", "", "-5", "0", "40000", str(len(body))):
+                with self.subTest(length=length):
+                    conn = http.client.HTTPConnection(host, int(port), timeout=5)
+                    conn.putrequest("POST", path)
+                    conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+                    conn.putheader("Content-Length", length)
+                    conn.endheaders()
+                    conn.send(body)
+                    resp = conn.getresponse()
+                    payload = resp.read()
+                    conn.close()
+                    if length == str(len(body)):
+                        self.assertEqual(resp.status, 200)
+                    else:
+                        self.assertEqual(resp.status, 400)
+                        self.assertEqual(json.loads(payload)["error"], "bad_body_length")
+            with urllib.request.urlopen(f"{srv.base_url}{path}/saved.json", timeout=5) as resp:
+                saved = json.loads(resp.read())["saved"]
+            self.assertEqual(saved["clinical_summary"], "Invented follow-up")
 
 
 class TestPriMock57SpeechBaselineScorer(unittest.TestCase):

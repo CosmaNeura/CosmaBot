@@ -29,7 +29,7 @@ calendar-import = [
     "icalendar==7.3.0",
 ]
 efax-inbound = [
-    "pypdf==6.21.4",
+    "pypdf==7.2.0",
 ]
 mcp = [
     "mcp==2.2.0",
