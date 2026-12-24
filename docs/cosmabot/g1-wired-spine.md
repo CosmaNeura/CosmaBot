@@ -95,9 +95,56 @@ Mutations to try (the list with the catching test goes in the commit message): d
 
 Docs: update `g1-spine-verdict.md` Finding A (now wired behind the flags, with file:line citations) and record the section 2.4 open question.
 
-## 4. Mac step (for the M5 runbook card, not edited here)
+## 4. As built (differences from the plan above)
 
-Filled in at the end of the card. It will cover:
-- Chrome starts a native host with Chrome's own environment, so the manifest `path` points at a small wrapper script that sets the env and runs `entry.mjs`.
-- The manifest's `allowed_origins` is the profile's extension id, not the test fixture's `cccc…`.
-- The memory sampling for the 16 GB fit check (§3.9).
+- `host-metadata.mjs` has no separate title and name check. The #462 strip sets every title to `''` and every name to `null`, so "the strip changes nothing" already refuses them. A separate check could not be caught by any mutation, so it was removed.
+- `guardFill(message, run)` takes no sign-out flag. `worker.mjs` sends sign-out to the fill worker as Pause, so Pause covers it.
+- Taken from the plan review's optional notes: a halt-pending counter, so a Pause still being handled by the fill worker already halts a new send; a relay timeout of 40 s, above the host's 30 s; one test that pins ticket-key reuse (the same stored recipe sent twice records one ack); and the spawned valid-env test asserts that no model and no ticket request was made.
+- `transport.mjs` checks an already-aborted signal before it sends.
+
+Files outside the brief's named places, with the reason:
+- `clients/extension/src/approval/worker.mjs`: read-only `halted()` accessor.
+- `clients/extension/build-config.mjs`, `build.mjs`: the build flag, and `desktopPairing` in `dist/bundle-audit.json`.
+- `clients/desktop/ticket-transport/transport.mjs`: optional abort `signal`.
+- `clients/desktop/runtime-host/test-fixtures/recipe-prompt.mjs`, `host.test.mjs`: the fixture now has the stored shape (no title or name), and a test shows that a kept title or name is refused.
+- `tests/unit/test_extension_client.py`: both sides of the build flag in the built bundle audit.
+- `docs/cosmabot/g1-spine-verdict.md`: Finding A status and moved citations.
+
+Checks run on this host (Linux, Dec 24, 2026):
+- `cd clients/extension && corepack pnpm test`, and `node --test test/*.test.mjs`: 158 tests, 157 pass, 1 skip (Mac-only `raw-custody.test.mjs`).
+- `cd clients/desktop/runtime-host`: lint, typecheck and build ok, and `node --test ./*.test.mjs ./providers/*.test.mjs ./native-messaging/*.test.mjs`: 107 tests, 106 pass, 1 skip (Mac-only reader).
+- `cd clients/desktop/ticket-transport && node --test ./*.test.mjs`: 13 pass.
+- `uv run ruff check src tests` clean; `uv run pyright src` 0 errors; `uv run pytest tests/unit/test_extension_client.py`: 2 passed.
+- Mutations: 49 tried, 49 caught. The list with the catching test is in the commit message of `c75dee95`.
+
+## 5. Mac step (for the M5 runbook card; the runbook itself is not edited here)
+
+John's Mac agent adds these steps to `docs/cosmabot/m5-gate-runbook.md`. Use only the MedGemma 2 E4B Q4 build already on the Mac; these steps do not pick a model. Invented patients only, and leave out OpenEMR pids 10, 2 and 7.
+
+**Known blocker to check first.** The host's memory watchdog stops a model job when the model process group's RSS goes above `DEFAULT_MAX_RSS_BYTES`, which is 2 GiB ([constants.mjs:15](../../clients/desktop/runtime-host/constants.mjs#L15)). The Dec 17 run saw 9.9 GB loaded. If the model process RSS goes above 2 GiB, every wired run will end with the watchdog's `rss_limit` refusal ([watchdog.mjs:89](../../clients/desktop/runtime-host/watchdog.mjs#L89)) and no ticket; the extension shows it as `host_error`. If that happens, record the states and the sampled peak, and stop. Changing the cap is John's decision and a separate change; this card does not change it.
+
+1. Restart the Mac. Then `sudo sysctl iogpu.wired_limit_mb=10700` (the 16 GB proxy; it resets on restart).
+2. Build the extension with the spine on: `cd clients/extension && COSMABOT_EXTENSION_ENV_FILE=<the usual dev env file> COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED=1 node build.mjs`. Check that `dist/bundle-audit.json` says `"desktopPairing": true`.
+3. Start the fake ticket source on loopback and keep its port:
+   `node --input-type=module -e "const m = await import('./clients/desktop/ticket-transport/fake-loopback.mjs'); const s = await m.startFakeTicketLoopbackServer(); console.log(s.baseUrl); process.on('SIGINT', () => { console.log(JSON.stringify(s.source.recorded_acks())); process.exit(0); });"`
+4. Serve the E4B Q4 build on `127.0.0.1` under the name `local-runtime` (for Ollama, `ollama cp <the E4B Q4 tag on the Mac> local-runtime`; Ollama listens on `127.0.0.1:11434`).
+5. Write a wrapper script, for example `~/cosmabot-runtime-host.sh`, and `chmod +x` it. Chrome starts native hosts with its own environment and a short `PATH`, so use absolute paths:
+   ```sh
+   #!/bin/sh
+   export COSMABOT_DESKTOP_EXTENSION_PAIRING_ENABLED=1
+   export COSMABOT_RUNTIME_PROVIDER=ollama
+   export COSMABOT_RUNTIME_BASE_URL=http://127.0.0.1:11434
+   export COSMABOT_TICKET_BASE_URL=http://127.0.0.1:<port from step 3>
+   export COSMABOT_TICKET_ID=synth-ticket-openemr-lab-001
+   exec <absolute path to node> <absolute path to repo>/clients/desktop/runtime-host/entry.mjs
+   ```
+   Check it by hand first: `printf '\x00\x00\x00\x00' | ~/cosmabot-runtime-host.sh; echo $?` must not print `refused to start` and must not exit 2.
+6. Register the host for the browser in use (Chrome for Testing: `~/Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts/`; Chrome: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`) as `com.cosmasos.desktop.runtime_host.loopback.json`, with `"path"` set to the wrapper script, `"type": "stdio"`, and `"allowed_origins": ["chrome-extension://dafmlbjpkdfjnchpcnghgkeckdbmofhf/"]` (the profile's extension id, not the test fixture's `cccc…`).
+7. Record swap before the run: `sysctl vm.swapusage`. Then start sampling once a second into a file until the end: `while true; do date +%s; sysctl vm.swapusage; ollama ps; sleep 1; done > ~/wired-memory.log`.
+8. Load the built extension, open the synthetic OpenEMR fixture, accept recording, do a short invented sequence (a few clicks and typing an invented value), and press Stop. Repeat 5 times; each Stop makes a new recipe and one wired call.
+9. After each Stop, in the extension service worker console: `__cosmabotSpineStatus()` must be `{state: 'ok', ticketId: 'synth-ticket-openemr-lab-001'}`. Any other state is the result to record (`host_unavailable`: check the registration and the wrapper; `host_error`: the host refused or timed out. The extension does not show the host's error code, so compare the sampled model memory with the 2 GiB cap above).
+10. Stop the sampling loop and the ticket source (Ctrl-C). The ticket source prints the recorded acks: one per run, each with idempotency key `rt-ack:<recipe id>`.
+11. Read the per-call time from Ollama's server log (`~/.ollama/logs/server.log`, the `POST "/api/generate"` lines). The median of the 5 is the mapping time.
+12. Write down the peak model memory from `ollama ps`, the swap before and after, the median, and the 5 spine states. Then remove the host manifest from step 6 and restart the Mac to clear the GPU limit.
+
+Pass (§3.9): peak 7.5 GB or less, swap does not grow, median 3,000 ms or less, and 5 of 5 runs `ok` with 5 acks.

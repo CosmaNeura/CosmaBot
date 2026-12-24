@@ -2,7 +2,8 @@
  * Gate G1 spine on synthetic fixtures: a CB-01 watch dump fixture -> CB-02
  * recipe and SQLite store -> the CB-03 host (spawned entry over real stdio, and
  * an in-process session over the same framing). CB-04 is checked beside the
- * chain: no product code hands a recipe or host reply to a ticket yet.
+ * chain here; the product wiring of recipe -> host -> ticket is proven in
+ * wired-spine.test.mjs.
  * Invented OpenEMR-style data only. No model weights, no traffic beyond this
  * host. Evidence for docs/cosmabot/g1-spine-verdict.md.
  */
