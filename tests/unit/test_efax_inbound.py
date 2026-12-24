@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import importlib
 import io
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -331,8 +332,11 @@ async def test_pdf_worker_inspects_real_invented_pdf_in_separate_process():
     out = io.BytesIO()
     writer.write(out)
     assert await validate_received_pdf(out.getvalue()) == 1
-    writer.add_js("app.alert('invented')")
+    # pypdf 7 removed add_js; add_open_action(JavaScript) writes the same
+    # document-level /Names /JavaScript tree with a /JS entry.
+    writer.add_open_action(importlib.import_module("pypdf.actions").JavaScript("app.alert('invented')"))
     bad = io.BytesIO()
     writer.write(bad)
+    assert b"/JavaScript" in bad.getvalue() and b"/JS" in bad.getvalue()
     with pytest.raises(Failure):
         await validate_received_pdf(bad.getvalue())
