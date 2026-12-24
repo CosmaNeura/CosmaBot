@@ -481,7 +481,8 @@ async function loadServiceWorker({platform = async () => ({os: 'linux'})} = {}) 
   const bundle = await build({
     absWorkingDir: new URL('..', import.meta.url).pathname,
     entryPoints: ['src/worker.mjs'], bundle: true, format: 'esm', write: false, platform: 'node',
-    define: {__CLERK_CONFIG__: '{"publishableKey":"","organization":""}'},
+    // The G1 spine stays off here; wired-spine.test.mjs drives it on and off.
+    define: {__CLERK_CONFIG__: '{"publishableKey":"","organization":""}', __DESKTOP_PAIRING__: 'false'},
     plugins: [{name: 'stub-clerk', setup(b) {
       b.onResolve({filter: /^@clerk\//}, args => ({path: args.path, namespace: 'stub-clerk'}));
       b.onLoad({filter: /.*/, namespace: 'stub-clerk'}, () => ({contents: 'export const createClerkClient = async () => null;'}));

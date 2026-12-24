@@ -18,8 +18,11 @@ function exactKeys(value, keys) {
   return own.length === want.length && own.every((key, i) => key === want[i]);
 }
 
-/** The only reply shape that counts as one recipe in, one ticket out. */
-export function isTicketedReply(reply, id, ticketId = null) {
+/**
+ * The only reply shape that counts as one recipe in, one ticket out. The host
+ * itself checks that the ticket is the configured one (ticket-handoff.mjs).
+ */
+export function isTicketedReply(reply, id) {
   if (!exactKeys(reply, ['version', 'id', 'ok', 'kind', 'result'])) return false;
   if (reply.version !== RUNTIME_PROTOCOL_VERSION || reply.id !== id || reply.ok !== true) return false;
   if (reply.kind !== 'model.infer') return false;
@@ -27,8 +30,7 @@ export function isTicketedReply(reply, id, ticketId = null) {
   if (!exactKeys(result, ['text', 'provider', 'ticket'])) return false;
   if (typeof result.text !== 'string' || typeof result.provider !== 'string') return false;
   if (!exactKeys(result.ticket, ['ticket_id', 'status'])) return false;
-  if (result.ticket.status !== 'recorded' || typeof result.ticket.ticket_id !== 'string') return false;
-  return ticketId === null || result.ticket.ticket_id === ticketId;
+  return result.ticket.status === 'recorded' && typeof result.ticket.ticket_id === 'string';
 }
 
 /**
@@ -89,11 +91,11 @@ export function createRuntimeHostRelay({runtime, enabled, isHalted, timeoutMs = 
         port.onDisconnect.addListener(() => {
           void runtime.lastError;
           open.delete(port);
-          finish(epoch === generation ? {state: 'host_unavailable'} : {state: 'halted'});
+          finish({state: 'host_unavailable'});
         });
         port.onMessage.addListener(reply => {
-          if (epoch !== generation) finish({state: 'halted'});
-          else if (isTicketedReply(reply, recipeId)) finish({state: 'ok', ticketId: reply.result.ticket.ticket_id});
+          // A stop() before this already settled the send as halted; finish ignores later calls.
+          if (isTicketedReply(reply, recipeId)) finish({state: 'ok', ticketId: reply.result.ticket.ticket_id});
           else finish({state: 'host_error'});
         });
         timer = setTimeout(() => finish({state: 'host_error'}), timeoutMs);

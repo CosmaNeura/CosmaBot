@@ -7,7 +7,9 @@
  * Plan and mutation list: docs/cosmabot/g1-wired-spine.md.
  */
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {build} from 'esbuild';
 import {buildTypingSession, PAGE_PHI_SECRETS, TYPED_SECRETS} from './fixtures/openemr-watch-session.mjs';
 import {initSqlJs, wasmBinary} from './sqljs.mjs';
 import {createMemoryPersist, createStubEmbedder, openRecipeStore, persistWatchDump, validateRecipe} from '../src/recipes/index.mjs';
@@ -18,6 +20,7 @@ import {createFillWorker} from '../src/approval/worker.mjs';
 import {resolveDesktopPairing} from '../build-config.mjs';
 import {HOST_NAME, PROTOCOL_VERSION} from '../../desktop/runtime-host/constants.mjs';
 import {createRuntimeHost} from '../../desktop/runtime-host/host.mjs';
+import {isTicketableRequestId} from '../../desktop/runtime-host/ticket-handoff.mjs';
 import {encodeFrame, tryDecodeFrame} from '../../desktop/runtime-host/native-messaging/framing.mjs';
 import {createStdioSession} from '../../desktop/runtime-host/native-messaging/session.mjs';
 import {createFakeTicketSource, startFakeTicketLoopbackServer} from '../../desktop/ticket-transport/fake-loopback.mjs';
@@ -313,6 +316,26 @@ test('the projection is rebuilt from allowed keys, and ids must fit both id patt
   assert.deepEqual(runtime.calls, []);
 });
 
+test('recipe id parity: every id the extension accepts, the host schema and the ticket keys accept too', async t => {
+  const server = await ticketServer(t);
+  const {recipe} = await persisted(t);
+  const ids = [
+    'a'.repeat(7), 'a'.repeat(8), 'a'.repeat(120), 'a'.repeat(121), 'a'.repeat(128),
+    'Ab_-0123', 'has.dot-1', 'has:colon', 'has space1', 'ünïcode-id',
+  ];
+  // The extension accepts exactly these; each must also pass the host schema and both ticket keys.
+  assert.deepEqual(ids.filter(isHostRecipeId), ['a'.repeat(8), 'a'.repeat(120), 'Ab_-0123']);
+  for (const id of ids.filter(isHostRecipeId)) {
+    assert.equal(isTicketableRequestId(id), true, id);
+    const reply = await pairedHost(server, modelProvider())
+      .handle({version: 1, id, kind: 'model.infer', payload: {prompt: JSON.stringify(recipe)}});
+    assert.equal(reply.ok, true, id);
+  }
+  // The host's ticket-key limit sits just above the extension's 120.
+  assert.equal(isTicketableRequestId('a'.repeat(121)), true);
+  assert.equal(isTicketableRequestId('a'.repeat(122)), false);
+});
+
 test('the host refuses a request id that cannot key a ticket before the model runs', async t => {
   const server = await ticketServer(t);
   const provider = modelProvider();
@@ -489,7 +512,6 @@ test('a host reply outside the ticketed shape is a host_error', async t => {
     result: {text: 'x', provider: 'synthetic-local', ticket: {ticket_id: TICKET_ID, status: 'recorded'}},
   };
   assert.equal(isTicketedReply(good, id), true);
-  assert.equal(isTicketedReply(good, id, TICKET_ID), true);
   const bad = {
     'no ticket': r => { delete r.result.ticket; },
     'wrong id': r => { r.id = 'another-recipe-id'; },
@@ -501,6 +523,7 @@ test('a host reply outside the ticketed shape is a host_error', async t => {
     'wrong version': r => { r.version = 2; },
     'wrong kind': r => { r.kind = 'health'; },
     'text not string': r => { r.result.text = 1; },
+    'ticket id not string': r => { r.result.ticket.ticket_id = 7; },
   };
   for (const [label, mutate] of Object.entries(bad)) {
     const reply = structuredClone(good);
@@ -518,7 +541,6 @@ test('a host reply outside the ticketed shape is a host_error', async t => {
     const relay = createRuntimeHostRelay({runtime, enabled: true, isHalted: () => false});
     assert.deepEqual(await relay.sendRecipe(recipe, id), {state: 'host_error'}, label);
   }
-  assert.equal(isTicketedReply(good, id, 'synth-ticket-other-0001'), false);
 });
 
 test('no reply in time: the relay disconnects and reports host_error', async t => {
@@ -687,4 +709,135 @@ test('build flag: only the exact string "1" turns the desktop pairing define on'
   }
   assert.equal(resolveDesktopPairing({}), false);
   assert.equal(resolveDesktopPairing(undefined), false);
+});
+
+// ---- The shipped service worker (src/worker.mjs) wired end to end ----------------
+
+const profile = JSON.parse(readFileSync(new URL('../local-profile.json', import.meta.url)));
+const WATCH_ORIGIN = 'http://127.0.0.1:8765';
+const PANEL_SENDER = Object.freeze({id: profile.extensionId, url: `${profile.extensionOrigin}/panel.html`});
+const tabSender = tabId => ({
+  id: profile.extensionId, url: `${WATCH_ORIGIN}/openemr-watch.html`,
+  tab: {id: tabId, url: `${WATCH_ORIGIN}/openemr-watch.html`}, frameId: 0,
+});
+
+/**
+ * Bundle and start src/worker.mjs with a stub chrome whose connectNative is
+ * `runtime` (real host behind real framing). The stub stays installed until the
+ * test ends, because the worker reads chrome.storage.local and fetch lazily.
+ */
+async function loadServiceWorker(t, {pairing, runtime}) {
+  const bundle = await build({
+    absWorkingDir: new URL('..', import.meta.url).pathname,
+    entryPoints: ['src/worker.mjs'], bundle: true, format: 'esm', write: false, platform: 'node',
+    // As build.mjs does: sql.js's Node-only branches get the stub, so it loads the packaged wasm.
+    alias: {fs: './sqljs-node-stub.mjs', path: './sqljs-node-stub.mjs', crypto: './sqljs-node-stub.mjs'},
+    // sql.js reads __dirname only to locate a wasm file; the packaged bytes are passed in instead.
+    define: {__CLERK_CONFIG__: '{"publishableKey":"","organization":""}', __DESKTOP_PAIRING__: JSON.stringify(pairing),
+      __dirname: '"/"'},
+    plugins: [{name: 'stub-clerk', setup(b) {
+      b.onResolve({filter: /^@clerk\//}, args => ({path: args.path, namespace: 'stub-clerk'}));
+      b.onLoad({filter: /.*/, namespace: 'stub-clerk'}, () => ({contents: 'export const createClerkClient = async () => null;'}));
+    }}],
+  });
+  const listeners = {};
+  const event = name => ({addListener(listener) { listeners[name] = listener; }, removeListener() {}});
+  const session = {};
+  const local = {};
+  const previous = {chrome: globalThis.chrome, fetch: globalThis.fetch};
+  globalThis.chrome = {
+    runtime: {
+      id: profile.extensionId, getPlatformInfo: async () => ({os: 'linux'}),
+      onConnect: event('connect'), onMessage: event('message'),
+      getURL: path => `chrome-extension://${profile.extensionId}/${path}`,
+      connectNative: name => runtime.connectNative(name),
+      get lastError() { return undefined; },
+    },
+    tabs: {onRemoved: event('removed'), onReplaced: event('replaced'), onUpdated: event('updated'),
+      sendMessage: async () => {}},
+    storage: {
+      session: {get: async () => session, set: async v => Object.assign(session, v), remove: async k => { delete session[k]; }},
+      local: {get: async key => ({[key]: local[key]}), set: async v => Object.assign(local, v), remove: async k => { delete local[k]; }},
+    },
+    sidePanel: {setPanelBehavior: async () => {}},
+  };
+  // The packaged sql.js wasm, as chrome.runtime.getURL + fetch would serve it.
+  globalThis.fetch = async url => {
+    assert.equal(url, `chrome-extension://${profile.extensionId}/sql-wasm.wasm`);
+    return {ok: true, arrayBuffer: async () => wasmBinary.buffer.slice(
+      wasmBinary.byteOffset, wasmBinary.byteOffset + wasmBinary.byteLength)};
+  };
+  t.after(() => {
+    globalThis.chrome = previous.chrome;
+    globalThis.fetch = previous.fetch;
+  });
+  await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}#${Math.random()}`);
+  const status = globalThis.__cosmabotSpineStatus;
+  const message = (body, from) => new Promise(resolve => listeners.message(body, from, resolve));
+  return {message, status, session};
+}
+
+/** Record the invented typing session in tab 1 and press Stop; returns the stop reply. */
+async function recordAndStop(sw) {
+  const accepted = await sw.message({watch: true, t: 'watch-control', action: 'accept'}, tabSender(1));
+  assert.equal(accepted.capturing, true);
+  for (const act of buildTypingSession().acts) {
+    assert.equal((await sw.message({watch: true, t: 'act', a: act}, tabSender(1))).ok, true);
+  }
+  return sw.message({watch: true, t: 'watch-control', action: 'stop'}, tabSender(1));
+}
+
+test('service worker, flag off: Stop stores the recipe and never calls connectNative', async t => {
+  const server = await ticketServer(t);
+  const runtime = nativeRuntime(() => pairedHost(server, modelProvider()));
+  const sw = await loadServiceWorker(t, {pairing: false, runtime});
+  const stopped = await recordAndStop(sw);
+  assert.equal(stopped.recipe.stored, true);
+  assert.deepEqual(Object.keys(stopped.recipe).sort(), ['id', 'reason', 'recipeCount', 'recipes', 'stored']);
+  await tick(50);
+  assert.deepEqual(runtime.calls, []);
+  assert.deepEqual(sw.status(), {state: 'disabled'});
+  assert.equal(server.source.requests.length, 0);
+});
+
+test('service worker, flag on: Stop sends the stored recipe and one ticket is recorded', async t => {
+  const server = await ticketServer(t);
+  const provider = modelProvider();
+  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const sw = await loadServiceWorker(t, {pairing: true, runtime});
+  const stopped = await recordAndStop(sw);
+  assert.equal(stopped.recipe.stored, true);
+  await until(() => sw.status().state !== 'idle', 'the spine send');
+  assert.deepEqual(sw.status(), {state: 'ok', ticketId: TICKET_ID});
+  assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME]);
+  assert.equal(runtime.posted[0].id, stopped.recipe.id);
+  assert.equal(provider.prompts.length, 1);
+  assertNoCanary(runtime.posted, 'native messages from the service worker');
+  assert.equal(server.source.recorded_acks().length, 1);
+});
+
+test('service worker: panel Kill, Pause, Take over and sign-out end an in-flight send, no ticket', async t => {
+  const server = await ticketServer(t);
+  const cases = {
+    kill: {type: 'synthetic-fill', action: 'kill'},
+    pause: {type: 'synthetic-fill', action: 'pause'},
+    takeover: {type: 'synthetic-fill', action: 'takeover'},
+    'sign-out': {type: 'sign-out'},
+  };
+  for (const [label, halt] of Object.entries(cases)) {
+    const provider = modelProvider({block: true});
+    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const sw = await loadServiceWorker(t, {pairing: true, runtime});
+    await recordAndStop(sw);
+    await until(() => provider.prompts.length === 1, `${label}: the model call`);
+    const reply = sw.message(halt, PANEL_SENDER);
+    // The stop runs before the fill worker's first await: the send is already over.
+    await tick(0);
+    assert.deepEqual(sw.status(), {state: 'halted'}, label);
+    await reply;
+    await until(() => provider.aborted.length === 1, `${label}: the model abort`);
+  }
+  await tick(30);
+  assert.equal(server.source.requests.length, 0);
+  assert.deepEqual(server.source.recorded_acks(), []);
 });
