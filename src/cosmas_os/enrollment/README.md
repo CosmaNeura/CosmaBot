@@ -89,7 +89,9 @@ exposed. A provider-confirmed expired session without a subscription can rotate.
 
 Stripe webhook URL is `/enrollment/v1/webhooks/stripe`. Signature, five-minute
 window, account/mode/API version and event identity are verified; a minimal
-inbox row commits before 200. Run `python -m cosmas_os.enrollment.reconcile` from
+inbox row commits before 200. The body is read in chunks and refused once it
+passes 128,000 bytes or is not complete within 5 seconds. Every enrollment
+route also refuses a body past 256,000 bytes before reading more. Run `python -m cosmas_os.enrollment.reconcile` from
 the private scheduler every minute. Worker outages leave durable retry state.
 Only fresh provider reads grant entitlement; signed failures can revoke pending
 verification. Event IDs deduplicate and older events cannot regress state.
