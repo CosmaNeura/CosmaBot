@@ -44,6 +44,12 @@ from cosmas_os.api.auth import (
     authenticate_request,
     native_clerk_origin,
 )
+from cosmas_os.api.bounded_body import (
+    JSON_ENVELOPE_BYTES,
+    BoundedBodyRoute,
+    body_limit,
+    require_body_limits,
+)
 from cosmas_os.api.capture_schemas import (
     CaptureAdmissionRequest,
     CaptureNoteRequest,
@@ -187,6 +193,7 @@ app = FastAPI(
     description="Box-scoped practice work queue",
     lifespan=lifespan,
 )
+app.router.route_class = BoundedBodyRoute
 
 
 class SeedResponse(BaseModel):
@@ -1320,6 +1327,7 @@ async def resolve_conversation(request: Request, workspace_id: UUID, session: Se
 
 
 @app.post("/workspaces", dependencies=[Depends(_workspace_gate)])
+@body_limit(JSON_ENVELOPE_BYTES)
 def create_workspace(body: WorkspaceCreate, session: Session = Depends(get_session),
                      identity: RequestIdentity = Depends(_identity)):
     return ws.create(session, identity.box_id, identity.principal_id,
@@ -1428,6 +1436,7 @@ async def revise_handoff(request: Request, workspace_id: UUID, handoff_id: UUID,
 
 
 @app.post("/workspaces/{workspace_id}/notes", dependencies=[Depends(_workspace_gate)])
+@body_limit(20_000 + JSON_ENVELOPE_BYTES)
 def save_private_note(workspace_id: UUID, body: NoteSave, session: Session = Depends(get_session),
                       identity: RequestIdentity = Depends(_identity)):
     return note_review.save(session, identity.box_id, identity.principal_id, str(workspace_id),
@@ -1438,6 +1447,7 @@ def save_private_note(workspace_id: UUID, body: NoteSave, session: Session = Dep
 
 
 @app.post("/workspaces/{workspace_id}/notes/{note_id}/review", dependencies=[Depends(_workspace_gate)])
+@body_limit(JSON_ENVELOPE_BYTES)
 async def review_private_note(request: Request, workspace_id: UUID, note_id: UUID, body: NoteReview,
                         session: Session = Depends(get_session), identity: RequestIdentity = Depends(_identity),
                         port: CoreCaptureAdmissionPort | None = Depends(_capture_connection)):
@@ -1449,6 +1459,7 @@ async def review_private_note(request: Request, workspace_id: UUID, note_id: UUI
 
 
 @app.post("/workspaces/{workspace_id}/follow-ups", dependencies=[Depends(_workspace_gate)])
+@body_limit(4_500 + JSON_ENVELOPE_BYTES)
 async def propose_follow_up(request: Request, workspace_id: UUID, body: FollowUpPropose,
                       session: Session = Depends(get_session), identity: RequestIdentity = Depends(_identity),
                       port: CoreCaptureAdmissionPort | None = Depends(_capture_connection)):
@@ -1460,6 +1471,7 @@ async def propose_follow_up(request: Request, workspace_id: UUID, body: FollowUp
 
 
 @app.post("/workspaces/{workspace_id}/follow-ups/{ticket_id}/decide", dependencies=[Depends(_workspace_gate)])
+@body_limit(JSON_ENVELOPE_BYTES)
 async def decide_follow_up(request: Request, workspace_id: UUID, ticket_id: UUID, body: FollowUpDecision,
                      session: Session = Depends(get_session), identity: RequestIdentity = Depends(_identity),
                      port: CoreCaptureAdmissionPort | None = Depends(_capture_connection)):
@@ -1483,6 +1495,7 @@ async def decide_follow_up(request: Request, workspace_id: UUID, ticket_id: UUID
 
 
 @app.post("/workspaces/{workspace_id}/follow-ups/{ticket_id}/complete", dependencies=[Depends(_workspace_gate)])
+@body_limit(2_000 + JSON_ENVELOPE_BYTES)
 def complete_follow_up(workspace_id: UUID, ticket_id: UUID, body: FollowUpComplete,
                        session: Session = Depends(get_session), identity: RequestIdentity = Depends(_identity)):
     return follow_up.complete(session, identity.box_id, identity.principal_id, str(workspace_id), str(ticket_id),
@@ -1510,6 +1523,7 @@ def read_practice_work(request: Request, ticket_id: UUID, session: Session = Dep
 
 
 @app.post("/practice-work/{ticket_id}/handoffs", dependencies=[Depends(_workspace_gate)])
+@body_limit(JSON_ENVELOPE_BYTES)
 async def handoff_practice_work(request: Request, ticket_id: UUID,
                           session: Session = Depends(get_session), identity: RequestIdentity = Depends(_identity)):
     from cosmas_os.api import vendor_work_schemas as vendor_schema
@@ -1534,6 +1548,7 @@ async def handoff_practice_work(request: Request, ticket_id: UUID,
 
 
 @app.post("/practice-work/{ticket_id}/complete", dependencies=[Depends(_workspace_gate)])
+@body_limit(2_000 + JSON_ENVELOPE_BYTES)
 def complete_practice_work(ticket_id: UUID, body: FollowUpComplete,
                            session: Session = Depends(get_session), identity: RequestIdentity = Depends(_identity)):
     return shared_work.complete(session, identity.box_id, identity.principal_id, str(ticket_id),
@@ -1542,6 +1557,7 @@ def complete_practice_work(ticket_id: UUID, body: FollowUpComplete,
 
 
 @app.post("/workspaces/{workspace_id}/entries", dependencies=[Depends(_workspace_gate)])
+@body_limit(20_160 + JSON_ENVELOPE_BYTES)
 def append_workspace(workspace_id: UUID, body: WorkspaceAppend, session: Session = Depends(get_session),
                      identity: RequestIdentity = Depends(_identity)):
     return ws.append(session, identity.box_id, identity.principal_id, str(workspace_id),
@@ -1550,6 +1566,7 @@ def append_workspace(workspace_id: UUID, body: WorkspaceAppend, session: Session
 
 
 @app.post("/workspaces/{workspace_id}/work-links", dependencies=[Depends(_workspace_gate)])
+@body_limit(JSON_ENVELOPE_BYTES)
 def link_workspace_work(workspace_id: UUID, body: WorkspaceWorkLink, session: Session = Depends(get_session),
                         identity: RequestIdentity = Depends(_identity)):
     return ws.append(session, identity.box_id, identity.principal_id, str(workspace_id),
@@ -1598,6 +1615,7 @@ def _clerk_user_deletion_port():
 
 
 @app.post("/account/delete")
+@body_limit(64 + JSON_ENVELOPE_BYTES)
 def delete_account(
     body: AccountDeleteBody,
     response: Response,
@@ -1691,6 +1709,7 @@ def queue(
 
 
 @app.post("/schedule/import")
+@body_limit(1_000_000 + JSON_ENVELOPE_BYTES)
 def schedule_import(
     body: ImportBody,
     session: Session = Depends(get_session),
@@ -1703,6 +1722,7 @@ def schedule_import(
 
 
 @app.post("/patient-links/attest")
+@body_limit(400 + JSON_ENVELOPE_BYTES)
 def attest(
     body: AttestBody,
     session: Session = Depends(get_session),
@@ -1747,6 +1767,7 @@ def open_chase(
 
 
 @app.post("/tickets/{ticket_id}/edit")
+@body_limit(4_000 + JSON_ENVELOPE_BYTES)
 def edit_ticket(
     ticket_id: str,
     body: EditBody,
@@ -1765,6 +1786,7 @@ def edit_ticket(
 
 
 @app.post("/tickets/{ticket_id}/decide")
+@body_limit(2_000 + JSON_ENVELOPE_BYTES)
 def decide_ticket(
     ticket_id: str,
     body: DecideBody,
@@ -1788,6 +1810,7 @@ def decide_ticket(
 
 
 @app.post("/tickets/{ticket_id}/upload-verify")
+@body_limit(2 * 11_200_000 + JSON_ENVELOPE_BYTES)
 def upload_verify(
     ticket_id: str,
     body: UploadBody,
@@ -1866,6 +1889,7 @@ def purge(
 
 
 @app.post("/admin/identities/bind")
+@body_limit(710 + JSON_ENVELOPE_BYTES)
 def bind_identity(
     body: IdentityBindBody,
     session: Session = Depends(get_session),
@@ -1910,6 +1934,7 @@ def list_identities(
 
 
 @app.post("/admin/identities/deactivate")
+@body_limit(510 + JSON_ENVELOPE_BYTES)
 def deactivate_identity(
     body: IdentityChangeBody,
     session: Session = Depends(get_session),
@@ -1931,6 +1956,7 @@ def deactivate_identity(
 
 
 @app.post("/admin/identities/reactivate")
+@body_limit(510 + JSON_ENVELOPE_BYTES)
 def reactivate_identity(
     body: IdentityChangeBody,
     session: Session = Depends(get_session),
@@ -1952,6 +1978,7 @@ def reactivate_identity(
 
 
 @app.post("/admin/owner/transfer")
+@body_limit(510 + JSON_ENVELOPE_BYTES)
 def transfer_owner(
     body: IdentityChangeBody,
     session: Session = Depends(get_session),
@@ -2470,3 +2497,4 @@ app.add_middleware(
     allow_headers=allowed_headers,
     expose_headers=["X-Cosmas-Workspace-Protocol", PUBLIC_ADMISSION_HEADER, PUBLIC_ENROLLMENT_USER_HEADER],
 )
+require_body_limits(app.routes)

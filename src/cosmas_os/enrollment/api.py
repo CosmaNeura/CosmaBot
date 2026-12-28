@@ -21,6 +21,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import ClientDisconnect
 
+from cosmas_os.api.bounded_body import (
+    JSON_ENVELOPE_BYTES,
+    BoundedBodyRoute,
+    body_limit,
+    require_body_limits,
+)
 from cosmas_os.ports.google_callback_broker import GoogleRelayPort
 
 from .admission import (
@@ -240,6 +246,7 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
             engine.dispose()
 
     app = FastAPI(title="Cosmas Enrollment", version="1", lifespan=lifespan)
+    app.router.route_class = BoundedBodyRoute
     if settings.google_callback_broker_enabled:
         from cosmas_os.adapters.google_callback_broker import HttpGoogleRelayPort
 
@@ -402,12 +409,14 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
     # Separate native routes reuse the exact form validators and business gates.
     # Their native JWT dependency never becomes a browser fallback or beta gate.
     @app.put("/enrollment/v1/native/profile")
+    @body_limit(240 + JSON_ENVELOPE_BYTES)
     def native_save_profile(body: ProfileBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                             idempotency_key: str = Header(default="")):
         assert service
         return service.profile(verified[0], idempotency_key, body.model_dump())
 
     @app.put("/enrollment/v1/native/practice")
+    @body_limit(1_200 + JSON_ENVELOPE_BYTES)
     def native_save_practice(body: PracticeBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                              idempotency_key: str = Header(default="")):
         assert service
@@ -419,6 +428,7 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return service.practices(verified[0])
 
     @app.post("/enrollment/v1/native/select-practice")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def native_select_practice(body: SelectPracticeBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                               idempotency_key: str = Header(default="")):
         assert service
@@ -429,6 +439,7 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return document()
 
     @app.post("/enrollment/v1/native/baa/accept")
+    @body_limit(424 + JSON_ENVELOPE_BYTES)
     def native_accept(body: AcceptanceBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                       idempotency_key: str = Header(default="")):
         assert service
@@ -445,18 +456,21 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return service.status(verified[0])["quote"]
 
     @app.post("/enrollment/v1/native/invitations")
+    @body_limit(320 + JSON_ENVELOPE_BYTES)
     def native_invite(body: InvitationBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                       idempotency_key: str = Header(default="")):
         assert service
         return service.invite(verified[0], idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/native/join")
+    @body_limit(128 + JSON_ENVELOPE_BYTES)
     def native_join(body: JoinBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                     idempotency_key: str = Header(default="")):
         assert service
         return service.join(verified[0], idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/native/checkout")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def native_checkout(body: RevisionBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                         idempotency_key: str = Header(default="")):
         assert service
@@ -464,18 +478,21 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return service.checkout(verified[0], idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/native/recover")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def native_recover(body: RevisionBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                        idempotency_key: str = Header(default="")):
         assert service
         return service.recover(verified[0], idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/native/portal")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def native_portal(body: RevisionBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                       idempotency_key: str = Header(default="")):
         assert service
         return service.portal(verified[0], idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/native/workspace/confirm")
+    @body_limit(8_192 + JSON_ENVELOPE_BYTES)
     def native_confirm(body: WorkspaceConfirmationBody, verified: tuple[HumanIdentity, NativeOrigin] = Depends(native_identity),
                        idempotency_key: str = Header(default="")):
         assert service and verifier
@@ -493,11 +510,13 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
             body.workspace_token.get_secret_value(), workspace_confirmer, native_origin=origin)
 
     @app.put("/enrollment/v1/profile")
+    @body_limit(240 + JSON_ENVELOPE_BYTES)
     def profile(body: ProfileBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.profile(human, idempotency_key, body.model_dump())
 
     @app.put("/enrollment/v1/practice")
+    @body_limit(1_200 + JSON_ENVELOPE_BYTES)
     def practice(body: PracticeBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.practice(human, idempotency_key, body.model_dump())
@@ -508,6 +527,7 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return service.practices(human)
 
     @app.post("/enrollment/v1/select-practice")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def select_practice(body: SelectPracticeBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.select_practice(human, idempotency_key, body.model_dump())
@@ -517,6 +537,7 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return document()
 
     @app.post("/enrollment/v1/baa/accept")
+    @body_limit(424 + JSON_ENVELOPE_BYTES)
     def baa_accept(body: AcceptanceBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.accept(human, idempotency_key, body.model_dump())
@@ -532,31 +553,37 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
         return service.status(human)["quote"]
 
     @app.post("/enrollment/v1/invitations")
+    @body_limit(320 + JSON_ENVELOPE_BYTES)
     def invite(body: InvitationBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.invite(human, idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/join")
+    @body_limit(128 + JSON_ENVELOPE_BYTES)
     def join(body: JoinBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.join(human, idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/checkout")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def checkout(body: RevisionBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.checkout(human, idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/recover")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def recover(body: RevisionBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.recover(human, idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/portal")
+    @body_limit(JSON_ENVELOPE_BYTES)
     def portal(body: RevisionBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         return service.portal(human, idempotency_key, body.model_dump())
 
     @app.post("/enrollment/v1/workspace/confirm")
+    @body_limit(8_192 + JSON_ENVELOPE_BYTES)
     def workspace_confirm(body: WorkspaceConfirmationBody, human: HumanIdentity = Depends(identity), idempotency_key: str = Header(default="")):
         assert service
         if workspace_confirmer is None:
@@ -623,14 +650,18 @@ def create_app(settings: EnrollmentSettings | None = None, *, engine=None,
     async def webhook(request: Request):
         if service is None:
             raise EnrollmentError("database_unavailable", "Billing inbox is unavailable.", 503)
-        raw = await request.body()
-        if len(raw) > 128_000:
-            raise EnrollmentError("event_too_large", "Billing event exceeds the accepted size.", 413)
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > 128_000:
+                raise EnrollmentError("event_too_large", "Billing event exceeds the accepted size.", 413)
+            data.extend(chunk)
+        raw = bytes(data)
         # Commit before acknowledgement. The separate reconcile command retries
         # durable pending rows; HTTP transport is never the authoritative inbox.
         accepted = service.ingest(raw, request.headers.get("stripe-signature", ""))
         return {"accepted": accepted}
 
+    require_body_limits(app.routes)
     return app
 
 
