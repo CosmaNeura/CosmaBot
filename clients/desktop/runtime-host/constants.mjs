@@ -12,7 +12,7 @@ export const DEFAULT_MAX_IN_FLIGHT = 2;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 /** Default RSS abort threshold; injectable in tests. */
-export const DEFAULT_MAX_RSS_BYTES = 2 * 1024 * 1024 * 1024;
+export const DEFAULT_MAX_RSS_BYTES = 12 * 1024 * 1024 * 1024;
 
 /** Default allowed swap growth from job start before abort. */
 export const DEFAULT_MAX_SWAP_GROWTH_BYTES = 256 * 1024 * 1024;
