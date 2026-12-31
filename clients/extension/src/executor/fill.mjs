@@ -81,13 +81,43 @@ const effects = {
 };
 
 export function createExecutor({document, checkGuard, now = Date.now,
-  yieldTurn = () => new Promise(resolve => setTimeout(resolve, 0))}) {
+  yieldTurn = () => new Promise(resolve => setTimeout(resolve, 0)), onState = null} = {}) {
   let stopped = false;
   let killed = false;
   let running = false;
   const consumed = new Set();
-  function pause() { stopped = true; }
-  function kill() { killed = true; pause(); }
+
+  function note(event, fields = {}) {
+    try {
+      onState?.({
+        event,
+        busy: running,
+        stopped: stopped || killed,
+        ...fields,
+      });
+    } catch {
+      /* form state logs must never break fill */
+    }
+  }
+
+  function pause() {
+    stopped = true;
+    note('fill_state', {reason: 'pause'});
+  }
+  function kill() {
+    killed = true;
+    pause();
+    note('fill_state', {reason: 'kill'});
+  }
+  /**
+   * After a timed-out or abandoned fill: stop any in-flight work and clear busy.
+   * Kill stays sticky. The next run() clears stopped at start.
+   */
+  function reset() {
+    stopped = true;
+    running = false;
+    note('fill_state', {reason: 'reset'});
+  }
   const onInput = event => { if (event.isTrusted && running) pause(); };
   for (const name of ['keydown', 'pointerdown', 'beforeinput', 'click']) {
     document.addEventListener(name, onInput, true);
@@ -95,21 +125,40 @@ export function createExecutor({document, checkGuard, now = Date.now,
 
   async function run(grant, script = null) {
     if (running || killed || !grant || typeof grant.operation_id !== 'string' ||
-        !Number.isInteger(grant.attempt) || grant.attempt < 1) return 'unknown';
+        !Number.isInteger(grant.attempt) || grant.attempt < 1) {
+      note('fill_refused', {
+        reason: running ? 'busy' : killed ? 'killed' : 'bad_grant',
+      });
+      return 'unknown';
+    }
     const key = `${grant.operation_id}/${grant.attempt}`;
-    if (consumed.has(key)) return 'unknown';
+    if (consumed.has(key)) {
+      note('fill_refused', {reason: 'consumed'});
+      return 'unknown';
+    }
     consumed.add(key);
     running = true;
     stopped = false;
+    note('fill_start', {});
     const {intent} = grant;
     let attempted = false;
+    let outcome = 'failed';
     try {
       const eligible = () => !stopped && !killed && now() < grant.deadline_ms && checkGuard?.(intent);
-      if (!eligible()) return 'failed';
+      if (!eligible()) {
+        outcome = 'failed';
+        return outcome;
+      }
       const controls = preflight(document, intent, checkGuard);
-      if (!controls) return 'failed';
+      if (!controls) {
+        outcome = 'failed';
+        return outcome;
+      }
       const steps = script ?? stepsFor(intent);
-      if (!validateSteps(steps, intent.fields)) return 'failed';
+      if (!validateSteps(steps, intent.fields)) {
+        outcome = 'failed';
+        return outcome;
+      }
 
       const positions = new Map(intent.fields.map((field, index) => [field.slot, index]));
       const expected = intent.fields.map(field => field.before);
@@ -118,21 +167,30 @@ export function createExecutor({document, checkGuard, now = Date.now,
         const field = intent.fields[index];
         const control = controls[index];
         if (!eligible() || resolveControl(document, field, expected[index]) !== control) {
-          return attempted ? 'unknown' : 'failed';
+          outcome = attempted ? 'unknown' : 'failed';
+          return outcome;
         }
         attempted = true;
         effects[step.action](control, field.after);
         if (step.action === field.verb) expected[index] = field.after;
         await yieldTurn();
-        if (!eligible() || resolveControl(document, field, expected[index]) !== control) return 'unknown';
+        if (!eligible() || resolveControl(document, field, expected[index]) !== control) {
+          outcome = 'unknown';
+          return outcome;
+        }
       }
-      return controls.every((control, index) =>
+      outcome = controls.every((control, index) =>
         resolveControl(document, intent.fields[index], expected[index]) === control) ? 'succeeded' : 'unknown';
+      return outcome;
     } catch {
-      return attempted ? 'unknown' : 'failed';
+      outcome = attempted ? 'unknown' : 'failed';
+      return outcome;
     } finally {
+      // Always clear busy when the fill finishes, even if the reply is late
+      // or nobody is listening for the port message any more.
       running = false;
+      note('fill_end', {outcome});
     }
   }
-  return {run, pause, kill};
+  return {run, pause, kill, reset};
 }

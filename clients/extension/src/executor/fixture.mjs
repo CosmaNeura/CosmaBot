@@ -12,7 +12,20 @@ const checkGuard = intent => matches() && intent?.document === documentId &&
   Object.entries(encounter).every(([key, value]) => intent.encounter[key] === value);
 
 if (matches()) {
-  const executor = createExecutor({document, checkGuard});
+  const port = chrome.runtime.connect({name: 'synthetic-fill-fixture'});
+  const publishState = (fields) => {
+    try {
+      // Structured form-state log only: busy/stopped/events — never field values.
+      port.postMessage({
+        scope: 'laptop-fill-rpc',
+        ...fields,
+        t: Date.now(),
+      });
+    } catch {
+      /* nobody listening; busy flag is still cleared in the executor finally */
+    }
+  };
+  const executor = createExecutor({document, checkGuard, onState: publishState});
   const teaching = attachTeaching(document, matches);
   const protocol = createFixtureProtocol({
     observe: () => ({
@@ -27,7 +40,6 @@ if (matches()) {
     executor,
     capturing: teaching.capturing
   });
-  const port = chrome.runtime.connect({name: 'synthetic-fill-fixture'});
   const invalidate = event => { if (event.isTrusted) protocol.invalidate(); };
   for (const event of ['keydown', 'pointerdown', 'beforeinput', 'change']) {
     document.addEventListener(event, invalidate, true);
@@ -35,11 +47,16 @@ if (matches()) {
   window.addEventListener('pagehide', executor.kill);
   port.onDisconnect.addListener(executor.kill);
   port.onMessage.addListener(message => {
-    if (!matches() && !['pause', 'kill'].includes(message.command)) return;
+    if (!matches() && !['pause', 'kill', 'reset'].includes(message.command)) return;
     const response = protocol.handle(message);
     if (message.id === undefined) return;
     const reply = result => {
-      try { port.postMessage({id: message.id, result}); } catch { executor.kill(); }
+      try {
+        port.postMessage({id: message.id, result});
+      } catch {
+        // Reply may be late or the listener gone; busy was already cleared in run().
+        executor.reset?.();
+      }
     };
     void response.then(reply, () => reply(null));
   });

@@ -1,7 +1,10 @@
 import {createClerkClient} from '@clerk/chrome-extension/client';
 import profile from '../local-profile.json' with {type: 'json'};
 import {boxCall, handleMessage, panelSender} from './worker-core.mjs';
-import {createFillWorker} from './approval/worker.mjs';
+import {
+  createFillWorker,
+  takeLaptopRunMeta,
+} from './approval/worker.mjs';
 import {openMacRawSession} from './recorder/raw-port.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
 import {
@@ -34,16 +37,26 @@ function getRecipeStore() {
 }
 
 const embedder = createStubEmbedder();
+// Capture at wiring time: tests restore global chrome after import.
+const sessionStorage = chrome.storage.session;
+const tabsApi = chrome.tabs;
+const windowsApi = chrome.windows;
 
 const watch = createWatchWorker({
-  extensionId: profile.extensionId, tabs: chrome.tabs,
+  extensionId: profile.extensionId, tabs: tabsApi,
   requiresRawSession: () => mac,
   openRawSession: (expiresAt, lost) => openMacRawSession(chrome.runtime, expiresAt, lost),
   async finishSession(dump) {
     const store = await getRecipeStore();
     const result = await persistWatchDump(dump, {store, embedder});
+    // First Stop in the session is practice; later Stops are scored until Kill.
     // Not awaited: the stop reply is not delayed, and result is returned unchanged.
-    void spine.afterPersist(result, store);
+    void (async () => {
+      const runMeta = desktopPairing
+        ? await takeLaptopRunMeta(sessionStorage)
+        : {scored: false};
+      return spine.afterPersist(result, store, runMeta);
+    })();
     return result;
   },
 });
@@ -63,7 +76,8 @@ async function readFixture() {
 
 const fill = createFillWorker({
   extensionOrigin: profile.extensionOrigin, extensionId: profile.extensionId,
-  allowedPanel: panelSender, tabs: chrome.tabs, storage: chrome.storage.session,
+  allowedPanel: panelSender, tabs: tabsApi, windows: windowsApi,
+  storage: sessionStorage,
   // Laptop propose-fill path when the extension is built with pairing on.
   // Pairing stays off by default, so live users keep the server path only.
   laptopPath: desktopPairing,
@@ -72,6 +86,8 @@ const fill = createFillWorker({
   // attached directly to it (not to a derived promise), so it keeps arrival order: messages before the kill (an Accept clicked
   // while the worker was waking included) are handled first, then stopped;
   // messages after it are refused.
+  // Kill clears the practice mark via fill.request's storage.finally, not here:
+  // onKill must not touch global chrome (tests restore it after wiring).
   onKill: () => { void platform.then(() => watch.kill(), () => watch.kill()); },
   api: async (path, body) => {
     const response = await boxCall(getClerk, fetch, path, body);
@@ -80,7 +96,7 @@ const fill = createFillWorker({
 });
 chrome.runtime.onConnect.addListener(fill.connect);
 const spine = createSpineWiring({
-  enabled: desktopPairing, runtime: chrome.runtime, fill, storage: chrome.storage.session,
+  enabled: desktopPairing, runtime: chrome.runtime, fill, storage: sessionStorage,
 });
 
 async function recipesStatus() {

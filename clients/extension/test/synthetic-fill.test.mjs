@@ -244,7 +244,8 @@ test('run timeout and disconnect pause before settling through expiry without a 
       onApi: body => { if (body.action === 'reconcile') assert(Date.now() >= deadline); }});
     await h.prepare();
     assert.equal((await h.request({action: 'approve', ...h.binding})).state, 'unknown');
-    assert.deepEqual(h.commands, ['observe', 'observe', 'run', 'pause']);
+    // CB-PROTO-3: timeout also resets form in-progress before the legacy pause.
+    assert.deepEqual(h.commands, ['observe', 'observe', 'run', 'reset', 'pause']);
     assert.equal(h.calls.at(-1).action, 'reconcile');
     assert.equal(h.calls.filter(call => call.action === 'approve').length, 1);
     assert(!h.calls.some(call => call.action === 'receipt'));

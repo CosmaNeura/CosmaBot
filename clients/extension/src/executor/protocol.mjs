@@ -13,6 +13,12 @@ export function createFixtureProtocol({observe, script, check, executor, capturi
       executor[message.command]();
       return null;
     }
+    // Worker timed out or gave up: clear form in-progress without killing the session.
+    if (message.command === 'reset') {
+      invalidate();
+      executor.reset?.();
+      return null;
+    }
     if (message.command === 'observe') {
       if (capturing()) return null;
       invalidate();
