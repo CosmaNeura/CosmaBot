@@ -1,4 +1,5 @@
-import {attachApprovalPanel} from './approval/panel.mjs';
+import {attachApprovalPanel, startLaptopProposalPanelRefresh} from './approval/panel.mjs';
+import {isDesktopPairingEnabled} from './desktop-pairing.mjs';
 import {
   bindTabs,
   focusSignIn,
@@ -92,6 +93,9 @@ bindTabs(document, {
 selectTab(document, 'today');
 
 const refreshApproval = attachApprovalPanel(document, (message) => chrome.runtime.sendMessage(message));
+
+// Pairing-off builds: strict no-op here so load matches main before this path.
+startLaptopProposalPanelRefresh(refreshApproval, chrome.storage, isDesktopPairingEnabled());
 
 void send({type: 'connect'});
 void sendRecipes();

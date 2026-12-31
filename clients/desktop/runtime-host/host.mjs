@@ -5,7 +5,13 @@
  * (docs/flight-plans/extension-and-desktop.md §4).
  */
 import {hostRecipeMetadata} from '../../extension/src/recipes/host-metadata.mjs';
-import {PROTOCOL_VERSION, HOST_NAME, PAIRING_REQUIRED_KINDS} from './constants.mjs';
+import {
+  PROTOCOL_VERSION,
+  HOST_NAME,
+  PAIRING_REQUIRED_KINDS,
+  PROPOSE_FILL_DRAFT,
+  PROPOSE_FILL_FIELDS,
+} from './constants.mjs';
 import {createPairingState, PairingError} from './pairing.mjs';
 import {parseRequest, SchemaError} from './schema.mjs';
 import {createBoundedRelay, RelayError} from './relay.mjs';
@@ -138,6 +144,24 @@ export function createRuntimeHost(options = {}) {
         result,
       };
     }
+    if (request.kind === 'model.propose_fill') {
+      const prompt = ProposeFillPrompt.build(request.payload);
+      const inference = await watchdog.run(
+        async (jobSignal) => provider.complete({prompt, signal: jobSignal}),
+        {signal},
+      );
+      if (typeof inference?.text !== 'string') {
+        throw new ProviderError('bad_response', 'model provider returned no text');
+      }
+      // Prototype path: return the model text only. Never hand off a ticket.
+      return {
+        version: PROTOCOL_VERSION,
+        id: request.id,
+        ok: true,
+        kind: 'model.propose_fill',
+        result: {text: inference.text, provider: provider.id},
+      };
+    }
     throw new SchemaError('bad_type', `unsupported kind ${request.kind}`);
   }
 
@@ -171,6 +195,30 @@ export function createRuntimeHost(options = {}) {
       return handleRaw(JSON.stringify(requestObject));
     },
   };
+}
+
+/**
+ * Builds the model prompt for model.propose_fill from the schema-checked payload.
+ * No free-text prompt is accepted on this kind.
+ */
+export class ProposeFillPrompt {
+  static build(payload) {
+    const body = {
+      actions: payload.actions,
+      fields: [...PROPOSE_FILL_FIELDS],
+      draft: {
+        slot_subject: [...PROPOSE_FILL_DRAFT.slot_subject],
+        slot_category: [...PROPOSE_FILL_DRAFT.slot_category],
+      },
+    };
+    return [
+      'Assign one allowed draft value to each field.',
+      'Reply with one JSON object only and nothing else.',
+      'Keys must be exactly slot_subject and slot_category.',
+      'No markdown fence and no leading or trailing words.',
+      JSON.stringify(body),
+    ].join('\n');
+  }
 }
 
 function readStubMemory() {

@@ -3,6 +3,9 @@ const messages = {
   ready: 'Review the proposed fill.',
   fixture_open: 'Use the invented form to teach a recipe, or prepare a fill.',
   succeeded: 'Fields filled. Review them in the fixture.',
+  matched: 'Filled as approved',
+  mismatch: 'Does not match',
+  no_proposal: 'No proposal',
   failed: 'Nothing was filled. Check the fixture before retrying.',
   unknown: 'Fill interrupted. Review the fixture before continuing.',
   paused: 'Fill paused.',
@@ -11,6 +14,11 @@ const messages = {
   rejected: 'Fill rejected.',
   refused: 'Fill unavailable. Refresh the proposal and check the fixture.'
 };
+
+const OPEN_VISIBLE = Object.freeze([
+  'available', 'fixture_open', 'refused', 'rejected', 'manual', 'succeeded', 'paused',
+  'matched', 'mismatch', 'no_proposal',
+]);
 
 export function attachApprovalPanel(document, send) {
   const section = document.querySelector('#fill-approval');
@@ -23,9 +31,11 @@ export function attachApprovalPanel(document, send) {
   let draft = null;
   let generation = 0;
   let editing = false;
+  let path = null;
 
   function render(response) {
     draft = response?.draft ?? null;
+    path = response?.path ?? null;
     editing = false;
     if (response?.state === 'disabled') {
       section.hidden = true;
@@ -46,8 +56,12 @@ export function attachApprovalPanel(document, send) {
       row.append(label, diff, source);
       fields.append(row);
     }
-    actions.open.hidden = !['available', 'fixture_open', 'refused', 'rejected', 'manual', 'succeeded', 'paused'].includes(response?.state);
-    actions.open.textContent = response?.state === 'fixture_open' ? 'Prepare fill' : 'Open invented form';
+    actions.open.hidden = !OPEN_VISIBLE.includes(response?.state);
+    if (path === 'laptop') {
+      actions.open.textContent = 'Open the form to fill';
+    } else {
+      actions.open.textContent = response?.state === 'fixture_open' ? 'Prepare fill' : 'Open invented form';
+    }
     actions.approve.hidden = actions.edit.hidden = actions.reject.hidden = response?.state !== 'ready';
     actions.retry.hidden = response?.state !== 'failed';
     actions.save.hidden = true;
@@ -100,4 +114,22 @@ export function attachApprovalPanel(document, send) {
     });
   }
   return () => request('probe');
+}
+
+/**
+ * Laptop propose-fill panel refresh. Pairing-off builds must not probe or listen
+ * on load, so live users match main before this path existed.
+ * @returns {boolean} true when the laptop refresh path armed
+ */
+export function startLaptopProposalPanelRefresh(refresh, storage, pairingEnabled) {
+  if (pairingEnabled !== true) return false;
+  void refresh?.();
+  if (storage?.session?.onChanged) {
+    storage.session.onChanged.addListener((changes) => {
+      if (changes.syntheticFillLaptopProposal || changes.syntheticFillKilled) {
+        void refresh?.();
+      }
+    });
+  }
+  return true;
 }

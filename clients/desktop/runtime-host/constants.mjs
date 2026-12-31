@@ -22,9 +22,25 @@ export const DEFAULT_POLL_INTERVAL_MS = 500;
 
 export const HOST_NAME = 'com.cosmasos.desktop.runtime_host.loopback';
 
-export const ALLOWED_KINDS = Object.freeze(['health', 'handshake', 'model.infer']);
+export const ALLOWED_KINDS = Object.freeze([
+  'health',
+  'handshake',
+  'model.infer',
+  'model.propose_fill',
+]);
 
-export const PAIRING_REQUIRED_KINDS = Object.freeze(['model.infer']);
+export const PAIRING_REQUIRED_KINDS = Object.freeze([
+  'model.infer',
+  'model.propose_fill',
+]);
+
+/** Exact synthetic draft the host accepts for model.propose_fill. */
+export const PROPOSE_FILL_DRAFT = Object.freeze({
+  slot_subject: Object.freeze(['Invented follow-up']),
+  slot_category: Object.freeze(['review', 'practice']),
+});
+
+export const PROPOSE_FILL_FIELDS = Object.freeze(['Subject', 'Category']);
 
 /**
  * Exact model tags the HTTP adapters accept. Only a placeholder until John picks

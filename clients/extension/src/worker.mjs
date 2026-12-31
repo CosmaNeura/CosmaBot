@@ -11,10 +11,11 @@ import {
   persistWatchDump,
 } from './recipes/index.mjs';
 import {createSpineWiring} from './recipes/spine-wiring.mjs';
+import {isDesktopPairingEnabled} from './desktop-pairing.mjs';
 
 const config = __CLERK_CONFIG__;
 // G1 spine: off unless built with COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED=1.
-const desktopPairing = __DESKTOP_PAIRING__ === true;
+const desktopPairing = isDesktopPairingEnabled();
 // Register tab listeners synchronously at worker startup. On macOS the host
 // must confirm custody before the worker broadcasts recording consent.
 let mac = true;
@@ -63,6 +64,9 @@ async function readFixture() {
 const fill = createFillWorker({
   extensionOrigin: profile.extensionOrigin, extensionId: profile.extensionId,
   allowedPanel: panelSender, tabs: chrome.tabs, storage: chrome.storage.session,
+  // Laptop propose-fill path when the extension is built with pairing on.
+  // Pairing stays off by default, so live users keep the server path only.
+  laptopPath: desktopPairing,
   // One kill stops fill and watch-mode capture in every tab (E0 Finding C).
   // Every watch message is one reaction on `platform`; the kill is one more,
   // attached directly to it (not to a derived promise), so it keeps arrival order: messages before the kill (an Accept clicked

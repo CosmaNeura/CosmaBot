@@ -6,6 +6,8 @@ import {
   PROTOCOL_VERSION,
   DEFAULT_MAX_MESSAGE_BYTES,
   ALLOWED_KINDS,
+  PROPOSE_FILL_DRAFT,
+  PROPOSE_FILL_FIELDS,
 } from './constants.mjs';
 
 export class SchemaError extends Error {
@@ -135,7 +137,63 @@ function parsePayload(kind, payload) {
     assertString(payload.prompt, 'prompt', {max: 16_384});
     return Object.freeze({prompt: payload.prompt});
   }
+  if (kind === 'model.propose_fill') {
+    return parseProposeFillPayload(payload);
+  }
   throw new SchemaError('bad_type', `unsupported kind ${kind}`);
+}
+
+const ACTION_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+
+function parseProposeFillPayload(payload) {
+  assertExactKeys(payload, ['actions', 'fields', 'draft'], 'model.propose_fill.payload');
+  if (!Array.isArray(payload.actions) || payload.actions.length === 0 || payload.actions.length > 64) {
+    throw new SchemaError('bad_type', 'model.propose_fill.payload.actions must be a non-empty array');
+  }
+  const actions = payload.actions.map((kind, index) => {
+    assertString(kind, `actions[${index}]`, {max: 32, pattern: ACTION_KIND_PATTERN});
+    return kind;
+  });
+  if (!Array.isArray(payload.fields)) {
+    throw new SchemaError('bad_type', 'model.propose_fill.payload.fields must be an array');
+  }
+  if (
+    payload.fields.length !== PROPOSE_FILL_FIELDS.length ||
+    PROPOSE_FILL_FIELDS.some((name, index) => payload.fields[index] !== name)
+  ) {
+    throw new SchemaError('bad_type', 'model.propose_fill.payload.fields must be Subject and Category');
+  }
+  assertPlainObject(payload.draft, 'model.propose_fill.payload.draft');
+  assertExactKeys(payload.draft, ['slot_subject', 'slot_category'], 'model.propose_fill.payload.draft');
+  assertExactStringList(
+    payload.draft.slot_subject,
+    PROPOSE_FILL_DRAFT.slot_subject,
+    'draft.slot_subject',
+  );
+  assertExactStringList(
+    payload.draft.slot_category,
+    PROPOSE_FILL_DRAFT.slot_category,
+    'draft.slot_category',
+  );
+  return Object.freeze({
+    actions: Object.freeze([...actions]),
+    fields: Object.freeze([...PROPOSE_FILL_FIELDS]),
+    draft: Object.freeze({
+      slot_subject: Object.freeze([...PROPOSE_FILL_DRAFT.slot_subject]),
+      slot_category: Object.freeze([...PROPOSE_FILL_DRAFT.slot_category]),
+    }),
+  });
+}
+
+function assertExactStringList(value, expected, label) {
+  if (!Array.isArray(value) || value.length !== expected.length) {
+    throw new SchemaError('bad_type', `${label} must match the fixed synthetic draft`);
+  }
+  for (let index = 0; index < expected.length; index++) {
+    if (value[index] !== expected[index]) {
+      throw new SchemaError('bad_type', `${label} must match the fixed synthetic draft`);
+    }
+  }
 }
 
 /** Serialize a validated response object (caller builds the shape). */

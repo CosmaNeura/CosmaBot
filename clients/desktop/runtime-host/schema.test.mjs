@@ -153,3 +153,72 @@ test('schema bounds strings and shapes on both sides of each limit', () => {
   ];
   for (const raw of refused) assert.throws(() => parseRequest(raw), {code: 'bad_type'}, raw.slice(0, 80));
 });
+
+function proposeFill(overrides = {}) {
+  return base({
+    kind: 'model.propose_fill',
+    payload: {
+      actions: ['click', 'input'],
+      fields: ['Subject', 'Category'],
+      draft: {
+        slot_subject: ['Invented follow-up'],
+        slot_category: ['review', 'practice'],
+      },
+      ...overrides,
+    },
+  });
+}
+
+test('schema accepts the fixed model.propose_fill payload and freezes it', () => {
+  const parsed = parseRequest(proposeFill());
+  assert.equal(parsed.kind, 'model.propose_fill');
+  assert.deepEqual(parsed.payload.fields, ['Subject', 'Category']);
+  assert.deepEqual(parsed.payload.draft.slot_subject, ['Invented follow-up']);
+  assert.deepEqual(parsed.payload.draft.slot_category, ['review', 'practice']);
+  assert.throws(() => {
+    parsed.payload.draft.slot_category.push('other');
+  });
+});
+
+test('schema refuses any other model.propose_fill draft or fields', () => {
+  const cases = [
+    proposeFill({fields: ['Subject', 'Category', 'Notes']}),
+    proposeFill({fields: ['Category', 'Subject']}),
+    proposeFill({fields: ['Subject']}),
+    proposeFill({
+      draft: {
+        slot_subject: ['Invented follow-up'],
+        slot_category: ['review'],
+      },
+    }),
+    proposeFill({
+      draft: {
+        slot_subject: ['Invented follow-up'],
+        slot_category: ['review', 'practice', 'other'],
+      },
+    }),
+    proposeFill({
+      draft: {
+        slot_subject: ['Other subject'],
+        slot_category: ['review', 'practice'],
+      },
+    }),
+    proposeFill({
+      draft: {
+        slot_subject: ['Invented follow-up'],
+        slot_category: ['review', 'practice'],
+        slot_extra: ['x'],
+      },
+    }),
+    proposeFill({actions: []}),
+    proposeFill({actions: ['CLICK WITH SPACE']}),
+    proposeFill({prompt: 'free text'}),
+  ];
+  for (const raw of cases) {
+    assert.throws(() => parseRequest(raw), (error) => {
+      assert.ok(error instanceof SchemaError);
+      assert.ok(error.code === 'bad_type' || error.code === 'unknown_field');
+      return true;
+    }, raw.slice(0, 120));
+  }
+});
