@@ -15,8 +15,8 @@ import {initSqlJs, wasmBinary} from './sqljs.mjs';
 import {createMemoryPersist, createStubEmbedder, openRecipeStore, persistWatchDump, validateRecipe} from '../src/recipes/index.mjs';
 import {hostRecipeMetadata, isHostRecipeId} from '../src/recipes/host-metadata.mjs';
 import {createRuntimeHostRelay, isTicketedReply, RUNTIME_HOST_NAME} from '../src/recipes/host-relay.mjs';
-import {createSpineWiring} from '../src/recipes/spine-wiring.mjs';
-import {createFillWorker} from '../src/approval/worker.mjs';
+import {createSpineWiring, LaptopStageLog} from '../src/recipes/spine-wiring.mjs';
+import {createFillWorker, FillRpcLog} from '../src/approval/worker.mjs';
 import {resolveDesktopPairing} from '../build-config.mjs';
 import {HOST_NAME, PROTOCOL_VERSION} from '../../desktop/runtime-host/constants.mjs';
 import {createRuntimeHost} from '../../desktop/runtime-host/host.mjs';
@@ -189,8 +189,8 @@ function fillWorker(storage) {
   });
 }
 
-function wiring({enabled = true, runtime, storage = memoryStorage(), fill = fillWorker(storage), timeoutMs} = {}) {
-  return {spine: createSpineWiring({enabled, runtime, fill, storage, timeoutMs}), fill, storage};
+function wiring({enabled = true, runtime, storage = memoryStorage(), fill = fillWorker(storage), timeoutMs, log = () => {}} = {}) {
+  return {spine: createSpineWiring({enabled, runtime, fill, storage, timeoutMs, log}), fill, storage};
 }
 
 test('flags off: no native-messaging call and no ticket, and the persist result is untouched', async t => {
@@ -442,6 +442,32 @@ test('race: a stop while the halt check is still pending wins, nothing is sent',
   held2.resolve();
   await pausing;
   assert.deepEqual(runtime.calls, []);
+});
+
+test('CB-PROTO-2: Pause or Take over during proposal never sends the ticket', async t => {
+  const server = await ticketServer(t);
+  for (const action of ['pause', 'takeover']) {
+    const provider = modelProvider({block: true});
+    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const storage = memoryStorage();
+    const fill = createFillWorker({
+      extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+      allowedPanel: sender => sender === PANEL, tabs: {}, storage,
+      laptopPath: true,
+      api: async () => assert.fail('must not call the local-server fill path'),
+    });
+    const {spine} = wiring({runtime, storage, fill});
+    const {result, store} = await persisted(t);
+    const send = spine.afterPersist(result, store);
+    await until(() => provider.prompts.length === 1, `${action}: proposal started`);
+    assert.equal(runtime.posted.some((message) => message.kind === 'model.infer'), false, action);
+    await spine.guardFill({action}, () => fill.request({action}, PANEL));
+    assert.deepEqual(await send, {state: 'halted'}, action);
+    assert.equal(runtime.posted.some((message) => message.kind === 'model.infer'), false, action);
+    assert.equal(server.source.requests.length, 0, action);
+    assert.equal(provider.prompts.length, 1, action);
+    assert.equal(provider.prompts[0].includes('slot_subject'), true, action);
+  }
 });
 
 test('kill, pause (also sign-out) or take over mid-flight: the port closes at once, the job aborts, no ticket', async t => {
@@ -1121,4 +1147,89 @@ test('CB-PROTO-1 M4: identical proposals carry distinct run ids', async t => {
   assert.equal(published[0].state, 'ok');
   assert.equal(published[1].state, 'ok');
   assert.notEqual(published[0].runId, published[1].runId);
+});
+
+test('CB-PROTO-2: Stop while previous ticket is running logs once and does not wait', async t => {
+  const server = await ticketServer(t);
+  const ticketGate = deferred();
+  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const provider = {
+    prompts: [],
+    id: 'synthetic-local',
+    async complete({prompt}) {
+      this.prompts.push(prompt);
+      if (prompt.includes('slot_subject')) return {text: goodText, provider: 'synthetic-local'};
+      await ticketGate.promise;
+      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+    },
+  };
+  const lines = [];
+  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const storage = memoryStorage();
+  const fill = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+    allowedPanel: sender => sender === PANEL, tabs: {}, storage,
+    laptopPath: true,
+    api: async () => assert.fail('must not call the local-server fill path'),
+  });
+  const {spine} = wiring({runtime, storage, fill, log: (line) => lines.push(line)});
+  const first = await persisted(t);
+  const second = await persisted(t);
+  const firstSend = spine.afterPersist(first.result, first.store);
+  await until(() => spine.ticketInFlight() === true, 'first ticket running');
+  const beforeSecond = Date.now();
+  const secondSend = spine.afterPersist(second.result, second.store);
+  // No wait/queue: afterPersist returns immediately even while the first ticket runs.
+  assert.ok(Date.now() - beforeSecond < 50);
+  assert.equal(
+    lines.some((line) => line.event === 'stop_while_ticket_inflight' && line.recipeId === second.result.id),
+    true,
+  );
+  ticketGate.resolve();
+  assert.deepEqual(await firstSend, {state: 'ok', ticketId: TICKET_ID});
+  assert.deepEqual(await secondSend, {state: 'ok', ticketId: TICKET_ID});
+});
+
+test('CB-PROTO-2: unscored practice run logs the same per-stage events as a measured run', async t => {
+  const server = await ticketServer(t);
+  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const provider = {
+    prompts: [],
+    id: 'synthetic-local',
+    async complete({prompt}) {
+      this.prompts.push(prompt);
+      if (prompt.includes('slot_subject')) return {text: goodText, provider: 'synthetic-local'};
+      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+    },
+  };
+  const lines = [];
+  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const storage = memoryStorage();
+  const fill = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+    allowedPanel: sender => sender === PANEL, tabs: {}, storage,
+    laptopPath: true,
+    api: async () => assert.fail('must not call the local-server fill path'),
+  });
+  const {spine} = wiring({runtime, storage, fill, log: (line) => lines.push(line)});
+  const {result, store} = await persisted(t);
+  // Default / practice: scored is not true. Warm-up uses the same stage stream.
+  assert.deepEqual(await spine.afterPersist(result, store, {scored: false}), {state: 'ok', ticketId: TICKET_ID});
+  const events = lines.map((line) => line.event);
+  for (const needed of [
+    'run_start', 'proposal_start', 'proposal_settle',
+    'ticket_start', 'ticket_settle', 'run_complete',
+  ]) {
+    assert.equal(events.includes(needed), true, needed);
+  }
+  const start = lines.find((line) => line.event === 'run_start');
+  const done = lines.find((line) => line.event === 'run_complete');
+  assert.equal(start.scored, false);
+  assert.equal(start.practice, true);
+  assert.equal(done.practice, true);
+  assert.equal(done.proposalState, 'ok');
+  assert.equal(done.ticketState, 'ok');
+  assert.equal(typeof done.elapsedMs, 'number');
+  assert.equal(LaptopStageLog.write('probe', {}, () => {}).event, 'probe');
+  assert.equal(FillRpcLog.write('probe', {}, () => {}).event, 'probe');
 });

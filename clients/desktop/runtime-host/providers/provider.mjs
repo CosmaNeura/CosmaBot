@@ -22,6 +22,7 @@ export class ProviderError extends Error {
  *     prompt: string,
  *     signal?: AbortSignal,
  *     format?: object,
+ *     temperature?: number,
  *   }) => Promise<{text: string, provider: string}>
  * }} ModelProvider
  */

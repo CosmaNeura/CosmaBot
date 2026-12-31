@@ -9,6 +9,30 @@ const LAPTOP_PATH = 'laptop';
 export const LAPTOP_FILL_RPC_TIMEOUT_MS = 12_000;
 
 /**
+ * Fill RPC stage log. Request id, step, elapsed only — never field values or PHI.
+ */
+export class FillRpcLog {
+  static write(event, fields = {}, sink = FillRpcLog.defaultSink) {
+    const line = Object.freeze({
+      scope: 'laptop-fill-rpc',
+      event,
+      t: Date.now(),
+      ...fields,
+    });
+    try {
+      sink(line);
+    } catch {
+      /* logging must never break the fill path */
+    }
+    return line;
+  }
+
+  static defaultSink(line) {
+    console.info(JSON.stringify(line));
+  }
+}
+
+/**
  * onKill runs synchronously inside the panel's kill, before any await, so the
  * same click also stops watch-mode capture (E0 Finding C).
  *
@@ -16,10 +40,10 @@ export const LAPTOP_FILL_RPC_TIMEOUT_MS = 12_000;
  * owns approval and fill locally. It never calls /workspace/synthetic-fill.
  *
  * fillRpcTimeout: longer bounded wait used only for the laptop fill run and
- * post-fill read-back. Other fixture RPCs keep rpcTimeout.
+ * post-fill read-back. Observe requests keep rpcTimeout (3.5s default).
  */
 export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api, rpcTimeout = 3500,
-  fillRpcTimeout = LAPTOP_FILL_RPC_TIMEOUT_MS, onKill = null, laptopPath = false}) {
+  fillRpcTimeout = LAPTOP_FILL_RPC_TIMEOUT_MS, onKill = null, laptopPath = false, log} = {}) {
   const fixtureURL = extensionOrigin + FIXTURE_PATH;
   let fixture = null;
   let tabId;
@@ -31,6 +55,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   let state = 'available';
   let localRevision = 0;
   const pending = new Map();
+  const sink = typeof log === 'function' ? log : FillRpcLog.defaultSink;
 
   function connect(port) {
     const sender = port.sender;
@@ -48,15 +73,35 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     });
   }
 
-  function rpc(port, command, timeoutMs = rpcTimeout) {
+  function rpc(port, command, timeoutMs = rpcTimeout, step = null) {
     const id = ++nextId;
+    const started = Date.now();
+    if (step) {
+      FillRpcLog.write('fill_rpc_request', {
+        requestId: id,
+        step,
+        timeoutMs,
+      }, sink);
+    }
     return new Promise(resolve => {
+      let timedOut = false;
       const finish = result => {
         clearTimeout(timer);
         pending.delete(id);
+        if (step) {
+          const elapsedMs = Date.now() - started;
+          FillRpcLog.write(timedOut ? 'fill_rpc_timeout' : 'fill_rpc_done', {
+            requestId: id,
+            step,
+            elapsedMs,
+          }, sink);
+        }
         resolve(result);
       };
-      const timer = setTimeout(() => finish(null), timeoutMs);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        finish(null);
+      }, timeoutMs);
       pending.set(id, finish);
       try { port.postMessage({id, ...command}); } catch { finish(null); }
     });
@@ -175,7 +220,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         grant,
         revisionId: selectedDraft.revisionId,
         payloadHash: selectedDraft.payloadHash,
-      }, fillRpcTimeout)
+      }, fillRpcTimeout, 'fill_run')
       : 'failed';
     if (generation !== epoch) return reply();
     if (performed !== 'succeeded') {
@@ -183,8 +228,9 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       return reply();
     }
     // Read-back uses the same longer bound so a slow form after a successful
-    // fill is not mistaken for "Fill interrupted".
-    const afterObs = await rpc(port, {command: 'observe'}, fillRpcTimeout);
+    // fill is not mistaken for "Fill interrupted". Observe before run stays
+    // on rpcTimeout (3.5s); only this post-fill read-back uses fillRpcTimeout.
+    const afterObs = await rpc(port, {command: 'observe'}, fillRpcTimeout, 'fill_readback');
     if (!afterObs || generation !== epoch) {
       state = 'unknown';
       return reply();

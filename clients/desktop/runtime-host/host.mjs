@@ -147,8 +147,11 @@ export function createRuntimeHost(options = {}) {
     if (request.kind === 'model.propose_fill') {
       const prompt = ProposeFillPrompt.build(request.payload);
       const format = ProposeFillPrompt.formatSchema(request.payload);
+      // Proposal only: temperature 0. Ticket (model.infer) never passes temperature.
       const inference = await watchdog.run(
-        async (jobSignal) => provider.complete({prompt, format, signal: jobSignal}),
+        async (jobSignal) => provider.complete({
+          prompt, format, temperature: 0, signal: jobSignal,
+        }),
         {signal},
       );
       if (typeof inference?.text !== 'string') {

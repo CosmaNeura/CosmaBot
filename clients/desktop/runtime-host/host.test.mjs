@@ -279,11 +279,13 @@ test('pairing off refuses model.propose_fill', async () => {
 test('model.propose_fill returns model text and never adds a ticket', async () => {
   const prompts = [];
   const formats = [];
+  const temperatures = [];
   const provider = {
     id: 'synthetic-local',
-    async complete({prompt, format}) {
+    async complete({prompt, format, temperature}) {
       prompts.push(prompt);
       formats.push(format);
+      temperatures.push(temperature);
       return {text: '{"slot_subject":"Invented follow-up","slot_category":"review"}', provider: 'synthetic-local'};
     },
   };
@@ -341,9 +343,10 @@ test('model.propose_fill returns model text and never adds a ticket', async () =
     additionalProperties: false,
   });
   assert.equal(Object.hasOwn(formats[0].properties.slot_subject, 'enum'), true);
+  assert.equal(temperatures[0], 0);
 
   // Existing model.infer ticket path still records a ticket on the same host
-  // and must not pass a structured-output format.
+  // and must not pass a structured-output format or temperature.
   const inferReply = await host.handle(
     request({id: 'recipe-infer-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
   );
@@ -356,6 +359,7 @@ test('model.propose_fill returns model text and never adds a ticket', async () =
   ]);
   assert.equal(prompts.length, 2);
   assert.equal(formats[1], undefined);
+  assert.equal(temperatures[1], undefined);
 });
 
 test('ProposeFillPrompt formatSchema enums match the allowed draft and carry no output cap', () => {

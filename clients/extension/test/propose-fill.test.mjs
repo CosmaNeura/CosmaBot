@@ -8,7 +8,7 @@ import {dirname, join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {attachApprovalPanel, startLaptopProposalPanelRefresh} from '../src/approval/panel.mjs';
-import {createFillWorker, LAPTOP_FILL_RPC_TIMEOUT_MS} from '../src/approval/worker.mjs';
+import {createFillWorker, FillRpcLog, LAPTOP_FILL_RPC_TIMEOUT_MS} from '../src/approval/worker.mjs';
 import {isDesktopPairingEnabled} from '../src/desktop-pairing.mjs';
 import {
   ProposeFillAnswer,
@@ -177,6 +177,7 @@ function laptopWorkerHarness({
   neverReplyTo = null,
   rpcTimeout = 50,
   fillRpcTimeout = 50,
+  logLines = null,
   api = async () => assert.fail('laptop path must not call /workspace/synthetic-fill'),
 } = {}) {
   const sender = {panel: true};
@@ -198,6 +199,7 @@ function laptopWorkerHarness({
     laptopPath: true,
     rpcTimeout,
     fillRpcTimeout,
+    log: logLines ? (line) => logLines.push(line) : undefined,
     allowedPanel: (candidate) => candidate?.panel === true,
     tabs: {create: async () => ({id: 17}), update: async () => {}},
     storage: {
@@ -604,10 +606,12 @@ test('CB-PROTO-2: slow form reply (~5s) still ends Filled as approved', async ()
 
 test('CB-PROTO-2: form that never replies ends interrupted within the fill bound', async () => {
   const fillRpcTimeout = 80;
+  const logLines = [];
   const h = laptopWorkerHarness({
     neverReplyTo: new Set(['run']),
     fillRpcTimeout,
     rpcTimeout: 50,
+    logLines,
   });
   await h.worker.request({action: 'open'}, h.sender);
   h.worker.connect(h.port);
@@ -627,6 +631,14 @@ test('CB-PROTO-2: form that never replies ends interrupted within the fill bound
   assert.ok(elapsed >= fillRpcTimeout - 20, `waited for fill bound, got ${elapsed}ms`);
   assert.ok(elapsed < fillRpcTimeout + 200, `settled within bound, got ${elapsed}ms`);
   assert.equal(h.getFields().subject, '');
+  const requestLog = logLines.find((line) => line.event === 'fill_rpc_request' && line.step === 'fill_run');
+  const timeoutLog = logLines.find((line) => line.event === 'fill_rpc_timeout' && line.step === 'fill_run');
+  assert.ok(requestLog);
+  assert.ok(timeoutLog);
+  assert.equal(requestLog.requestId, timeoutLog.requestId);
+  assert.equal(typeof timeoutLog.elapsedMs, 'number');
+  assert.equal(JSON.stringify(logLines).includes('Invented follow-up'), false);
+  assert.equal(FillRpcLog.write('x', {requestId: 1}, () => {}).event, 'x');
 });
 
 test('CB-PROTO-2: mismatched read-back is still refused after the longer fill wait', async () => {

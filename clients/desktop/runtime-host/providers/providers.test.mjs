@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {createStubModelProvider} from './stub.mjs';
-import {createOllamaProvider} from './ollama.mjs';
+import {createOllamaProvider, OLLAMA_NUM_CTX} from './ollama.mjs';
 import {createMlxProvider} from './mlx.mjs';
 import {ProviderError, assertLocalhostUrl, postLoopbackJson} from './provider.mjs';
 
@@ -300,15 +300,24 @@ test('ollama requests turn streaming and thinking off', async () => {
     return {response: 'ok'};
   };
   await createOllamaProvider({transport}).complete({prompt: 'p'});
-  assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', stream: false, think: false});
+  assert.deepEqual(sent, {
+    model: 'local-runtime',
+    prompt: 'p',
+    stream: false,
+    think: false,
+    options: {num_ctx: OLLAMA_NUM_CTX},
+  });
 });
 
-test('ollama model.infer ticket body stays byte-identical when format is omitted', async () => {
+test('ollama model.infer ticket body stays byte-identical except shared num_ctx', async () => {
+  // Prior body was model/prompt/stream/think. The only intentional difference is
+  // options.num_ctx so proposal and ticket share one context and avoid reloads.
   const expected = JSON.stringify({
     model: 'local-runtime',
     prompt: 'synthetic ticket prompt',
     stream: false,
     think: false,
+    options: {num_ctx: OLLAMA_NUM_CTX},
   });
   let raw;
   const transport = async ({body}) => {
@@ -318,11 +327,13 @@ test('ollama model.infer ticket body stays byte-identical when format is omitted
   await createOllamaProvider({transport}).complete({prompt: 'synthetic ticket prompt'});
   assert.equal(raw, expected);
   assert.equal(raw.includes('"format"'), false);
+  assert.equal(raw.includes('"temperature"'), false);
   assert.equal(raw.includes('num_predict'), false);
   assert.equal(raw.includes('max_tokens'), false);
+  assert.equal(OLLAMA_NUM_CTX, 4096);
 });
 
-test('ollama sends format only when the caller passes it, with no output cap', async () => {
+test('ollama sends format and temperature only when the caller passes them, with no output cap', async () => {
   const format = {
     type: 'object',
     properties: {
@@ -340,17 +351,45 @@ test('ollama sends format only when the caller passes it, with no output cap', a
   await createOllamaProvider({transport}).complete({
     prompt: 'Assign one allowed draft value to each field.',
     format,
+    temperature: 0,
   });
   assert.deepEqual(sent, {
     model: 'local-runtime',
     prompt: 'Assign one allowed draft value to each field.',
     stream: false,
     think: false,
+    options: {num_ctx: OLLAMA_NUM_CTX, temperature: 0},
     format,
   });
   assert.equal(Object.hasOwn(sent, 'num_predict'), false);
   assert.equal(Object.hasOwn(sent, 'max_tokens'), false);
-  assert.equal(Object.hasOwn(sent, 'options'), false);
+});
+
+test('ollama proposal and ticket calls send the same num_ctx', async () => {
+  const bodies = [];
+  const transport = async ({body}) => {
+    bodies.push(body);
+    return {response: 'ok'};
+  };
+  const ollama = createOllamaProvider({transport});
+  await ollama.complete({
+    prompt: 'proposal',
+    format: {type: 'object'},
+    temperature: 0,
+  });
+  await ollama.complete({prompt: 'ticket'});
+  assert.equal(bodies[0].options.num_ctx, OLLAMA_NUM_CTX);
+  assert.equal(bodies[1].options.num_ctx, OLLAMA_NUM_CTX);
+  assert.equal(bodies[0].options.num_ctx, bodies[1].options.num_ctx);
+  assert.equal(bodies[0].options.temperature, 0);
+  assert.equal(Object.hasOwn(bodies[1].options, 'temperature'), false);
+});
+
+test('Mac tools scripts import without running', async () => {
+  const probe = await import('../tools/proposal-enum-probe.mjs');
+  const sampler = await import('../tools/memory-sampler.mjs');
+  assert.ok(probe.ProposalEnumProbe.cases().length >= 20);
+  assert.equal(sampler.MemorySampler.parseArgs(['--out', 'x.jsonl', '--seconds', '1']).intervalMs, 220);
 });
 
 test('mlx requests turn streaming off and bound the reply length', async () => {
