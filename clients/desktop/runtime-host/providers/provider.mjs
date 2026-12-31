@@ -18,7 +18,12 @@ export class ProviderError extends Error {
 /**
  * @typedef {{
  *   id: string,
- *   complete: (input: {prompt: string, signal?: AbortSignal}) => Promise<{text: string, provider: string}>
+ *   complete: (input: {
+ *     prompt: string,
+ *     signal?: AbortSignal,
+ *     format?: object,
+ *     temperature?: number,
+ *   }) => Promise<{text: string, provider: string}>
  * }} ModelProvider
  */
 

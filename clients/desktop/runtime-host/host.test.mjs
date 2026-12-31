@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {PROTOCOL_VERSION} from './constants.mjs';
-import {createRuntimeHost} from './host.mjs';
+import {createRuntimeHost, ProposeFillPrompt} from './host.mjs';
 import {createPairingState} from './pairing.mjs';
 import {createMlxProvider} from './providers/mlx.mjs';
 import {createOllamaProvider} from './providers/ollama.mjs';
@@ -278,10 +278,14 @@ test('pairing off refuses model.propose_fill', async () => {
 
 test('model.propose_fill returns model text and never adds a ticket', async () => {
   const prompts = [];
+  const formats = [];
+  const temperatures = [];
   const provider = {
     id: 'synthetic-local',
-    async complete({prompt}) {
+    async complete({prompt, format, temperature}) {
       prompts.push(prompt);
+      formats.push(format);
+      temperatures.push(temperature);
       return {text: '{"slot_subject":"Invented follow-up","slot_category":"review"}', provider: 'synthetic-local'};
     },
   };
@@ -325,9 +329,24 @@ test('model.propose_fill returns model text and never adds a ticket', async () =
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /slot_subject/);
   assert.match(prompts[0], /Invented follow-up/);
+  assert.match(prompts[0], /slot_subject must be one of/);
+  assert.match(prompts[0], /slot_category must be one of/);
   assert.doesNotMatch(prompts[0], /num_predict/);
+  assert.doesNotMatch(prompts[0], /max_tokens/);
+  assert.deepEqual(formats[0], {
+    type: 'object',
+    properties: {
+      slot_subject: {type: 'string', enum: ['Invented follow-up']},
+      slot_category: {type: 'string', enum: ['review', 'practice']},
+    },
+    required: ['slot_subject', 'slot_category'],
+    additionalProperties: false,
+  });
+  assert.equal(Object.hasOwn(formats[0].properties.slot_subject, 'enum'), true);
+  assert.equal(temperatures[0], 0);
 
-  // Existing model.infer ticket path still records a ticket on the same host.
+  // Existing model.infer ticket path still records a ticket on the same host
+  // and must not pass a structured-output format or temperature.
   const inferReply = await host.handle(
     request({id: 'recipe-infer-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
   );
@@ -338,4 +357,19 @@ test('model.propose_fill returns model text and never adds a ticket', async () =
     ['request', ticketId, 'rt-req:recipe-infer-01'],
     ['ack', ticketId, 'rt-ack:recipe-infer-01'],
   ]);
+  assert.equal(prompts.length, 2);
+  assert.equal(formats[1], undefined);
+  assert.equal(temperatures[1], undefined);
+});
+
+test('ProposeFillPrompt formatSchema enums match the allowed draft and carry no output cap', () => {
+  const schema = ProposeFillPrompt.formatSchema(proposeFillPayload);
+  assert.deepEqual(schema.properties.slot_subject.enum, ['Invented follow-up']);
+  assert.deepEqual(schema.properties.slot_category.enum, ['review', 'practice']);
+  const encoded = JSON.stringify(schema);
+  assert.equal(encoded.includes('num_predict'), false);
+  assert.equal(encoded.includes('max_tokens'), false);
+  const prompt = ProposeFillPrompt.build(proposeFillPayload);
+  assert.match(prompt, /slot_subject must be one of: \["Invented follow-up"\]/);
+  assert.match(prompt, /slot_category must be one of: \["review","practice"\]/);
 });

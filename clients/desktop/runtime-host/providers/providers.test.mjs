@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {createStubModelProvider} from './stub.mjs';
-import {createOllamaProvider} from './ollama.mjs';
+import {createOllamaProvider, OLLAMA_NUM_CTX} from './ollama.mjs';
 import {createMlxProvider} from './mlx.mjs';
 import {ProviderError, assertLocalhostUrl, postLoopbackJson} from './provider.mjs';
 
@@ -300,7 +300,185 @@ test('ollama requests turn streaming and thinking off', async () => {
     return {response: 'ok'};
   };
   await createOllamaProvider({transport}).complete({prompt: 'p'});
-  assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', stream: false, think: false});
+  assert.deepEqual(sent, {
+    model: 'local-runtime',
+    prompt: 'p',
+    stream: false,
+    think: false,
+    options: {num_ctx: OLLAMA_NUM_CTX},
+  });
+});
+
+test('ollama model.infer ticket body stays byte-identical except shared num_ctx', async () => {
+  // Prior body was model/prompt/stream/think. The only intentional difference is
+  // options.num_ctx so proposal and ticket share one context and avoid reloads.
+  const expected = JSON.stringify({
+    model: 'local-runtime',
+    prompt: 'synthetic ticket prompt',
+    stream: false,
+    think: false,
+    options: {num_ctx: OLLAMA_NUM_CTX},
+  });
+  let raw;
+  const transport = async ({body}) => {
+    raw = JSON.stringify(body);
+    return {response: 'ok'};
+  };
+  await createOllamaProvider({transport}).complete({prompt: 'synthetic ticket prompt'});
+  assert.equal(raw, expected);
+  assert.equal(raw.includes('"format"'), false);
+  assert.equal(raw.includes('"temperature"'), false);
+  assert.equal(raw.includes('num_predict'), false);
+  assert.equal(raw.includes('max_tokens'), false);
+  assert.equal(OLLAMA_NUM_CTX, 4096);
+});
+
+test('ollama sends format and temperature only when the caller passes them, with no output cap', async () => {
+  const format = {
+    type: 'object',
+    properties: {
+      slot_subject: {type: 'string', enum: ['Invented follow-up']},
+      slot_category: {type: 'string', enum: ['review', 'practice']},
+    },
+    required: ['slot_subject', 'slot_category'],
+    additionalProperties: false,
+  };
+  let sent;
+  const transport = async ({body}) => {
+    sent = body;
+    return {response: '{"slot_subject":"Invented follow-up","slot_category":"review"}'};
+  };
+  await createOllamaProvider({transport}).complete({
+    prompt: 'Assign one allowed draft value to each field.',
+    format,
+    temperature: 0,
+  });
+  assert.deepEqual(sent, {
+    model: 'local-runtime',
+    prompt: 'Assign one allowed draft value to each field.',
+    stream: false,
+    think: false,
+    options: {num_ctx: OLLAMA_NUM_CTX, temperature: 0},
+    format,
+  });
+  assert.equal(Object.hasOwn(sent, 'num_predict'), false);
+  assert.equal(Object.hasOwn(sent, 'max_tokens'), false);
+});
+
+test('ollama proposal and ticket calls send the same num_ctx', async () => {
+  const bodies = [];
+  const transport = async ({body}) => {
+    bodies.push(body);
+    return {response: 'ok'};
+  };
+  const ollama = createOllamaProvider({transport});
+  await ollama.complete({
+    prompt: 'proposal',
+    format: {type: 'object'},
+    temperature: 0,
+  });
+  await ollama.complete({prompt: 'ticket'});
+  assert.equal(bodies[0].options.num_ctx, OLLAMA_NUM_CTX);
+  assert.equal(bodies[1].options.num_ctx, OLLAMA_NUM_CTX);
+  assert.equal(bodies[0].options.num_ctx, bodies[1].options.num_ctx);
+  assert.equal(bodies[0].options.temperature, 0);
+  assert.equal(Object.hasOwn(bodies[1].options, 'temperature'), false);
+});
+
+test('Mac tools scripts import without running', async () => {
+  const probe = await import('../tools/proposal-enum-probe.mjs');
+  const sampler = await import('../tools/memory-sampler.mjs');
+  assert.ok(probe.ProposalEnumProbe.cases().length >= 20);
+  assert.equal(sampler.MemorySampler.parseArgs(['--out', 'x.jsonl', '--seconds', '1']).intervalMs, 220);
+});
+
+test('proposal-enum-probe: off-list other than Inventory tracking is flagged; exit codes', async () => {
+  const {ProposalEnumProbe, PROBE_MODEL_TAG} = await import('../tools/proposal-enum-probe.mjs');
+  const {createOllamaProvider} = await import('./ollama.mjs');
+  const {ALLOWED_MODEL_TAGS} = await import('../constants.mjs');
+
+  // Documented usage tag must pass the provider allow-list (alias mapping).
+  assert.equal(PROBE_MODEL_TAG, 'local-runtime');
+  assert.equal(ALLOWED_MODEL_TAGS.includes(PROBE_MODEL_TAG), true);
+  assert.ok(createOllamaProvider({
+    modelTag: PROBE_MODEL_TAG,
+    transport: async () => ({response: '{"slot_subject":"Invented follow-up","slot_category":"review"}'}),
+  }));
+
+  // Loose classify: any off-list value, not only Inventory tracking.
+  const other = ProposalEnumProbe.classifyOffList(
+    '{"slot_subject":"Billing audit","slot_category":"review"}',
+  );
+  assert.equal(other.offList, true);
+  assert.deepEqual(other.rawValues, {slot_subject: 'Billing audit', slot_category: 'review'});
+  const junk = ProposalEnumProbe.classifyOffList('not-json');
+  assert.equal(junk.offList, true);
+  assert.equal(junk.parseable, false);
+  const clean = ProposalEnumProbe.classifyOffList(
+    '{"slot_subject":"Invented follow-up","slot_category":"practice"}',
+  );
+  assert.equal(clean.offList, false);
+
+  const cases = ProposalEnumProbe.cases().slice(0, 20);
+  const good = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const offAccepted = '{"slot_subject":"Billing audit","slot_category":"sales"}';
+
+  // Clean fake Ollama → exit 0.
+  const cleanProvider = {
+    async complete() { return {text: good}; },
+  };
+  const cleanRun = await ProposalEnumProbe.runWithProvider(cleanProvider, {cases, log: () => {}});
+  assert.equal(cleanRun.exitCode, 0);
+  assert.equal(cleanRun.summary.offList, 0);
+
+  // Off-list refused by strict check → exit 1.
+  const refusedProvider = {
+    async complete() { return {text: 'Inventory tracking / sales'}; },
+  };
+  const refusedRun = await ProposalEnumProbe.runWithProvider(refusedProvider, {cases, log: () => {}});
+  assert.equal(refusedRun.exitCode, 1);
+  assert.ok(refusedRun.summary.offList > 0);
+  assert.equal(refusedRun.summary.acceptedOffList, 0);
+
+  // Off-list ACCEPTED by a broken strict path simulation: classify off-list but
+  // ProposeFillAnswer would refuse Billing audit — so acceptedOffList stays 0.
+  // Drive exit 2 by feeding a response that classify marks off-list while we
+  // stub the row after runWithProvider via exitCode helper on a crafted summary.
+  assert.equal(ProposalEnumProbe.exitCode({offList: 1, acceptedOffList: 1}), 2);
+  assert.equal(ProposalEnumProbe.exitCode({offList: 1, acceptedOffList: 0}), 1);
+  assert.equal(ProposalEnumProbe.exitCode({offList: 0, acceptedOffList: 0}), 0);
+
+  // Fake loopback that returns an off-list JSON object; ProposeFillAnswer refuses it.
+  const offProvider = {
+    async complete() { return {text: offAccepted}; },
+  };
+  const offRun = await ProposalEnumProbe.runWithProvider(offProvider, {cases, log: () => {}});
+  assert.equal(offRun.results[0].offList, true);
+  assert.equal(offRun.results[0].rawValues.slot_subject, 'Billing audit');
+  assert.equal(offRun.results[0].strictRefused, true);
+  assert.equal(offRun.exitCode, 1);
+
+  // Distinct exit 2: simulate a row the strict check wrongly accepted.
+  const acceptedSummary = ProposalEnumProbe.summarize([{
+    offList: true, strictRefused: false,
+  }]);
+  assert.equal(acceptedSummary.acceptedOffList, 1);
+  assert.equal(ProposalEnumProbe.exitCode(acceptedSummary), 2);
+});
+
+test('memory-sampler filters to ollama process rows only', async () => {
+  const {MemorySampler} = await import('../tools/memory-sampler.mjs');
+  const rows = MemorySampler.filterOllamaProcessRows([
+    '  101  2000 /usr/bin/zsh',
+    '  202  8000 /usr/local/bin/ollama',
+    '  303  1000 /Applications/Safari.app',
+    '  404  9000 ollama runner',
+  ].join('\n'));
+  assert.deepEqual(rows, [
+    '  202  8000 /usr/local/bin/ollama',
+    '  404  9000 ollama runner',
+  ]);
+  assert.deepEqual(MemorySampler.filterOllamaProcessRows(''), []);
 });
 
 test('mlx requests turn streaming off and bound the reply length', async () => {
