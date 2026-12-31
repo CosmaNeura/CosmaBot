@@ -392,6 +392,95 @@ test('Mac tools scripts import without running', async () => {
   assert.equal(sampler.MemorySampler.parseArgs(['--out', 'x.jsonl', '--seconds', '1']).intervalMs, 220);
 });
 
+test('proposal-enum-probe: off-list other than Inventory tracking is flagged; exit codes', async () => {
+  const {ProposalEnumProbe, PROBE_MODEL_TAG} = await import('../tools/proposal-enum-probe.mjs');
+  const {createOllamaProvider} = await import('./ollama.mjs');
+  const {ALLOWED_MODEL_TAGS} = await import('../constants.mjs');
+
+  // Documented usage tag must pass the provider allow-list (alias mapping).
+  assert.equal(PROBE_MODEL_TAG, 'local-runtime');
+  assert.equal(ALLOWED_MODEL_TAGS.includes(PROBE_MODEL_TAG), true);
+  assert.ok(createOllamaProvider({
+    modelTag: PROBE_MODEL_TAG,
+    transport: async () => ({response: '{"slot_subject":"Invented follow-up","slot_category":"review"}'}),
+  }));
+
+  // Loose classify: any off-list value, not only Inventory tracking.
+  const other = ProposalEnumProbe.classifyOffList(
+    '{"slot_subject":"Billing audit","slot_category":"review"}',
+  );
+  assert.equal(other.offList, true);
+  assert.deepEqual(other.rawValues, {slot_subject: 'Billing audit', slot_category: 'review'});
+  const junk = ProposalEnumProbe.classifyOffList('not-json');
+  assert.equal(junk.offList, true);
+  assert.equal(junk.parseable, false);
+  const clean = ProposalEnumProbe.classifyOffList(
+    '{"slot_subject":"Invented follow-up","slot_category":"practice"}',
+  );
+  assert.equal(clean.offList, false);
+
+  const cases = ProposalEnumProbe.cases().slice(0, 20);
+  const good = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const offAccepted = '{"slot_subject":"Billing audit","slot_category":"sales"}';
+
+  // Clean fake Ollama → exit 0.
+  const cleanProvider = {
+    async complete() { return {text: good}; },
+  };
+  const cleanRun = await ProposalEnumProbe.runWithProvider(cleanProvider, {cases, log: () => {}});
+  assert.equal(cleanRun.exitCode, 0);
+  assert.equal(cleanRun.summary.offList, 0);
+
+  // Off-list refused by strict check → exit 1.
+  const refusedProvider = {
+    async complete() { return {text: 'Inventory tracking / sales'}; },
+  };
+  const refusedRun = await ProposalEnumProbe.runWithProvider(refusedProvider, {cases, log: () => {}});
+  assert.equal(refusedRun.exitCode, 1);
+  assert.ok(refusedRun.summary.offList > 0);
+  assert.equal(refusedRun.summary.acceptedOffList, 0);
+
+  // Off-list ACCEPTED by a broken strict path simulation: classify off-list but
+  // ProposeFillAnswer would refuse Billing audit — so acceptedOffList stays 0.
+  // Drive exit 2 by feeding a response that classify marks off-list while we
+  // stub the row after runWithProvider via exitCode helper on a crafted summary.
+  assert.equal(ProposalEnumProbe.exitCode({offList: 1, acceptedOffList: 1}), 2);
+  assert.equal(ProposalEnumProbe.exitCode({offList: 1, acceptedOffList: 0}), 1);
+  assert.equal(ProposalEnumProbe.exitCode({offList: 0, acceptedOffList: 0}), 0);
+
+  // Fake loopback that returns an off-list JSON object; ProposeFillAnswer refuses it.
+  const offProvider = {
+    async complete() { return {text: offAccepted}; },
+  };
+  const offRun = await ProposalEnumProbe.runWithProvider(offProvider, {cases, log: () => {}});
+  assert.equal(offRun.results[0].offList, true);
+  assert.equal(offRun.results[0].rawValues.slot_subject, 'Billing audit');
+  assert.equal(offRun.results[0].strictRefused, true);
+  assert.equal(offRun.exitCode, 1);
+
+  // Distinct exit 2: simulate a row the strict check wrongly accepted.
+  const acceptedSummary = ProposalEnumProbe.summarize([{
+    offList: true, strictRefused: false,
+  }]);
+  assert.equal(acceptedSummary.acceptedOffList, 1);
+  assert.equal(ProposalEnumProbe.exitCode(acceptedSummary), 2);
+});
+
+test('memory-sampler filters to ollama process rows only', async () => {
+  const {MemorySampler} = await import('../tools/memory-sampler.mjs');
+  const rows = MemorySampler.filterOllamaProcessRows([
+    '  101  2000 /usr/bin/zsh',
+    '  202  8000 /usr/local/bin/ollama',
+    '  303  1000 /Applications/Safari.app',
+    '  404  9000 ollama runner',
+  ].join('\n'));
+  assert.deepEqual(rows, [
+    '  202  8000 /usr/local/bin/ollama',
+    '  404  9000 ollama runner',
+  ]);
+  assert.deepEqual(MemorySampler.filterOllamaProcessRows(''), []);
+});
+
 test('mlx requests turn streaming off and bound the reply length', async () => {
   let sent;
   const transport = async ({body}) => {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Finer Mac memory sampler for laptop propose-fill runs.
- * Polls `ollama ps` and process RSS every 200–250 ms into a JSONL file.
+ * Polls `ollama ps` and ollama process RSS every 200–250 ms into a JSONL file.
  * Loopback / local process only. Not for CI.
  *
  * Beside any once-a-second sampler used on measured Mac runs; this catches
@@ -47,6 +47,12 @@ export class MemorySampler {
     });
   }
 
+  /** Keep only process rows whose command name contains "ollama". */
+  static filterOllamaProcessRows(text) {
+    if (typeof text !== 'string' || !text.trim()) return [];
+    return text.trim().split('\n').filter((line) => /ollama/i.test(line));
+  }
+
   static async sampleOnce() {
     const [ps, rss] = await Promise.all([
       MemorySampler.runCommand('ollama', ['ps']),
@@ -55,17 +61,32 @@ export class MemorySampler {
     return {
       t: Date.now(),
       ollamaPs: ps.ok ? ps.text.trim() : null,
-      processTable: rss.ok ? rss.text.trim().split('\n').slice(0, 40) : null,
+      processTable: rss.ok ? MemorySampler.filterOllamaProcessRows(rss.text) : null,
     };
   }
 
+  /**
+   * Fixed-rate sampling: schedule every intervalMs from the run start.
+   * Accounts for spawn time by sleeping only the remaining slice.
+   * If a sample is still running when the next tick is due, that tick is skipped.
+   */
   static async run({outPath, seconds, intervalMs}) {
     await writeFile(outPath, '', 'utf8');
     const ends = Date.now() + seconds * 1000;
+    let nextAt = Date.now();
+    let inFlight = false;
     while (Date.now() < ends) {
-      const row = await MemorySampler.sampleOnce();
-      await appendFile(outPath, `${JSON.stringify(row)}\n`, 'utf8');
-      await delay(intervalMs);
+      const wait = nextAt - Date.now();
+      if (wait > 0) await delay(wait);
+      nextAt += intervalMs;
+      if (inFlight) continue;
+      inFlight = true;
+      try {
+        const row = await MemorySampler.sampleOnce();
+        await appendFile(outPath, `${JSON.stringify(row)}\n`, 'utf8');
+      } finally {
+        inFlight = false;
+      }
     }
     return outPath;
   }

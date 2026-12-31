@@ -500,6 +500,60 @@ test('kill, pause (also sign-out) or take over mid-flight: the port closes at on
   assert.deepEqual(server.source.recorded_acks(), []);
 });
 
+/** Proposal settles; ticket model.infer blocks until abort. Used to prove mid-ticket halt. */
+function ticketBlockingProvider() {
+  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const prompts = [];
+  const aborted = [];
+  return {
+    prompts,
+    aborted,
+    id: 'synthetic-local',
+    async complete({prompt, signal}) {
+      prompts.push(prompt);
+      if (prompt.includes('slot_subject')) {
+        return {text: goodText, provider: 'synthetic-local'};
+      }
+      await new Promise((_, reject) => signal.addEventListener('abort', () => {
+        aborted.push(true);
+        reject(signal.reason);
+      }, {once: true}));
+      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+    },
+  };
+}
+
+test('CB-PROTO-2: Kill, Pause or Take over while the ticket is in flight closes the port, aborts, no ack', async t => {
+  const server = await ticketServer(t);
+  // One case each. Fails if spine-wiring guardFill drops relay.stop() while the ticket runs.
+  const cases = {kill: {action: 'kill'}, pause: {action: 'pause'}, takeover: {action: 'takeover'}};
+  for (const [label, message] of Object.entries(cases)) {
+    const provider = ticketBlockingProvider();
+    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const storage = memoryStorage();
+    const fill = createFillWorker({
+      extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+      allowedPanel: sender => sender === PANEL, tabs: {}, storage,
+      laptopPath: true,
+      api: async () => assert.fail('must not call the local-server fill path'),
+    });
+    const {spine} = wiring({runtime, storage, fill});
+    const {result, store} = await persisted(t);
+    const acksBefore = server.source.recorded_acks().length;
+    const send = spine.afterPersist(result, store);
+    await until(() => spine.ticketInFlight() === true, `${label}: ticket in flight`);
+    assert.equal(spine.relay.openPorts, 1, `${label}: ticket port open`);
+    assert.equal(provider.prompts.length, 2, `${label}: proposal then ticket`);
+    const halting = spine.guardFill(message, () => fill.request(message, PANEL));
+    // relay.stop() must close the ticket port before the fill worker returns.
+    assert.equal(spine.relay.openPorts, 0, `${label}: ticket port closed by stop`);
+    await halting;
+    assert.deepEqual(await send, {state: 'halted'}, label);
+    await until(() => provider.aborted.length === 1, `${label}: ticket job aborts`);
+    assert.equal(server.source.recorded_acks().length, acksBefore, `${label}: no new ack`);
+  }
+});
+
 test('a non-halting fill message in flight leaves the send running to its ticket', async t => {
   const server = await ticketServer(t);
   const {result, store} = await persisted(t);
@@ -896,6 +950,29 @@ test('service worker: panel Kill, Pause, Take over and sign-out end an in-flight
   await tick(30);
   assert.equal(server.source.requests.length, 0);
   assert.deepEqual(server.source.recorded_acks(), []);
+});
+
+test('service worker: panel Kill, Pause or Take over while the ticket is in flight aborts, no ack', async t => {
+  const server = await ticketServer(t);
+  const cases = {
+    kill: {type: 'synthetic-fill', action: 'kill'},
+    pause: {type: 'synthetic-fill', action: 'pause'},
+    takeover: {type: 'synthetic-fill', action: 'takeover'},
+  };
+  for (const [label, halt] of Object.entries(cases)) {
+    const provider = ticketBlockingProvider();
+    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const sw = await loadServiceWorker(t, {pairing: true, runtime});
+    const acksBefore = server.source.recorded_acks().length;
+    await recordAndStop(sw);
+    // Wait until the ticket model call is in flight (proposal already settled).
+    await until(() => provider.prompts.length === 2, `${label}: ticket model call`);
+    assert.equal(provider.prompts[0].includes('slot_subject'), true, label);
+    await sw.message(halt, PANEL_SENDER);
+    await until(() => sw.status().state === 'halted', `${label}: spine halted`);
+    await until(() => provider.aborted.length === 1, `${label}: ticket aborts`);
+    assert.equal(server.source.recorded_acks().length, acksBefore, `${label}: no new ack`);
+  }
 });
 
 test('CB-PROTO-1: propose_fill does not record a ticket; pairing off refuses the proposal', async t => {

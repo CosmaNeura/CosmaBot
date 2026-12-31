@@ -173,6 +173,7 @@ function laptopWorkerHarness({
   modelAfter = null,
   runResult = 'succeeded',
   runDelayMs = 0,
+  observeBeforeDelayMs = 0,
   observeAfterDelayMs = 0,
   neverReplyTo = null,
   rpcTimeout = 50,
@@ -227,9 +228,13 @@ function laptopWorkerHarness({
     postMessage(message) {
       commands.push(message.command);
       if (message.command === 'observe') {
-        // Pre-fill observes always answer; optional silence is for post-fill read-back.
+        // neverReplyTo observe: silence post-fill read-back only (pre-fill still answers).
         if (neverReplyTo?.has('observe') && afterFill) return;
-        const delay = afterFill ? observeAfterDelayMs : 0;
+        // observeBeforeDelayMs slows only the first pre-fill observe (no draft).
+        // The draft-check observe stays fast so a short rpcTimeout refuse is isolated.
+        let delay = 0;
+        if (afterFill) delay = observeAfterDelayMs;
+        else if (!message.draft) delay = observeBeforeDelayMs;
         respond(message, observation(), delay);
         return;
       }
@@ -661,6 +666,96 @@ test('CB-PROTO-2: mismatched read-back is still refused after the longer fill wa
   }, h.sender);
   assert.equal(approved.state, 'mismatch');
   assert.notEqual(approved.state, 'matched');
+});
+
+test('CB-PROTO-2: read-back slower than rpcTimeout but under fillRpcTimeout ends matched', async () => {
+  // Mutation: put fill_readback back on rpcTimeout → this test fails (unknown, not matched).
+  const rpcTimeout = 80;
+  const fillRpcTimeout = 400;
+  const h = laptopWorkerHarness({
+    observeAfterDelayMs: 200,
+    rpcTimeout,
+    fillRpcTimeout,
+  });
+  await h.worker.request({action: 'open'}, h.sender);
+  h.worker.connect(h.port);
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  const started = Date.now();
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  const elapsed = Date.now() - started;
+  assert.equal(approved.state, 'matched');
+  assert.ok(elapsed >= 180, `waited for slow read-back, got ${elapsed}ms`);
+  assert.ok(elapsed < fillRpcTimeout, `under fillRpcTimeout, got ${elapsed}ms`);
+  assert.equal(h.getFields().subject, 'Invented follow-up');
+});
+
+test('CB-PROTO-2: silent read-back ends unknown with fill_rpc_timeout for fill_readback', async () => {
+  // Mutation: silent read-back ending anything but unknown → this test fails.
+  const fillRpcTimeout = 80;
+  const logLines = [];
+  const h = laptopWorkerHarness({
+    neverReplyTo: new Set(['observe']),
+    fillRpcTimeout,
+    rpcTimeout: 50,
+    logLines,
+  });
+  await h.worker.request({action: 'open'}, h.sender);
+  h.worker.connect(h.port);
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  assert.equal(approved.state, 'unknown');
+  const requestLog = logLines.find((line) => line.event === 'fill_rpc_request' && line.step === 'fill_readback');
+  const timeoutLog = logLines.find((line) => line.event === 'fill_rpc_timeout' && line.step === 'fill_readback');
+  assert.ok(requestLog);
+  assert.ok(timeoutLog);
+  assert.equal(requestLog.requestId, timeoutLog.requestId);
+  assert.equal(typeof timeoutLog.elapsedMs, 'number');
+  assert.equal(JSON.stringify(logLines).includes('Invented follow-up'), false);
+});
+
+test('CB-PROTO-2: pre-fill observe slower than rpcTimeout is refused at the short bound', async () => {
+  // Mutation: move pre-fill observe onto fillRpcTimeout → approve would match; this fails.
+  const rpcTimeout = 80;
+  const fillRpcTimeout = 400;
+  const h = laptopWorkerHarness({
+    observeBeforeDelayMs: 200,
+    rpcTimeout,
+    fillRpcTimeout,
+  });
+  await h.worker.request({action: 'open'}, h.sender);
+  h.worker.connect(h.port);
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  const started = Date.now();
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  const elapsed = Date.now() - started;
+  assert.notEqual(approved.state, 'matched');
+  assert.equal(h.getFields().subject, '');
+  assert.ok(elapsed >= rpcTimeout - 20, `waited for rpcTimeout, got ${elapsed}ms`);
+  assert.ok(elapsed < fillRpcTimeout - 50, `must not wait fillRpcTimeout, got ${elapsed}ms`);
 });
 
 test('panel shows Filled as approved and Does not match', async () => {
