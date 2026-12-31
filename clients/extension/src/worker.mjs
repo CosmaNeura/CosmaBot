@@ -11,10 +11,11 @@ import {
   persistWatchDump,
 } from './recipes/index.mjs';
 import {createSpineWiring} from './recipes/spine-wiring.mjs';
+import {isDesktopPairingEnabled} from './desktop-pairing.mjs';
 
 const config = __CLERK_CONFIG__;
 // G1 spine: off unless built with COSMABOT_EXTENSION_DESKTOP_PAIRING_ENABLED=1.
-const desktopPairing = __DESKTOP_PAIRING__ === true;
+const desktopPairing = isDesktopPairingEnabled();
 // Register tab listeners synchronously at worker startup. On macOS the host
 // must confirm custody before the worker broadcasts recording consent.
 let mac = true;

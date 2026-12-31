@@ -3,9 +3,13 @@
  * Invented form and synthetic draft only. No Clerk, no /workspace/synthetic-fill.
  */
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {attachApprovalPanel, startLaptopProposalPanelRefresh} from '../src/approval/panel.mjs';
 import {createFillWorker} from '../src/approval/worker.mjs';
+import {isDesktopPairingEnabled} from '../src/desktop-pairing.mjs';
 import {
   ProposeFillAnswer,
   SYNTHETIC_FILL_DRAFT,
@@ -13,6 +17,9 @@ import {
   isProposeFillReply,
 } from '../src/recipes/propose-fill.mjs';
 import {isTicketedReply} from '../src/recipes/host-relay.mjs';
+import {parseHtml} from './dom-mock.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const GOOD = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
 const GOOD_PRACTICE = '{"slot_subject":"Invented follow-up","slot_category":"practice"}';
@@ -428,6 +435,64 @@ test('pairing off: panel load does not probe or listen for laptop proposals', ()
   assert.equal(startLaptopProposalPanelRefresh(refresh, storage, true), true);
   assert.equal(probes, 1);
   assert.equal(listeners, 1);
+});
+
+test('importing panel.mjs without the desktop pairing define does not throw or arm laptop refresh', async () => {
+  assert.equal(isDesktopPairingEnabled(), false);
+  // Same minimal shell the web flow-check uses: no fill-approval section, so
+  // attachApprovalPanel is a no-op and only the pairing gate is under test.
+  const shell = [
+    '<p id="status" role="status"></p><pre id="prep"></pre><button id="copy"></button>',
+    '<form id="signin"></form><input id="identifier"><input id="password">',
+    '<button id="connect"></button><button id="read"></button><button id="signout"></button>',
+  ].join('');
+  const doc = parseHtml(`<body>${shell}</body>`);
+  const ensureListener = (el) => {
+    if (el && !el.addEventListener) {
+      el.addEventListener = () => {};
+      el.removeEventListener = () => {};
+    }
+    for (const child of el?.children || []) ensureListener(child);
+  };
+  ensureListener(doc.body || doc);
+  for (const id of ['signin', 'connect', 'read', 'signout', 'copy']) {
+    ensureListener(doc.querySelector(`#${id}`));
+  }
+  const previousDocument = globalThis.document;
+  const previousChrome = globalThis.chrome;
+  const messages = [];
+  let listeners = 0;
+  globalThis.document = doc;
+  globalThis.chrome = {
+    runtime: {
+      sendMessage: async (message) => {
+        messages.push(message);
+        // Hold connect/recipes so only the sync load path is under test.
+        if (message?.type === 'connect' || message?.type === 'recipes-status') {
+          return new Promise(() => {});
+        }
+        return {state: 'disabled'};
+      },
+    },
+    storage: {
+      session: {
+        onChanged: {
+          addListener() { listeners += 1; },
+        },
+      },
+    },
+  };
+  try {
+    await assert.doesNotReject(() => import('../src/panel.mjs'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(listeners, 0);
+    assert.equal(messages.some((message) => message?.type === 'synthetic-fill' || message?.action === 'probe'), false);
+    assert.equal(messages.some((message) => message?.type === 'connect'), true);
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.chrome = previousChrome;
+  }
 });
 
 test('identical proposals both refresh the panel to show Approve', async () => {
