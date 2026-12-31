@@ -115,3 +115,21 @@ export function attachApprovalPanel(document, send) {
   }
   return () => request('probe');
 }
+
+/**
+ * Laptop propose-fill panel refresh. Pairing-off builds must not probe or listen
+ * on load, so live users match main before this path existed.
+ * @returns {boolean} true when the laptop refresh path armed
+ */
+export function startLaptopProposalPanelRefresh(refresh, storage, pairingEnabled) {
+  if (pairingEnabled !== true) return false;
+  void refresh?.();
+  if (storage?.session?.onChanged) {
+    storage.session.onChanged.addListener((changes) => {
+      if (changes.syntheticFillLaptopProposal || changes.syntheticFillKilled) {
+        void refresh?.();
+      }
+    });
+  }
+  return true;
+}

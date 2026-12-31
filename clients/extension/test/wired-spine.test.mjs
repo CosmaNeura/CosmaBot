@@ -226,6 +226,7 @@ test('flags on: one stored recipe in, action kinds to the model, exactly one tic
   assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
   assert.deepEqual(result, before, 'finishSession result is returned unchanged');
   assert.deepEqual(spine.status(), outcome);
+  await until(() => spine.proposalStatus().state !== 'idle', 'the proposal settles');
   // Ticket send and propose-fill each open one native port.
   assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME, RUNTIME_HOST_NAME]);
   assert.equal(runtime.ports.length, 2);
@@ -397,6 +398,7 @@ test('a non-halting fill message does not stop the relay', async t => {
   assert.equal(fill.halted(), false);
   assert.deepEqual(await spine.afterPersist(result, store), {state: 'ok', ticketId: TICKET_ID});
   assert.equal(server.source.recorded_acks().length, 1);
+  await until(() => spine.proposeRelay.openPorts === 0, 'the proposal port closes');
 });
 
 test('race: a stop while the halt check is still pending wins, nothing is sent', async t => {
@@ -820,6 +822,7 @@ test('service worker, flag on: Stop sends the stored recipe and one ticket is re
   assert.equal(stopped.recipe.stored, true);
   await until(() => sw.status().state !== 'idle', 'the spine send');
   assert.deepEqual(sw.status(), {state: 'ok', ticketId: TICKET_ID});
+  await until(() => provider.prompts.length === 2, 'ticket and propose-fill prompts');
   assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME, RUNTIME_HOST_NAME]);
   assert.equal(runtime.posted.some((message) => message.kind === 'model.infer' && message.id === stopped.recipe.id), true);
   assert.equal(runtime.posted.some((message) => message.kind === 'model.propose_fill'), true);
@@ -880,11 +883,12 @@ test('CB-PROTO-1: propose_fill does not record a ticket; pairing off refuses the
   const outcome = await spine.afterPersist(result, store);
   assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
   assert.equal(server.source.requests.length, 1);
-  assert.deepEqual(spine.proposalStatus().state, 'ok');
+  await until(() => spine.proposalStatus().state === 'ok', 'the proposal');
   assert.deepEqual(spine.proposalStatus().values, {
     slot_subject: 'Invented follow-up',
     slot_category: 'review',
   });
+  assert.equal(typeof spine.proposalStatus().runId, 'number');
   const probed = await fill.request({action: 'probe'}, PANEL);
   assert.equal(probed.state, 'ready');
   assert.equal(probed.path, 'laptop');
@@ -896,4 +900,123 @@ test('CB-PROTO-1: propose_fill does not record a ticket; pairing off refuses the
   assert.deepEqual(await off.spine.proposeRelay.sendProposal({}, result.id), {state: 'disabled'});
   await tick(20);
   assert.deepEqual(offRuntime.calls, []);
+});
+
+test('CB-PROTO-1 M1: pause holds late proposals; next Stop sends nothing', async t => {
+  const server = await ticketServer(t);
+  const storage = memoryStorage();
+  const fill = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+    allowedPanel: sender => sender === PANEL, tabs: {}, storage,
+    laptopPath: true,
+    api: async () => assert.fail('must not call the local-server fill path'),
+  });
+  const runtime = nativeRuntime(() => pairedHost(server, modelProvider()));
+  const {spine} = wiring({runtime, storage, fill});
+  const {result, store} = await persisted(t);
+  await spine.guardFill({action: 'pause'}, () => fill.request({action: 'pause'}, PANEL));
+  assert.equal(fill.halted(), true);
+  await fill.acceptLaptopProposal({state: 'halted'});
+  await fill.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  assert.equal((await fill.request({action: 'probe'}, PANEL)).state, 'paused');
+  assert.equal(fill.halted(), true);
+  assert.deepEqual(await spine.afterPersist(result, store), {state: 'halted'});
+  assert.deepEqual(runtime.calls, []);
+  assert.equal(server.source.requests.length, 0);
+});
+
+test('CB-PROTO-1 M2: ticket outcome does not wait on or depend on the proposal', async t => {
+  const server = await ticketServer(t);
+  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const proposalGate = deferred();
+  const provider = {
+    prompts: [],
+    aborted: [],
+    id: 'synthetic-local',
+    async complete({prompt}) {
+      this.prompts.push(prompt);
+      if (prompt.includes('slot_subject')) {
+        await proposalGate.promise;
+        return {text: goodText, provider: 'synthetic-local'};
+      }
+      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+    },
+  };
+  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const storage = memoryStorage();
+  let sets = 0;
+  const failingStorage = {
+    ...storage,
+    async set(values) {
+      sets += 1;
+      if ('syntheticFillLaptopProposal' in values) throw new Error('session write failed');
+      return storage.set(values);
+    },
+  };
+  const fill = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+    allowedPanel: sender => sender === PANEL, tabs: {}, storage: failingStorage,
+    laptopPath: true,
+    api: async () => assert.fail('must not call the local-server fill path'),
+  });
+  const {spine} = wiring({runtime, storage: failingStorage, fill});
+  const {result, store} = await persisted(t);
+  const send = spine.afterPersist(result, store);
+  await until(() => provider.prompts.length === 2, 'both model calls started');
+  // Ticket must settle while the proposal is still blocked.
+  const outcome = await send;
+  assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
+  assert.deepEqual(spine.status(), {state: 'ok', ticketId: TICKET_ID});
+  assert.equal(spine.proposalStatus().state, 'idle');
+  assert.equal(server.source.recorded_acks().length, 1);
+  proposalGate.resolve();
+  await until(() => sets >= 1, 'proposal publish attempted');
+  await tick(20);
+  // A failed proposal publish must not rewrite the recorded ticket outcome.
+  assert.deepEqual(spine.status(), {state: 'ok', ticketId: TICKET_ID});
+});
+
+test('CB-PROTO-1 M4: identical proposals carry distinct run ids', async t => {
+  const server = await ticketServer(t);
+  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const provider = {
+    prompts: [],
+    aborted: [],
+    id: 'synthetic-local',
+    async complete({prompt}) {
+      this.prompts.push(prompt);
+      if (prompt.includes('slot_subject')) return {text: goodText, provider: 'synthetic-local'};
+      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+    },
+  };
+  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const storage = memoryStorage();
+  const published = [];
+  const trackingStorage = {
+    ...storage,
+    async set(values) {
+      if (values.syntheticFillLaptopProposal) published.push(values.syntheticFillLaptopProposal);
+      return storage.set(values);
+    },
+  };
+  const fill = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+    allowedPanel: sender => sender === PANEL, tabs: {}, storage: trackingStorage,
+    laptopPath: true,
+    api: async () => assert.fail('must not call the local-server fill path'),
+  });
+  const {spine} = wiring({runtime, storage: trackingStorage, fill});
+  const first = await persisted(t);
+  const second = await persisted(t);
+  assert.deepEqual(await spine.afterPersist(first.result, first.store), {state: 'ok', ticketId: TICKET_ID});
+  await until(() => published.length === 1, 'first proposal');
+  assert.deepEqual(await spine.afterPersist(second.result, second.store), {state: 'ok', ticketId: TICKET_ID});
+  await until(() => published.length === 2, 'second proposal');
+  assert.deepEqual(published[0].values, published[1].values);
+  assert.equal(published[0].state, 'ok');
+  assert.equal(published[1].state, 'ok');
+  assert.notEqual(published[0].runId, published[1].runId);
 });

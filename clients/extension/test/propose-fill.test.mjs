@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {attachApprovalPanel} from '../src/approval/panel.mjs';
+import {attachApprovalPanel, startLaptopProposalPanelRefresh} from '../src/approval/panel.mjs';
 import {createFillWorker} from '../src/approval/worker.mjs';
 import {
   ProposeFillAnswer,
@@ -332,6 +332,54 @@ test('laptop path: pause during proposal clears the draft', async () => {
   assert.equal((await h.worker.request({action: 'probe'}, h.sender)).draft, null);
 });
 
+test('laptop path: pause or take over holds through halted and ok proposals', async () => {
+  for (const action of ['pause', 'takeover']) {
+    const h = laptopWorkerHarness();
+    const held = action === 'pause' ? 'paused' : 'manual';
+    assert.equal((await h.worker.request({action}, h.sender)).state, held);
+    assert.equal(h.worker.halted(), true);
+    await h.worker.acceptLaptopProposal({state: 'halted'});
+    assert.equal((await h.worker.request({action: 'probe'}, h.sender)).state, held);
+    assert.equal(h.worker.halted(), true);
+    await h.worker.acceptLaptopProposal({
+      state: 'ok',
+      values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+    });
+    const probed = await h.worker.request({action: 'probe'}, h.sender);
+    assert.equal(probed.state, held, action);
+    assert.equal(probed.draft, null, action);
+    assert.equal(h.worker.halted(), true, action);
+  }
+});
+
+test('laptop path: opening the form restores ready so Approve fills after a refused approve', async () => {
+  const h = laptopWorkerHarness();
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const beforeOpen = await h.worker.request({action: 'probe'}, h.sender);
+  assert.equal(beforeOpen.state, 'ready');
+  const refused = await h.worker.request({
+    action: 'approve',
+    revisionId: beforeOpen.draft.revisionId,
+    payloadHash: beforeOpen.draft.payloadHash,
+  }, h.sender);
+  assert.equal(refused.state, 'refused');
+  const opened = await h.worker.request({action: 'open'}, h.sender);
+  assert.equal(opened.state, 'ready');
+  h.worker.connect(h.port);
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  assert.equal(ready.state, 'ready');
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  assert.equal(approved.state, 'matched');
+  assert.equal(h.getFields().subject, 'Invented follow-up');
+});
+
 test('laptop path: edit outside the draft list refuses and fills nothing', async () => {
   const h = laptopWorkerHarness();
   await h.worker.request({action: 'open'}, h.sender);
@@ -360,6 +408,83 @@ test('pairing off: propose-fill relay is disabled', async () => {
     isHalted: () => false,
   });
   assert.deepEqual(await relay.sendProposal({}, 'recipe01'), {state: 'disabled'});
+});
+
+test('pairing off: panel load does not probe or listen for laptop proposals', () => {
+  let probes = 0;
+  let listeners = 0;
+  const refresh = () => { probes += 1; };
+  const storage = {
+    session: {
+      onChanged: {
+        addListener() { listeners += 1; },
+      },
+    },
+  };
+  assert.equal(startLaptopProposalPanelRefresh(refresh, storage, false), false);
+  assert.equal(startLaptopProposalPanelRefresh(refresh, storage, undefined), false);
+  assert.equal(probes, 0);
+  assert.equal(listeners, 0);
+  assert.equal(startLaptopProposalPanelRefresh(refresh, storage, true), true);
+  assert.equal(probes, 1);
+  assert.equal(listeners, 1);
+});
+
+test('identical proposals both refresh the panel to show Approve', async () => {
+  const controls = Object.fromEntries(
+    ['open', 'approve', 'edit', 'save', 'reject', 'retry', 'pause', 'takeover', 'kill']
+      .map((fill) => [fill, {...mockElement(), dataset: {fill}}]),
+  );
+  const fields = mockElement();
+  const status = mockElement();
+  const section = {
+    hidden: true,
+    querySelector: (selector) => (selector === '#fill-fields' ? fields : status),
+    querySelectorAll: () => Object.values(controls),
+  };
+  const draft = {
+    revisionId: 'laptop-rev-1',
+    payloadHash: 'laptop-hash-1',
+    path: 'laptop',
+    fields: [
+      {target: 'Subject', before: '', after: 'Invented follow-up', source: 'Laptop model'},
+      {target: 'Category', before: '', after: 'review', source: 'Laptop model'},
+    ],
+  };
+  let probes = 0;
+  const refresh = attachApprovalPanel(
+    {querySelector: () => section, createElement: (tag) => ({...mockElement(), tagName: tag})},
+    async () => {
+      probes += 1;
+      return {state: 'ready', draft, path: 'laptop'};
+    },
+  );
+  let onChanged;
+  const storage = {
+    session: {
+      onChanged: {
+        addListener(listener) { onChanged = listener; },
+      },
+    },
+  };
+  assert.equal(startLaptopProposalPanelRefresh(refresh, storage, true), true);
+  await Promise.resolve();
+  const first = {state: 'ok', values: {slot_subject: 'Invented follow-up', slot_category: 'review'}, runId: 1};
+  const second = {...first, runId: 2};
+  onChanged({syntheticFillLaptopProposal: {newValue: first}});
+  await Promise.resolve();
+  assert.equal(status.textContent, 'Review the proposed fill.');
+  assert.equal(controls.approve.hidden, false);
+  section.hidden = true;
+  status.textContent = '';
+  controls.approve.hidden = true;
+  onChanged({syntheticFillLaptopProposal: {newValue: second}});
+  await Promise.resolve();
+  assert.equal(status.textContent, 'Review the proposed fill.');
+  assert.equal(controls.approve.hidden, false);
+  assert.equal(section.hidden, false);
+  assert.ok(probes >= 3);
+  assert.notEqual(first.runId, second.runId);
 });
 
 test('panel shows Filled as approved and Does not match', async () => {

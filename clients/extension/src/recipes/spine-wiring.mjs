@@ -43,19 +43,24 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
     runtime, enabled: enabled === true, isHalted, timeoutMs,
   });
 
+  let proposalRunId = 0;
+
   async function publishProposal(outcome) {
-    lastProposal = outcome;
+    // Monotonic run id so identical model answers still fire storage onChanged.
+    const published = Object.freeze({...outcome, runId: ++proposalRunId});
+    lastProposal = published;
     if (typeof fill.acceptLaptopProposal === 'function') {
-      await fill.acceptLaptopProposal(outcome);
+      await fill.acceptLaptopProposal(published);
     }
     if (typeof storage.set === 'function') {
-      await storage.set({[PROPOSAL_KEY]: outcome});
+      await storage.set({[PROPOSAL_KEY]: published});
     }
   }
 
   /**
    * After persistWatchDump. Never changes `result`; with the flag off it does nothing.
    * Starts the existing ticket send and the laptop propose-fill request.
+   * The ticket outcome never waits on or depends on the proposal.
    * @returns {Promise<object>|null} the ticket send, for tests; the worker does not await it.
    */
   function afterPersist(result, store) {
@@ -65,14 +70,12 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
       const rows = await store.list();
       const row = rows.find(candidate => candidate.id === result.id);
       if (!row) return {state: 'refused'};
-      // Both start together. Kill/Pause stops both open ports. The ticket
-      // outcome returned to callers stays independent of the proposal result.
-      const ticketPromise = relay.sendRecipe(row.recipe, row.id);
-      const proposalPromise = proposeRelay.sendProposal(row.recipe, row.id)
-        .then((outcome) => publishProposal(outcome))
-        .catch(() => publishProposal({state: 'host_error'}));
-      const ticketOutcome = await ticketPromise;
-      await proposalPromise;
+      // Both start together. Kill/Pause stops both open ports. Proposal errors
+      // are swallowed here so they cannot turn a recorded ticket into host_error.
+      void proposeRelay.sendProposal(row.recipe, row.id)
+        .then((outcome) => publishProposal(outcome), () => publishProposal({state: 'host_error'}))
+        .catch(() => {});
+      const ticketOutcome = await relay.sendRecipe(row.recipe, row.id);
       last = ticketOutcome;
       return ticketOutcome;
     })().catch(() => ({state: 'host_error'})).then(outcome => {

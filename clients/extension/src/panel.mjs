@@ -1,4 +1,4 @@
-import {attachApprovalPanel} from './approval/panel.mjs';
+import {attachApprovalPanel, startLaptopProposalPanelRefresh} from './approval/panel.mjs';
 import {
   bindTabs,
   focusSignIn,
@@ -93,16 +93,8 @@ selectTab(document, 'today');
 
 const refreshApproval = attachApprovalPanel(document, (message) => chrome.runtime.sendMessage(message));
 
-// Probe even before Box connect so the laptop propose-fill path can show
-// without Clerk sign-in. Pairing-off builds still report disabled and stay hidden.
-void refreshApproval?.();
-if (chrome.storage?.session?.onChanged) {
-  chrome.storage.session.onChanged.addListener((changes) => {
-    if (changes.syntheticFillLaptopProposal || changes.syntheticFillKilled) {
-      void refreshApproval?.();
-    }
-  });
-}
+// Pairing-off builds: strict no-op here so load matches main before this path.
+startLaptopProposalPanelRefresh(refreshApproval, chrome.storage, __DESKTOP_PAIRING__ === true);
 
 void send({type: 'connect'});
 void sendRecipes();

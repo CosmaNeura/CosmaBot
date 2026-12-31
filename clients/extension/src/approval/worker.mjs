@@ -80,10 +80,14 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   /**
    * Spine calls this after model.propose_fill settles. Pairing-off builds never
    * enable laptopPath, so live users keep the server path only.
+   * Pause / Take over / Kill / stopped hold until Open: never overwrite those states.
    */
   async function acceptLaptopProposal(outcome) {
     if (laptopPath !== true) return;
-    if (stopped || state === 'killed') return;
+    if (stopped || state === 'killed' || state === 'paused' || state === 'manual') {
+      draft = null;
+      return;
+    }
     if (outcome?.state === 'ok' && outcome.values) {
       draft = buildLaptopDraft(outcome.values);
       state = 'ready';
@@ -113,11 +117,15 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       if (generation !== epoch || stopped) return reply();
       tabId = tab.id;
       await tabs.update(tabId, {url: fixtureURL});
-      state = 'fixture_open';
+      // A held valid proposal must show Approve again once the form is opened.
+      state = draft?.fields?.length ? 'ready' : 'fixture_open';
       return reply();
     }
-    if (draft && state === 'ready') return reply();
-    state = state === 'ready' ? state : 'fixture_open';
+    if (draft?.fields?.length) {
+      state = 'ready';
+      return reply();
+    }
+    state = 'fixture_open';
     return reply();
   }
 
