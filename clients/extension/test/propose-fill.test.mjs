@@ -8,7 +8,7 @@ import {dirname, join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {attachApprovalPanel, startLaptopProposalPanelRefresh} from '../src/approval/panel.mjs';
-import {createFillWorker} from '../src/approval/worker.mjs';
+import {createFillWorker, LAPTOP_FILL_RPC_TIMEOUT_MS} from '../src/approval/worker.mjs';
 import {isDesktopPairingEnabled} from '../src/desktop-pairing.mjs';
 import {
   ProposeFillAnswer,
@@ -172,6 +172,11 @@ test('panel shows No proposal for a refused answer and does not offer approve', 
 function laptopWorkerHarness({
   modelAfter = null,
   runResult = 'succeeded',
+  runDelayMs = 0,
+  observeAfterDelayMs = 0,
+  neverReplyTo = null,
+  rpcTimeout = 50,
+  fillRpcTimeout = 50,
   api = async () => assert.fail('laptop path must not call /workspace/synthetic-fill'),
 } = {}) {
   const sender = {panel: true};
@@ -180,6 +185,7 @@ function laptopWorkerHarness({
   let reply;
   let subject = '';
   let category = '';
+  let afterFill = false;
   const observation = () => ({
     document: 'a'.repeat(32),
     encounter: {patient_id: '92001', visit_id: '91001', encounter_id: 'synth-fill-encounter'},
@@ -190,7 +196,8 @@ function laptopWorkerHarness({
     extensionOrigin: 'chrome-extension://invented',
     extensionId: 'invented',
     laptopPath: true,
-    rpcTimeout: 50,
+    rpcTimeout,
+    fillRpcTimeout,
     allowedPanel: (candidate) => candidate?.panel === true,
     tabs: {create: async () => ({id: 17}), update: async () => {}},
     storage: {
@@ -200,6 +207,11 @@ function laptopWorkerHarness({
     },
     api,
   });
+  const respond = (message, result, delayMs = 0) => {
+    const send = () => reply({id: message.id, result});
+    if (delayMs > 0) setTimeout(send, delayMs);
+    else send();
+  };
   const port = {
     name: 'synthetic-fill-fixture',
     sender: {
@@ -213,15 +225,26 @@ function laptopWorkerHarness({
     postMessage(message) {
       commands.push(message.command);
       if (message.command === 'observe') {
-        reply({id: message.id, result: observation()});
+        // Pre-fill observes always answer; optional silence is for post-fill read-back.
+        if (neverReplyTo?.has('observe') && afterFill) return;
+        const delay = afterFill ? observeAfterDelayMs : 0;
+        respond(message, observation(), delay);
+        return;
       }
       if (message.command === 'run') {
-        if (runResult === 'succeeded') {
-          const intentFields = message.grant.intent.fields;
-          subject = modelAfter?.slot_subject ?? intentFields.find((f) => f.slot === 'slot_subject').after;
-          category = modelAfter?.slot_category ?? intentFields.find((f) => f.slot === 'slot_category').after;
-        }
-        reply({id: message.id, result: runResult});
+        if (neverReplyTo?.has('run')) return;
+        const apply = () => {
+          if (runResult === 'succeeded') {
+            const intentFields = message.grant.intent.fields;
+            subject = modelAfter?.slot_subject ?? intentFields.find((f) => f.slot === 'slot_subject').after;
+            category = modelAfter?.slot_category ?? intentFields.find((f) => f.slot === 'slot_category').after;
+            afterFill = true;
+          }
+          reply({id: message.id, result: runResult});
+        };
+        if (runDelayMs > 0) setTimeout(apply, runDelayMs);
+        else apply();
+        return;
       }
       if (message.command === 'pause' || message.command === 'kill') {
         /* no reply id */
@@ -550,6 +573,82 @@ test('identical proposals both refresh the panel to show Approve', async () => {
   assert.equal(section.hidden, false);
   assert.ok(probes >= 3);
   assert.notEqual(first.runId, second.runId);
+});
+
+test('CB-PROTO-2: slow form reply (~5s) still ends Filled as approved', async () => {
+  assert.ok(LAPTOP_FILL_RPC_TIMEOUT_MS > 5000);
+  const h = laptopWorkerHarness({
+    runDelayMs: 5000,
+    fillRpcTimeout: LAPTOP_FILL_RPC_TIMEOUT_MS,
+    rpcTimeout: 50,
+  });
+  await h.worker.request({action: 'open'}, h.sender);
+  h.worker.connect(h.port);
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  const started = Date.now();
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  const elapsed = Date.now() - started;
+  assert.equal(approved.state, 'matched');
+  assert.ok(elapsed >= 4500, `expected ~5s fill wait, got ${elapsed}ms`);
+  assert.ok(elapsed < LAPTOP_FILL_RPC_TIMEOUT_MS, `bounded by fillRpcTimeout, got ${elapsed}ms`);
+  assert.equal(h.getFields().subject, 'Invented follow-up');
+});
+
+test('CB-PROTO-2: form that never replies ends interrupted within the fill bound', async () => {
+  const fillRpcTimeout = 80;
+  const h = laptopWorkerHarness({
+    neverReplyTo: new Set(['run']),
+    fillRpcTimeout,
+    rpcTimeout: 50,
+  });
+  await h.worker.request({action: 'open'}, h.sender);
+  h.worker.connect(h.port);
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  const started = Date.now();
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  const elapsed = Date.now() - started;
+  assert.equal(approved.state, 'unknown');
+  assert.ok(elapsed >= fillRpcTimeout - 20, `waited for fill bound, got ${elapsed}ms`);
+  assert.ok(elapsed < fillRpcTimeout + 200, `settled within bound, got ${elapsed}ms`);
+  assert.equal(h.getFields().subject, '');
+});
+
+test('CB-PROTO-2: mismatched read-back is still refused after the longer fill wait', async () => {
+  const h = laptopWorkerHarness({
+    modelAfter: {slot_subject: 'Invented follow-up', slot_category: 'practice'},
+    fillRpcTimeout: 200,
+    rpcTimeout: 50,
+  });
+  await h.worker.request({action: 'open'}, h.sender);
+  h.worker.connect(h.port);
+  await h.worker.acceptLaptopProposal({
+    state: 'ok',
+    values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+  });
+  const ready = await h.worker.request({action: 'probe'}, h.sender);
+  const approved = await h.worker.request({
+    action: 'approve',
+    revisionId: ready.draft.revisionId,
+    payloadHash: ready.draft.payloadHash,
+  }, h.sender);
+  assert.equal(approved.state, 'mismatch');
+  assert.notEqual(approved.state, 'matched');
 });
 
 test('panel shows Filled as approved and Does not match', async () => {

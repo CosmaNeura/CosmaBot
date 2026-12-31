@@ -5,15 +5,21 @@ const path = '/workspace/synthetic-fill';
 const pendingKey = 'syntheticFillPending';
 const LAPTOP_PATH = 'laptop';
 
+/** Bounded wait for laptop fill run and read-back (Mac form replies can exceed 3.5s). */
+export const LAPTOP_FILL_RPC_TIMEOUT_MS = 12_000;
+
 /**
  * onKill runs synchronously inside the panel's kill, before any await, so the
  * same click also stops watch-mode capture (E0 Finding C).
  *
  * laptopPath: when true (desktop pairing build), the Stop→propose_fill path
  * owns approval and fill locally. It never calls /workspace/synthetic-fill.
+ *
+ * fillRpcTimeout: longer bounded wait used only for the laptop fill run and
+ * post-fill read-back. Other fixture RPCs keep rpcTimeout.
  */
 export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api, rpcTimeout = 3500,
-  onKill = null, laptopPath = false}) {
+  fillRpcTimeout = LAPTOP_FILL_RPC_TIMEOUT_MS, onKill = null, laptopPath = false}) {
   const fixtureURL = extensionOrigin + FIXTURE_PATH;
   let fixture = null;
   let tabId;
@@ -42,7 +48,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     });
   }
 
-  function rpc(port, command) {
+  function rpc(port, command, timeoutMs = rpcTimeout) {
     const id = ++nextId;
     return new Promise(resolve => {
       const finish = result => {
@@ -50,7 +56,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         pending.delete(id);
         resolve(result);
       };
-      const timer = setTimeout(() => finish(null), rpcTimeout);
+      const timer = setTimeout(() => finish(null), timeoutMs);
       pending.set(id, finish);
       try { port.postMessage({id, ...command}); } catch { finish(null); }
     });
@@ -169,14 +175,16 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         grant,
         revisionId: selectedDraft.revisionId,
         payloadHash: selectedDraft.payloadHash,
-      })
+      }, fillRpcTimeout)
       : 'failed';
     if (generation !== epoch) return reply();
     if (performed !== 'succeeded') {
       state = performed === 'failed' ? 'failed' : 'unknown';
       return reply();
     }
-    const afterObs = await rpc(port, {command: 'observe'});
+    // Read-back uses the same longer bound so a slow form after a successful
+    // fill is not mistaken for "Fill interrupted".
+    const afterObs = await rpc(port, {command: 'observe'}, fillRpcTimeout);
     if (!afterObs || generation !== epoch) {
       state = 'unknown';
       return reply();

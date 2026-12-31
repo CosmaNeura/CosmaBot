@@ -146,8 +146,9 @@ export function createRuntimeHost(options = {}) {
     }
     if (request.kind === 'model.propose_fill') {
       const prompt = ProposeFillPrompt.build(request.payload);
+      const format = ProposeFillPrompt.formatSchema(request.payload);
       const inference = await watchdog.run(
-        async (jobSignal) => provider.complete({prompt, signal: jobSignal}),
+        async (jobSignal) => provider.complete({prompt, format, signal: jobSignal}),
         {signal},
       );
       if (typeof inference?.text !== 'string') {
@@ -198,21 +199,42 @@ export function createRuntimeHost(options = {}) {
 }
 
 /**
- * Builds the model prompt for model.propose_fill from the schema-checked payload.
- * No free-text prompt is accepted on this kind.
+ * Builds the model prompt and structured-output schema for model.propose_fill
+ * from the schema-checked payload. No free-text prompt is accepted on this kind.
  */
 export class ProposeFillPrompt {
+  static allowedDraft(payload) {
+    return {
+      slot_subject: [...(payload?.draft?.slot_subject ?? PROPOSE_FILL_DRAFT.slot_subject)],
+      slot_category: [...(payload?.draft?.slot_category ?? PROPOSE_FILL_DRAFT.slot_category)],
+    };
+  }
+
+  /** JSON Schema for Ollama `format`: one enum per slot from the allowed draft. */
+  static formatSchema(payload) {
+    const draft = ProposeFillPrompt.allowedDraft(payload);
+    return Object.freeze({
+      type: 'object',
+      properties: Object.freeze({
+        slot_subject: Object.freeze({type: 'string', enum: Object.freeze([...draft.slot_subject])}),
+        slot_category: Object.freeze({type: 'string', enum: Object.freeze([...draft.slot_category])}),
+      }),
+      required: Object.freeze(['slot_subject', 'slot_category']),
+      additionalProperties: false,
+    });
+  }
+
   static build(payload) {
+    const draft = ProposeFillPrompt.allowedDraft(payload);
     const body = {
       actions: payload.actions,
       fields: [...PROPOSE_FILL_FIELDS],
-      draft: {
-        slot_subject: [...PROPOSE_FILL_DRAFT.slot_subject],
-        slot_category: [...PROPOSE_FILL_DRAFT.slot_category],
-      },
+      draft,
     };
     return [
       'Assign one allowed draft value to each field.',
+      `slot_subject must be one of: ${JSON.stringify(draft.slot_subject)}.`,
+      `slot_category must be one of: ${JSON.stringify(draft.slot_category)}.`,
       'Reply with one JSON object only and nothing else.',
       'Keys must be exactly slot_subject and slot_category.',
       'No markdown fence and no leading or trailing words.',

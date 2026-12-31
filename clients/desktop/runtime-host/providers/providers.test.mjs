@@ -303,6 +303,56 @@ test('ollama requests turn streaming and thinking off', async () => {
   assert.deepEqual(sent, {model: 'local-runtime', prompt: 'p', stream: false, think: false});
 });
 
+test('ollama model.infer ticket body stays byte-identical when format is omitted', async () => {
+  const expected = JSON.stringify({
+    model: 'local-runtime',
+    prompt: 'synthetic ticket prompt',
+    stream: false,
+    think: false,
+  });
+  let raw;
+  const transport = async ({body}) => {
+    raw = JSON.stringify(body);
+    return {response: 'ok'};
+  };
+  await createOllamaProvider({transport}).complete({prompt: 'synthetic ticket prompt'});
+  assert.equal(raw, expected);
+  assert.equal(raw.includes('"format"'), false);
+  assert.equal(raw.includes('num_predict'), false);
+  assert.equal(raw.includes('max_tokens'), false);
+});
+
+test('ollama sends format only when the caller passes it, with no output cap', async () => {
+  const format = {
+    type: 'object',
+    properties: {
+      slot_subject: {type: 'string', enum: ['Invented follow-up']},
+      slot_category: {type: 'string', enum: ['review', 'practice']},
+    },
+    required: ['slot_subject', 'slot_category'],
+    additionalProperties: false,
+  };
+  let sent;
+  const transport = async ({body}) => {
+    sent = body;
+    return {response: '{"slot_subject":"Invented follow-up","slot_category":"review"}'};
+  };
+  await createOllamaProvider({transport}).complete({
+    prompt: 'Assign one allowed draft value to each field.',
+    format,
+  });
+  assert.deepEqual(sent, {
+    model: 'local-runtime',
+    prompt: 'Assign one allowed draft value to each field.',
+    stream: false,
+    think: false,
+    format,
+  });
+  assert.equal(Object.hasOwn(sent, 'num_predict'), false);
+  assert.equal(Object.hasOwn(sent, 'max_tokens'), false);
+  assert.equal(Object.hasOwn(sent, 'options'), false);
+});
+
 test('mlx requests turn streaming off and bound the reply length', async () => {
   let sent;
   const transport = async ({body}) => {

@@ -33,7 +33,7 @@ export function createOllamaProvider(options = {}) {
 
   return {
     id: 'ollama',
-    async complete({prompt, signal} = {}) {
+    async complete({prompt, signal, format} = {}) {
       if (typeof prompt !== 'string' || prompt.length === 0) {
         throw new ProviderError('bad_request', 'prompt must be a non-empty string');
       }
@@ -42,12 +42,15 @@ export function createOllamaProvider(options = {}) {
         error.name = 'AbortError';
         throw error;
       }
+      // format is optional structured-output schema. Omit it unless the caller
+      // passes it so model.infer bodies stay byte-identical to prior builds.
       const body = {
         model: modelTag,
         prompt,
         stream: false,
         think: false,
       };
+      if (format !== undefined) body.format = format;
       let response;
       try {
         response = await transport({url: generateUrl, body, signal});

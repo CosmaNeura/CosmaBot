@@ -6,8 +6,9 @@
  * "Pause" is the approval panel's fill Pause. A recorder pause cannot apply: a
  * recipe exists only after Stop.
  *
- * CB-PROTO-1 also starts model.propose_fill after the recipe is stored. The
- * ticket send is unchanged; the proposal outcome feeds local approval state.
+ * CB-PROTO-2 starts model.propose_fill after the recipe is stored, then
+ * model.infer only after the proposal settles. The proposal outcome feeds
+ * local approval state; the ticket always follows afterward.
  */
 import {createRuntimeHostRelay} from './host-relay.mjs';
 import {createProposeFillRelay} from './propose-fill.mjs';
@@ -59,8 +60,9 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
 
   /**
    * After persistWatchDump. Never changes `result`; with the flag off it does nothing.
-   * Starts the existing ticket send and the laptop propose-fill request.
-   * The ticket outcome never waits on or depends on the proposal.
+   * Starts model.propose_fill first, then model.infer. The ticket always follows
+   * once the proposal settles (ok, refused, timeout, or error), so a single local
+   * model never serves the ticket ahead of the proposal.
    * @returns {Promise<object>|null} the ticket send, for tests; the worker does not await it.
    */
   function afterPersist(result, store) {
@@ -70,11 +72,19 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
       const rows = await store.list();
       const row = rows.find(candidate => candidate.id === result.id);
       if (!row) return {state: 'refused'};
-      // Both start together. Kill/Pause stops both open ports. Proposal errors
-      // are swallowed here so they cannot turn a recorded ticket into host_error.
-      void proposeRelay.sendProposal(row.recipe, row.id)
-        .then((outcome) => publishProposal(outcome), () => publishProposal({state: 'host_error'}))
-        .catch(() => {});
+      // Proposal first. Kill/Pause still stops open ports. Proposal failures are
+      // published locally and never rewrite a recorded ticket outcome.
+      let proposalOutcome;
+      try {
+        proposalOutcome = await proposeRelay.sendProposal(row.recipe, row.id);
+      } catch {
+        proposalOutcome = {state: 'host_error'};
+      }
+      try {
+        await publishProposal(proposalOutcome);
+      } catch {
+        /* session publish errors must not block or rewrite the ticket */
+      }
       const ticketOutcome = await relay.sendRecipe(row.recipe, row.id);
       last = ticketOutcome;
       return ticketOutcome;
