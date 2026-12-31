@@ -93,5 +93,16 @@ selectTab(document, 'today');
 
 const refreshApproval = attachApprovalPanel(document, (message) => chrome.runtime.sendMessage(message));
 
+// Probe even before Box connect so the laptop propose-fill path can show
+// without Clerk sign-in. Pairing-off builds still report disabled and stay hidden.
+void refreshApproval?.();
+if (chrome.storage?.session?.onChanged) {
+  chrome.storage.session.onChanged.addListener((changes) => {
+    if (changes.syntheticFillLaptopProposal || changes.syntheticFillKilled) {
+      void refreshApproval?.();
+    }
+  });
+}
+
 void send({type: 'connect'});
 void sendRecipes();

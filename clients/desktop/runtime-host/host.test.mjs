@@ -257,3 +257,85 @@ test('host applies its message size limit', async () => {
   const large = await host.handle(request({kind: 'model.infer', payload: {prompt: 'x'.repeat(120)}}));
   assert.equal(large.error.code, 'oversize');
 });
+
+const proposeFillPayload = {
+  actions: ['click', 'input'],
+  fields: ['Subject', 'Category'],
+  draft: {
+    slot_subject: ['Invented follow-up'],
+    slot_category: ['review', 'practice'],
+  },
+};
+
+test('pairing off refuses model.propose_fill', async () => {
+  const host = createRuntimeHost({provider: createStubModelProvider()});
+  const refused = await host.handle(
+    request({id: 'pf1', kind: 'model.propose_fill', payload: proposeFillPayload}),
+  );
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error.code, 'pairing_disabled');
+});
+
+test('model.propose_fill returns model text and never adds a ticket', async () => {
+  const prompts = [];
+  const provider = {
+    id: 'synthetic-local',
+    async complete({prompt}) {
+      prompts.push(prompt);
+      return {text: '{"slot_subject":"Invented follow-up","slot_category":"review"}', provider: 'synthetic-local'};
+    },
+  };
+  const ticketCalls = [];
+  const ticketId = 'synth-ticket-openemr-lab-001';
+  const host = createRuntimeHost({
+    ...quiet,
+    provider,
+    ticket: {
+      transport: {
+        async requestTicket(input) {
+          ticketCalls.push(['request', input.ticketId, input.idempotencyKey]);
+          return {
+            message_type: 'ticket.deliver',
+            ticket_id: ticketId,
+            idempotency_key: input.idempotencyKey,
+          };
+        },
+        async acknowledgeTicket(input) {
+          ticketCalls.push(['ack', input.ticketId, input.idempotencyKey]);
+          return {
+            message_type: 'ticket.result',
+            ticket_id: ticketId,
+            status: 'recorded',
+          };
+        },
+      },
+      ticketId,
+    },
+  });
+
+  const response = await host.handle(
+    request({id: 'recipe-propose-1', kind: 'model.propose_fill', payload: proposeFillPayload}),
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.kind, 'model.propose_fill');
+  assert.equal(response.result.text, '{"slot_subject":"Invented follow-up","slot_category":"review"}');
+  assert.equal(response.result.provider, 'synthetic-local');
+  assert.equal(Object.hasOwn(response.result, 'ticket'), false);
+  assert.deepEqual(ticketCalls, []);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /slot_subject/);
+  assert.match(prompts[0], /Invented follow-up/);
+  assert.doesNotMatch(prompts[0], /num_predict/);
+
+  // Existing model.infer ticket path still records a ticket on the same host.
+  const inferReply = await host.handle(
+    request({id: 'recipe-infer-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
+  );
+  assert.equal(inferReply.ok, true);
+  assert.equal(inferReply.kind, 'model.infer');
+  assert.deepEqual(inferReply.result.ticket, {ticket_id: ticketId, status: 'recorded'});
+  assert.deepEqual(ticketCalls, [
+    ['request', ticketId, 'rt-req:recipe-infer-01'],
+    ['ack', ticketId, 'rt-ack:recipe-infer-01'],
+  ]);
+});

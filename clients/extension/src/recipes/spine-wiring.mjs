@@ -5,18 +5,23 @@
  *
  * "Pause" is the approval panel's fill Pause. A recorder pause cannot apply: a
  * recipe exists only after Stop.
+ *
+ * CB-PROTO-1 also starts model.propose_fill after the recipe is stored. The
+ * ticket send is unchanged; the proposal outcome feeds local approval state.
  */
 import {createRuntimeHostRelay} from './host-relay.mjs';
+import {createProposeFillRelay} from './propose-fill.mjs';
 
 const KILLED_KEY = 'syntheticFillKilled';
 const HALTING_ACTIONS = Object.freeze(['kill', 'pause', 'takeover']);
+const PROPOSAL_KEY = 'syntheticFillLaptopProposal';
 
 /**
  * @param {{
  *   enabled: boolean,
  *   runtime: {connectNative(name: string): any},
- *   fill: {halted(): boolean},
- *   storage: {get(keys: string|string[]): Promise<object>},
+ *   fill: {halted(): boolean, acceptLaptopProposal?: (outcome: object) => void | Promise<void>},
+ *   storage: {get(keys: string|string[]): Promise<object>, set?: (values: object) => Promise<void>},
  *   timeoutMs?: number,
  * }} options
  */
@@ -25,6 +30,7 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
   // before the fill worker records "paused" still sees the halt.
   let haltsPending = 0;
   let last = {state: enabled === true ? 'idle' : 'disabled'};
+  let lastProposal = {state: enabled === true ? 'idle' : 'disabled'};
 
   async function isHalted() {
     if (haltsPending > 0 || fill.halted()) return true;
@@ -33,10 +39,24 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
   }
 
   const relay = createRuntimeHostRelay({runtime, enabled: enabled === true, isHalted, timeoutMs});
+  const proposeRelay = createProposeFillRelay({
+    runtime, enabled: enabled === true, isHalted, timeoutMs,
+  });
+
+  async function publishProposal(outcome) {
+    lastProposal = outcome;
+    if (typeof fill.acceptLaptopProposal === 'function') {
+      await fill.acceptLaptopProposal(outcome);
+    }
+    if (typeof storage.set === 'function') {
+      await storage.set({[PROPOSAL_KEY]: outcome});
+    }
+  }
 
   /**
    * After persistWatchDump. Never changes `result`; with the flag off it does nothing.
-   * @returns {Promise<object>|null} the send, for tests; the worker does not await it.
+   * Starts the existing ticket send and the laptop propose-fill request.
+   * @returns {Promise<object>|null} the ticket send, for tests; the worker does not await it.
    */
   function afterPersist(result, store) {
     if (enabled !== true) return null;
@@ -45,7 +65,16 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
       const rows = await store.list();
       const row = rows.find(candidate => candidate.id === result.id);
       if (!row) return {state: 'refused'};
-      return relay.sendRecipe(row.recipe, row.id);
+      // Both start together. Kill/Pause stops both open ports. The ticket
+      // outcome returned to callers stays independent of the proposal result.
+      const ticketPromise = relay.sendRecipe(row.recipe, row.id);
+      const proposalPromise = proposeRelay.sendProposal(row.recipe, row.id)
+        .then((outcome) => publishProposal(outcome))
+        .catch(() => publishProposal({state: 'host_error'}));
+      const ticketOutcome = await ticketPromise;
+      await proposalPromise;
+      last = ticketOutcome;
+      return ticketOutcome;
     })().catch(() => ({state: 'host_error'})).then(outcome => {
       last = outcome;
       return outcome;
@@ -65,6 +94,7 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
     if (!halting) return run();
     haltsPending++;
     relay.stop();
+    proposeRelay.stop();
     try {
       return await run();
     } finally {
@@ -76,7 +106,10 @@ export function createSpineWiring({enabled, runtime, fill, storage, timeoutMs}) 
     afterPersist,
     guardFill,
     relay,
-    /** Last send outcome (state and ticket id only). */
+    proposeRelay,
+    /** Last ticket send outcome (state and ticket id only). */
     status: () => ({...last}),
+    /** Last propose-fill outcome (tests). */
+    proposalStatus: () => ({...lastProposal}),
   };
 }

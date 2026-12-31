@@ -12,8 +12,13 @@ test('shipped bounds and allow-lists are pinned', () => {
     DEFAULT_MAX_SWAP_GROWTH_BYTES: 268_435_456,
     DEFAULT_POLL_INTERVAL_MS: 500,
     HOST_NAME: 'com.cosmasos.desktop.runtime_host.loopback',
-    ALLOWED_KINDS: ['health', 'handshake', 'model.infer'],
-    PAIRING_REQUIRED_KINDS: ['model.infer'],
+    ALLOWED_KINDS: ['health', 'handshake', 'model.infer', 'model.propose_fill'],
+    PAIRING_REQUIRED_KINDS: ['model.infer', 'model.propose_fill'],
+    PROPOSE_FILL_DRAFT: {
+      slot_subject: ['Invented follow-up'],
+      slot_category: ['review', 'practice'],
+    },
+    PROPOSE_FILL_FIELDS: ['Subject', 'Category'],
     ALLOWED_MODEL_TAGS: ['local-runtime'],
     MAX_PROVIDER_RESPONSE_BYTES: 1_048_576,
   });

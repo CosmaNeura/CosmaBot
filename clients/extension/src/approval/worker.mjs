@@ -1,14 +1,19 @@
-import {FIXTURE_PATH} from '../executor/fill.mjs';
+import {FIXTURE_PATH, FIXTURE_FIELDS} from '../executor/fill.mjs';
+import {ProposeFillAnswer, SYNTHETIC_FILL_DRAFT} from '../recipes/propose-fill.mjs';
 
 const path = '/workspace/synthetic-fill';
 const pendingKey = 'syntheticFillPending';
+const LAPTOP_PATH = 'laptop';
 
 /**
  * onKill runs synchronously inside the panel's kill, before any await, so the
  * same click also stops watch-mode capture (E0 Finding C).
+ *
+ * laptopPath: when true (desktop pairing build), the Stop→propose_fill path
+ * owns approval and fill locally. It never calls /workspace/synthetic-fill.
  */
 export function createFillWorker({extensionOrigin, extensionId, allowedPanel, tabs, storage, api, rpcTimeout = 3500,
-  onKill = null}) {
+  onKill = null, laptopPath = false}) {
   const fixtureURL = extensionOrigin + FIXTURE_PATH;
   let fixture = null;
   let tabId;
@@ -18,6 +23,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   let busy = false;
   let stopped = false;
   let state = 'available';
+  let localRevision = 0;
   const pending = new Map();
 
   function connect(port) {
@@ -50,6 +56,43 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     });
   }
 
+  function reply(extra = {}) {
+    return laptopPath ? {state, draft, path: LAPTOP_PATH, ...extra} : {state, draft, ...extra};
+  }
+
+  function buildLaptopDraft(values, before = {}) {
+    localRevision += 1;
+    return {
+      revisionId: `laptop-rev-${localRevision}`,
+      payloadHash: `laptop-hash-${localRevision}`,
+      path: LAPTOP_PATH,
+      fields: Object.entries(FIXTURE_FIELDS).map(([slot, meta]) => ({
+        slot,
+        target: meta.target,
+        verb: meta.verb,
+        before: typeof before[slot] === 'string' ? before[slot] : '',
+        after: values[slot],
+        source: 'Laptop model',
+      })),
+    };
+  }
+
+  /**
+   * Spine calls this after model.propose_fill settles. Pairing-off builds never
+   * enable laptopPath, so live users keep the server path only.
+   */
+  async function acceptLaptopProposal(outcome) {
+    if (laptopPath !== true) return;
+    if (stopped || state === 'killed') return;
+    if (outcome?.state === 'ok' && outcome.values) {
+      draft = buildLaptopDraft(outcome.values);
+      state = 'ready';
+      return;
+    }
+    draft = null;
+    state = 'no_proposal';
+  }
+
   async function recover(binding) {
     const result = await api(path, {action: 'reconcile', ...binding});
     if (['succeeded', 'failed', 'unknown', 'pending'].includes(result?.state)) {
@@ -62,6 +105,122 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   async function expire(grant, binding) {
     await new Promise(resolve => setTimeout(resolve, Math.max(0, grant.deadline_ms - Date.now() + 1)));
     return recover(binding);
+  }
+
+  async function openLaptopFixture(epoch) {
+    if (!fixture) {
+      const tab = await tabs.create({url: 'about:blank', active: true});
+      if (generation !== epoch || stopped) return reply();
+      tabId = tab.id;
+      await tabs.update(tabId, {url: fixtureURL});
+      state = 'fixture_open';
+      return reply();
+    }
+    if (draft && state === 'ready') return reply();
+    state = state === 'ready' ? state : 'fixture_open';
+    return reply();
+  }
+
+  async function approveLaptop(epoch, selectedDraft) {
+    const port = fixture;
+    if (!port) return {state: 'refused', path: LAPTOP_PATH};
+    const observation = await rpc(port, {command: 'observe'});
+    if (!observation || generation !== epoch) return reply();
+    const fields = selectedDraft.fields.map((field) => ({
+      ...field,
+      before: typeof observation.before?.[field.slot] === 'string' ? observation.before[field.slot] : '',
+    }));
+    for (const field of fields) {
+      if (!ProposeFillAnswer.allowsEdit(field.slot, field.after)) {
+        draft = null;
+        state = 'no_proposal';
+        return reply();
+      }
+    }
+    const localDraft = {...selectedDraft, fields};
+    const checked = await rpc(port, {command: 'observe', draft: localDraft});
+    if (!checked || generation !== epoch) {
+      return {state: 'refused', path: LAPTOP_PATH};
+    }
+    const grant = {
+      operation_id: `laptop-op-${localRevision}-${epoch}`,
+      attempt: 1,
+      request_hash: selectedDraft.payloadHash,
+      deadline_ms: Date.now() + 30_000,
+      intent: {
+        document: observation.document,
+        encounter: observation.encounter,
+        button: null,
+        fields,
+        script_digest: null,
+      },
+    };
+    const performed = generation === epoch
+      ? await rpc(port, {
+        command: 'run',
+        grant,
+        revisionId: selectedDraft.revisionId,
+        payloadHash: selectedDraft.payloadHash,
+      })
+      : 'failed';
+    if (generation !== epoch) return reply();
+    if (performed !== 'succeeded') {
+      state = performed === 'failed' ? 'failed' : 'unknown';
+      return reply();
+    }
+    const afterObs = await rpc(port, {command: 'observe'});
+    if (!afterObs || generation !== epoch) {
+      state = 'unknown';
+      return reply();
+    }
+    const readback = fields.map((field) => ({
+      slot: field.slot,
+      target: field.target,
+      verb: field.verb,
+      before: field.before,
+      after: typeof afterObs.before?.[field.slot] === 'string' ? afterObs.before[field.slot] : '',
+      source: 'Laptop model',
+    }));
+    const match = readback.every((field, index) => field.after === fields[index].after);
+    draft = {...selectedDraft, fields: readback};
+    state = match ? 'matched' : 'mismatch';
+    return reply();
+  }
+
+  async function editLaptop(message, selectedDraft) {
+    const values = message.values;
+    if (!Array.isArray(values) || values.length !== selectedDraft.fields.length) {
+      draft = null;
+      state = 'refused';
+      return reply();
+    }
+    const next = {};
+    for (const [index, field] of selectedDraft.fields.entries()) {
+      const value = values[index];
+      if (!ProposeFillAnswer.allowsEdit(field.slot, value)) {
+        draft = null;
+        state = 'refused';
+        return reply();
+      }
+      next[field.slot] = value;
+    }
+    // Refuse unknown keys by requiring both slots and no extras via FIXTURE_FIELDS.
+    if (!Object.hasOwn(next, 'slot_subject') || !Object.hasOwn(next, 'slot_category')) {
+      draft = null;
+      state = 'refused';
+      return reply();
+    }
+    if (!SYNTHETIC_FILL_DRAFT.slot_subject.includes(next.slot_subject) ||
+        !SYNTHETIC_FILL_DRAFT.slot_category.includes(next.slot_category)) {
+      draft = null;
+      state = 'refused';
+      return reply();
+    }
+    draft = buildLaptopDraft(next, Object.fromEntries(
+      selectedDraft.fields.map((field) => [field.slot, field.before]),
+    ));
+    state = 'ready';
+    return reply();
   }
 
   async function request(message, sender) {
@@ -81,21 +240,23 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       } finally {
         await storage.set({syntheticFillKilled: true});
       }
-      return {state};
+      return reply();
     }
     const saved = await storage.get(['syntheticFillKilled', pendingKey]);
     if (stopped || saved.syntheticFillKilled) {
-      if (action === 'probe' && !busy && saved[pendingKey]) await recover(saved[pendingKey]);
-      return {state: 'killed'};
+      if (!laptopPath && action === 'probe' && !busy && saved[pendingKey]) await recover(saved[pendingKey]);
+      state = 'killed';
+      return reply();
     }
     if (action === 'pause' || action === 'takeover') {
       generation++;
       draft = null;
       state = action === 'pause' ? 'paused' : 'manual';
       fixture?.postMessage({command: 'pause'});
-      return {state};
+      return reply();
     }
     if (action === 'probe') {
+      if (laptopPath) return reply();
       if (!await api(path)) return {state: 'disabled'};
       if (!busy && saved[pendingKey]) {
         const recovered = await recover(saved[pendingKey]);
@@ -103,11 +264,12 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       }
       return {state, draft};
     }
-    if (busy) return {state: 'refused'};
+    if (busy) return {state: 'refused', ...(laptopPath ? {path: LAPTOP_PATH} : {})};
     busy = true;
     const epoch = generation;
     try {
       if (action === 'open') {
+        if (laptopPath) return await openLaptopFixture(epoch);
         if (!await api(path) || generation !== epoch) return {state: 'disabled'};
         if (!fixture) {
           const tab = await tabs.create({url: 'about:blank', active: true});
@@ -125,6 +287,21 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         if (draft) draft.scriptDigest = observation.script_digest;
         state = result?.state ?? 'refused';
         return {state, draft};
+      }
+
+      if (laptopPath) {
+        if (!draft || draft.revisionId !== message.revisionId || draft.payloadHash !== message.payloadHash ||
+            !['approve', 'save', 'reject'].includes(action)) {
+          return {state: 'refused', path: LAPTOP_PATH};
+        }
+        const selectedDraft = draft;
+        if (action === 'reject') {
+          draft = null;
+          state = 'rejected';
+          return reply();
+        }
+        if (action === 'save') return await editLaptop(message, selectedDraft);
+        return await approveLaptop(epoch, selectedDraft);
       }
 
       if (!draft || draft.revisionId !== message.revisionId || draft.payloadHash !== message.payloadHash ||
@@ -190,5 +367,5 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     return stopped || state === 'killed' || state === 'paused' || state === 'manual';
   }
 
-  return {connect, request, halted};
+  return {connect, request, halted, acceptLaptopProposal};
 }

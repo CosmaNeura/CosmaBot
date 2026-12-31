@@ -226,19 +226,26 @@ test('flags on: one stored recipe in, action kinds to the model, exactly one tic
   assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
   assert.deepEqual(result, before, 'finishSession result is returned unchanged');
   assert.deepEqual(spine.status(), outcome);
-  assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME]);
-  assert.equal(runtime.ports.length, 1);
-  assert.equal(spine.relay.openPorts, 0, 'the port is closed after the reply');
+  // Ticket send and propose-fill each open one native port.
+  assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME, RUNTIME_HOST_NAME]);
+  assert.equal(runtime.ports.length, 2);
+  assert.equal(spine.relay.openPorts, 0, 'the ticket port is closed after the reply');
+  assert.equal(spine.proposeRelay.openPorts, 0, 'the propose port is closed after the reply');
 
-  // What crossed native messaging is the metadata projection, keyed by the stored id.
-  assert.deepEqual(runtime.posted, [{
+  const inferPosted = runtime.posted.filter((message) => message.kind === 'model.infer');
+  const proposePosted = runtime.posted.filter((message) => message.kind === 'model.propose_fill');
+  assert.deepEqual(inferPosted, [{
     version: PROTOCOL_VERSION, id, kind: 'model.infer',
     payload: {prompt: JSON.stringify(hostRecipeMetadata(recipe).metadata)},
   }]);
+  assert.equal(proposePosted.length, 1);
+  assert.deepEqual(proposePosted[0].payload.fields, ['Subject', 'Category']);
   assert.ok(recipe.actions.length > 0);
-  assert.deepEqual(provider.prompts, [JSON.stringify({actions: recipe.actions.map(action => action.kind)})]);
+  const actionPrompt = JSON.stringify({actions: recipe.actions.map(action => action.kind)});
+  assert.equal(provider.prompts.filter((prompt) => prompt === actionPrompt).length, 1);
+  assert.equal(provider.prompts.length, 2);
 
-  // The ticket messages carry ids only: no recipe, no model text.
+  // The ticket messages carry ids only: no recipe, no model text. propose_fill adds none.
   assert.deepEqual(server.source.requests, [{
     schema_version: 1, message_type: 'ticket.request', ticket_id: TICKET_ID,
     idempotency_key: `rt-req:${id}`, purpose: 'fill_eval',
@@ -441,16 +448,19 @@ test('kill, pause (also sign-out) or take over mid-flight: the port closes at on
     const {spine, fill} = wiring({runtime});
     let outcome = null;
     const send = spine.afterPersist(result, store).then(value => { outcome = value; return value; });
-    await until(() => provider.prompts.length === 1, `${label}: the model call`);
+    // Ticket and propose-fill both reach the model before the halt.
+    await until(() => provider.prompts.length === 2, `${label}: the model calls`);
     assert.equal(spine.relay.openPorts, 1, label);
+    assert.equal(spine.proposeRelay.openPorts, 1, label);
     const halting = spine.guardFill(message, () => fill.request(message, PANEL));
-    // Synchronous: the port is gone before the fill worker has even run.
+    // Synchronous: both ports are gone before the fill worker has even run.
     assert.equal(spine.relay.openPorts, 0, label);
+    assert.equal(spine.proposeRelay.openPorts, 0, label);
     await halting;
     await tick(0);
     assert.deepEqual(outcome, {state: 'halted'}, label);
     assert.deepEqual(await send, {state: 'halted'}, label);
-    await until(() => provider.aborted.length === 1, `${label}: the model abort`);
+    await until(() => provider.aborted.length === 2, `${label}: the model aborts`);
   }
   await tick(30);
   assert.equal(server.source.requests.length, 0);
@@ -472,9 +482,10 @@ test('a non-halting fill message in flight leaves the send running to its ticket
   const runtime = nativeRuntime(() => pairedHost(server, provider));
   const {spine, fill} = wiring({runtime});
   const send = spine.afterPersist(result, store);
-  await until(() => provider.prompts.length === 1, 'the model call');
+  await until(() => provider.prompts.length === 2, 'the model calls');
   await spine.guardFill({action: 'probe'}, () => fill.request({action: 'probe'}, PANEL));
   assert.equal(spine.relay.openPorts, 1);
+  assert.equal(spine.proposeRelay.openPorts, 1);
   gate.resolve();
   assert.deepEqual(await send, {state: 'ok', ticketId: TICKET_ID});
   assert.equal(server.source.recorded_acks().length, 1);
@@ -809,9 +820,10 @@ test('service worker, flag on: Stop sends the stored recipe and one ticket is re
   assert.equal(stopped.recipe.stored, true);
   await until(() => sw.status().state !== 'idle', 'the spine send');
   assert.deepEqual(sw.status(), {state: 'ok', ticketId: TICKET_ID});
-  assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME]);
-  assert.equal(runtime.posted[0].id, stopped.recipe.id);
-  assert.equal(provider.prompts.length, 1);
+  assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME, RUNTIME_HOST_NAME]);
+  assert.equal(runtime.posted.some((message) => message.kind === 'model.infer' && message.id === stopped.recipe.id), true);
+  assert.equal(runtime.posted.some((message) => message.kind === 'model.propose_fill'), true);
+  assert.equal(provider.prompts.length, 2);
   assertNoCanary(runtime.posted, 'native messages from the service worker');
   assert.equal(server.source.recorded_acks().length, 1);
 });
@@ -829,15 +841,59 @@ test('service worker: panel Kill, Pause, Take over and sign-out end an in-flight
     const runtime = nativeRuntime(() => pairedHost(server, provider));
     const sw = await loadServiceWorker(t, {pairing: true, runtime});
     await recordAndStop(sw);
-    await until(() => provider.prompts.length === 1, `${label}: the model call`);
+    await until(() => provider.prompts.length === 2, `${label}: the model calls`);
     const reply = sw.message(halt, PANEL_SENDER);
     // The stop runs before the fill worker's first await: the send is already over.
     await tick(0);
     assert.deepEqual(sw.status(), {state: 'halted'}, label);
     await reply;
-    await until(() => provider.aborted.length === 1, `${label}: the model abort`);
+    await until(() => provider.aborted.length === 2, `${label}: the model aborts`);
   }
   await tick(30);
   assert.equal(server.source.requests.length, 0);
   assert.deepEqual(server.source.recorded_acks(), []);
+});
+
+test('CB-PROTO-1: propose_fill does not record a ticket; pairing off refuses the proposal', async t => {
+  const server = await ticketServer(t);
+  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
+  const provider = {
+    prompts: [],
+    aborted: [],
+    id: 'synthetic-local',
+    async complete({prompt}) {
+      this.prompts.push(prompt);
+      if (prompt.includes('slot_subject')) return {text: goodText, provider: 'synthetic-local'};
+      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+    },
+  };
+  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const storage = memoryStorage();
+  const fill = createFillWorker({
+    extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
+    allowedPanel: sender => sender === PANEL, tabs: {}, storage,
+    laptopPath: true,
+    api: async () => assert.fail('must not call the local-server fill path'),
+  });
+  const {spine} = wiring({runtime, storage, fill});
+  const {result, store} = await persisted(t);
+  const outcome = await spine.afterPersist(result, store);
+  assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
+  assert.equal(server.source.requests.length, 1);
+  assert.deepEqual(spine.proposalStatus().state, 'ok');
+  assert.deepEqual(spine.proposalStatus().values, {
+    slot_subject: 'Invented follow-up',
+    slot_category: 'review',
+  });
+  const probed = await fill.request({action: 'probe'}, PANEL);
+  assert.equal(probed.state, 'ready');
+  assert.equal(probed.path, 'laptop');
+
+  // Pairing off: propose-fill is disabled and never opens a port.
+  const offRuntime = nativeRuntime(() => pairedHost(server, modelProvider()));
+  const off = wiring({enabled: false, runtime: offRuntime});
+  assert.equal(off.spine.afterPersist(result, store), null);
+  assert.deepEqual(await off.spine.proposeRelay.sendProposal({}, result.id), {state: 'disabled'});
+  await tick(20);
+  assert.deepEqual(offRuntime.calls, []);
 });
