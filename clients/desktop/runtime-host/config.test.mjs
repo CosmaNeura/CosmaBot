@@ -15,6 +15,7 @@ import {
 } from './config.mjs';
 import {PROTOCOL_VERSION} from './constants.mjs';
 import {encodeFrame, tryDecodeFrame} from './native-messaging/framing.mjs';
+import {OLLAMA_NUM_CTX} from './providers/ollama.mjs';
 import {RECIPE_PROMPT} from './test-fixtures/recipe-prompt.mjs';
 import {createFakeTicketSource, startFakeTicketLoopbackServer} from '../ticket-transport/fake-loopback.mjs';
 
@@ -141,10 +142,16 @@ test('valid env: real ollama adapter and real ticket client, one recipe in, one 
     version: PROTOCOL_VERSION, id: RECIPE_ID, ok: true, kind: 'model.infer',
     result: {text: 'synthetic-mapping-ok', provider: 'ollama', ticket: {ticket_id: TICKET_ID, status: 'recorded'}},
   });
-  // The model sees the allow-listed tag and the action kinds only.
+  // The model sees the allow-listed tag, action kinds only, and shared num_ctx.
   assert.deepEqual(model.bodies, [{
     url: '/api/generate',
-    body: {model: 'local-runtime', prompt: '{"actions":["click"]}', stream: false, think: false},
+    body: {
+      model: 'local-runtime',
+      prompt: '{"actions":["click"]}',
+      stream: false,
+      think: false,
+      options: {num_ctx: OLLAMA_NUM_CTX},
+    },
   }]);
   assert.equal(tickets.requests.length, 1);
   assert.deepEqual(tickets.source.recorded_acks().map(ack => ack.idempotency_key), [`rt-ack:${RECIPE_ID}`]);
