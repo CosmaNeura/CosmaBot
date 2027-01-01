@@ -18,6 +18,7 @@ export function laptopRunMetaFromSession(saved = {}) {
 
 /**
  * Take the meta for this Stop and advance practice → scored for the next one.
+ * Only call when a recipe was actually stored.
  * @param {{get(keys: string|string[]): Promise<object>, set(values: object): Promise<void>}} storage
  */
 export async function takeLaptopRunMeta(storage) {
@@ -36,6 +37,36 @@ export async function clearLaptopPracticeMark(storage) {
   } catch {
     /* storage clear must not block kill */
   }
+}
+
+/**
+ * After persistWatchDump: pass runMeta into afterPersist.
+ * Consumes the practice mark only when result.stored is true. A storage failure
+ * falls back to scored:false without skipping the proposal/ticket request.
+ * @param {{stored?: boolean}} result
+ * @param {object} store
+ * @param {{
+ *   desktopPairing: boolean,
+ *   storage: {get(keys: string|string[]): Promise<object>, set(values: object): Promise<void>},
+ *   afterPersist: (result: object, store: object, runMeta?: object) => unknown,
+ *   takeMeta?: typeof takeLaptopRunMeta,
+ * }} options
+ */
+export async function scheduleLaptopAfterPersist(result, store, {
+  desktopPairing,
+  storage,
+  afterPersist,
+  takeMeta = takeLaptopRunMeta,
+}) {
+  let runMeta = {scored: false};
+  if (desktopPairing === true && result?.stored === true) {
+    try {
+      runMeta = await takeMeta(storage);
+    } catch {
+      runMeta = {scored: false};
+    }
+  }
+  return afterPersist(result, store, runMeta);
 }
 
 /** Bounded wait for laptop fill run and read-back (Mac form replies can exceed 3.5s). */
@@ -90,6 +121,8 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   let state = 'available';
   let localRevision = 0;
   const pending = new Map();
+  /** Settled laptop draft revisions: a repeated Approve for the same revision is refused. */
+  const consumedRevisions = new Set();
   const sink = typeof log === 'function' ? log : FillRpcLog.defaultSink;
 
   function connect(port) {
@@ -98,8 +131,8 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         sender.frameId !== 0 || sender.tab?.id == null || sender.tab.id !== tabId || fixture) return;
     fixture = port;
     port.onMessage.addListener((message) => {
-      // Form-side state logs (busy/stopped/fill_start/fill_end/refusal) — no field values.
-      if (message && message.id == null && typeof message.event === 'string') {
+      // Form-side state logs are laptop/pairing-on only — pairing-off stays a no-op.
+      if (laptopPath && message && message.id == null && typeof message.event === 'string') {
         FillRpcLog.write(message.event, {
           busy: message.busy === true,
           stopped: message.stopped === true,
@@ -121,7 +154,9 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     });
   }
 
+  /** Laptop path only: reset form in-progress after a fill RPC timeout. */
   function abandonFormFill(port, reason, step) {
+    if (laptopPath !== true) return;
     try {
       port?.postMessage({command: 'reset'});
     } catch {
@@ -169,7 +204,10 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   }
 
   function refuse(reason, extra = {}) {
-    FillRpcLog.write('fill_refused', {reason, busy, stopped}, sink);
+    // fill_refused console lines are laptop/pairing-on only.
+    if (laptopPath === true) {
+      FillRpcLog.write('fill_refused', {reason, busy, stopped}, sink);
+    }
     return laptopPath
       ? {state: 'refused', path: LAPTOP_PATH, ...extra}
       : {state: 'refused', ...extra};
@@ -226,16 +264,17 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     return recover(binding);
   }
 
-  /** Focus the invented-form tab (and its window) so a background tab can reply in time. */
+  /** Laptop path only: focus the invented-form tab so a background tab can reply in time. */
   async function activateFixtureTab() {
-    if (tabId == null || typeof tabs?.update !== 'function') return;
+    if (laptopPath !== true || tabId == null || typeof tabs?.update !== 'function') return;
     try {
       await tabs.update(tabId, {active: true});
       if (typeof tabs.get === 'function' && windows && typeof windows.update === 'function') {
         const tab = await tabs.get(tabId);
         if (tab?.windowId != null) await windows.update(tab.windowId, {focused: true});
       }
-      FillRpcLog.write('fill_tab_activated', {tabId}, sink);
+      // No tabId in the log (L2) — activation event only.
+      FillRpcLog.write('fill_tab_activated', {}, sink);
     } catch {
       /* activation is best-effort; fill still proceeds */
     }
@@ -262,6 +301,10 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
   async function approveLaptop(epoch, selectedDraft) {
     const port = fixture;
     if (!port) return refuse('no_fixture');
+    // L1: a matched/mismatch revision cannot be Approved again.
+    if (consumedRevisions.has(selectedDraft.revisionId)) {
+      return refuse('consumed');
+    }
     const observation = await rpc(port, {command: 'observe'});
     if (!observation || generation !== epoch) return reply();
     const fields = selectedDraft.fields.map((field) => ({
@@ -333,6 +376,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
     const match = readback.every((field, index) => field.after === fields[index].after);
     draft = {...selectedDraft, fields: readback};
     state = match ? 'matched' : 'mismatch';
+    consumedRevisions.add(selectedDraft.revisionId);
     return reply();
   }
 
@@ -392,7 +436,8 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         }
       } finally {
         await storage.set({syntheticFillKilled: true});
-        await clearLaptopPracticeMark(storage);
+        // Practice mark is laptop/pairing-on only.
+        if (laptopPath === true) await clearLaptopPracticeMark(storage);
       }
       return reply();
     }
@@ -487,7 +532,7 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
         await recover(binding);
         return refuse('no_grant');
       }
-      await activateFixtureTab();
+      // Pairing-off: no tab focus and no form reset (strict no-op vs main).
       const performed = generation === epoch ?
         await rpc(port, {command: 'run', grant, revisionId: selectedDraft.revisionId, payloadHash: selectedDraft.payloadHash}) :
         'failed';
@@ -495,7 +540,6 @@ export function createFillWorker({extensionOrigin, extensionId, allowedPanel, ta
       if (performed === null) {
         // The fixture may still be executing or may receive the grant late.
         // Stop it and let the grant expire before settling the ledger.
-        abandonFormFill(port, 'fill_rpc_timeout', 'fill_run');
         try { port.postMessage({command: 'pause'}); } catch { /* Disconnected fixture. */ }
         outcome = await expire(grant, binding);
       } else {

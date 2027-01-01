@@ -3,7 +3,7 @@ import profile from '../local-profile.json' with {type: 'json'};
 import {boxCall, handleMessage, panelSender} from './worker-core.mjs';
 import {
   createFillWorker,
-  takeLaptopRunMeta,
+  scheduleLaptopAfterPersist,
 } from './approval/worker.mjs';
 import {openMacRawSession} from './recorder/raw-port.mjs';
 import {createWatchWorker} from './recorder/watch-worker.mjs';
@@ -50,13 +50,13 @@ const watch = createWatchWorker({
     const store = await getRecipeStore();
     const result = await persistWatchDump(dump, {store, embedder});
     // First Stop in the session is practice; later Stops are scored until Kill.
-    // Not awaited: the stop reply is not delayed, and result is returned unchanged.
-    void (async () => {
-      const runMeta = desktopPairing
-        ? await takeLaptopRunMeta(sessionStorage)
-        : {scored: false};
-      return spine.afterPersist(result, store, runMeta);
-    })();
+    // Practice mark is consumed only after a successful store. Not awaited: the
+    // stop reply is not delayed, and result is returned unchanged.
+    void scheduleLaptopAfterPersist(result, store, {
+      desktopPairing,
+      storage: sessionStorage,
+      afterPersist: (nextResult, nextStore, runMeta) => spine.afterPersist(nextResult, nextStore, runMeta),
+    });
     return result;
   },
 });

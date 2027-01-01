@@ -85,6 +85,9 @@ export function createExecutor({document, checkGuard, now = Date.now,
   let stopped = false;
   let killed = false;
   let running = false;
+  // Generation token: reset() and each new run() bump it so a timed-out run
+  // cannot keep filling or clear busy under a live successor.
+  let runGeneration = 0;
   const consumed = new Set();
 
   function note(event, fields = {}) {
@@ -116,6 +119,7 @@ export function createExecutor({document, checkGuard, now = Date.now,
   function reset() {
     stopped = true;
     running = false;
+    runGeneration++;
     note('fill_state', {reason: 'reset'});
   }
   const onInput = event => { if (event.isTrusted && running) pause(); };
@@ -137,6 +141,7 @@ export function createExecutor({document, checkGuard, now = Date.now,
       return 'unknown';
     }
     consumed.add(key);
+    const myGeneration = ++runGeneration;
     running = true;
     stopped = false;
     note('fill_start', {});
@@ -144,7 +149,8 @@ export function createExecutor({document, checkGuard, now = Date.now,
     let attempted = false;
     let outcome = 'failed';
     try {
-      const eligible = () => !stopped && !killed && now() < grant.deadline_ms && checkGuard?.(intent);
+      const eligible = () => myGeneration === runGeneration && !stopped && !killed &&
+        now() < grant.deadline_ms && checkGuard?.(intent);
       if (!eligible()) {
         outcome = 'failed';
         return outcome;
@@ -186,10 +192,12 @@ export function createExecutor({document, checkGuard, now = Date.now,
       outcome = attempted ? 'unknown' : 'failed';
       return outcome;
     } finally {
-      // Always clear busy when the fill finishes, even if the reply is late
-      // or nobody is listening for the port message any more.
-      running = false;
-      note('fill_end', {outcome});
+      // Clear busy only for the current generation so a stale timed-out run
+      // cannot turn off onInput pause under a live successor.
+      if (myGeneration === runGeneration) {
+        running = false;
+        note('fill_end', {outcome});
+      }
     }
   }
   return {run, pause, kill, reset};

@@ -15,6 +15,7 @@ import {
   LAPTOP_FILL_RPC_TIMEOUT_MS,
   laptopRunMetaFromSession,
   PRACTICE_CONSUMED_KEY,
+  scheduleLaptopAfterPersist,
   takeLaptopRunMeta,
 } from '../src/approval/worker.mjs';
 import {isDesktopPairingEnabled} from '../src/desktop-pairing.mjs';
@@ -196,6 +197,7 @@ function laptopWorkerHarness({
   const sender = {panel: true};
   const values = {};
   const commands = [];
+  const commandOrder = [];
   const tabUpdates = [];
   const windowUpdates = [];
   const consumed = new Set();
@@ -233,10 +235,16 @@ function laptopWorkerHarness({
     tabs: {
       create: async () => ({id: 17}),
       get: async (id) => ({id, windowId: 99}),
-      update: async (id, patch) => { tabUpdates.push({id, ...patch}); },
+      update: async (id, patch) => {
+        tabUpdates.push({id, ...patch});
+        if (patch?.active === true) commandOrder.push('tab_activate');
+      },
     },
     windows: {
-      update: async (windowId, patch) => { windowUpdates.push({windowId, ...patch}); },
+      update: async (windowId, patch) => {
+        windowUpdates.push({windowId, ...patch});
+        if (patch?.focused === true) commandOrder.push('window_focus');
+      },
     },
     storage: {
       get: async () => values,
@@ -262,6 +270,7 @@ function laptopWorkerHarness({
     onDisconnect: {addListener() {}},
     postMessage(message) {
       commands.push(message.command);
+      commandOrder.push(message.command);
       if (message.command === 'observe') {
         // neverReplyTo observe: silence post-fill read-back only (pre-fill still answers).
         if (neverReplyTo?.has('observe') && afterFill) return;
@@ -320,7 +329,7 @@ function laptopWorkerHarness({
     },
   };
   return {
-    worker, port, sender, commands, values, tabUpdates, windowUpdates,
+    worker, port, sender, commands, commandOrder, values, tabUpdates, windowUpdates,
     getFields: () => ({subject, category}),
     resetFields() { subject = ''; category = ''; afterFill = false; },
   };
@@ -945,8 +954,9 @@ test('CB-PROTO-3 (b): Stop then re-open; fill without fresh approval is refused 
 });
 
 test('CB-PROTO-3 (c): invented-form tab is focused before fill_run', async () => {
-  // Mutation: remove activateFixtureTab → tabUpdates lacks active:true before run.
-  const h = laptopWorkerHarness({fillRpcTimeout: 200, rpcTimeout: 50});
+  // Mutation: remove activateFixtureTab → no tab_activate before run in commandOrder.
+  const logLines = [];
+  const h = laptopWorkerHarness({fillRpcTimeout: 200, rpcTimeout: 50, logLines});
   await h.worker.request({action: 'open'}, h.sender);
   h.worker.connect(h.port);
   await h.worker.acceptLaptopProposal({
@@ -956,6 +966,8 @@ test('CB-PROTO-3 (c): invented-form tab is focused before fill_run', async () =>
   const ready = await h.worker.request({action: 'probe'}, h.sender);
   h.tabUpdates.length = 0;
   h.windowUpdates.length = 0;
+  h.commandOrder.length = 0;
+  logLines.length = 0;
   const approved = await h.worker.request({
     action: 'approve',
     revisionId: ready.draft.revisionId,
@@ -968,10 +980,14 @@ test('CB-PROTO-3 (c): invented-form tab is focused before fill_run', async () =>
     h.windowUpdates.some((row) => row.windowId === 99 && row.focused === true),
     'window focused when needed',
   );
-  const runIndex = h.commands.indexOf('run');
-  assert.ok(runIndex >= 0);
-  // Activation is recorded before the run command is posted.
-  assert.ok(h.tabUpdates.length >= 1);
+  const activateAt = h.commandOrder.indexOf('tab_activate');
+  const runAt = h.commandOrder.indexOf('run');
+  assert.ok(activateAt >= 0 && runAt >= 0, 'both tab activate and run must occur');
+  assert.ok(activateAt < runAt, 'tab activation strictly before fill_run RPC is posted');
+  // L2: fill_tab_activated carries no tabId.
+  const activated = logLines.find((line) => line.event === 'fill_tab_activated');
+  assert.ok(activated);
+  assert.equal(Object.hasOwn(activated, 'tabId'), false);
 });
 
 test('CB-PROTO-3 (d): scored vs practice labelling is correct', async () => {
@@ -1038,4 +1054,101 @@ test('CB-PROTO-3: form executor clears busy on finish and reset allows the next 
     capturing: () => false,
   });
   await protocol.handle({command: 'reset'});
+});
+
+test('L1: repeated Approve for a settled matched or mismatch revision is refused', async () => {
+  // Mutation: skip consumedRevisions.add after match/mismatch → second approve fills again.
+  for (const {label, modelAfter, expected} of [
+    {label: 'matched', modelAfter: null, expected: 'matched'},
+    {
+      label: 'mismatch',
+      modelAfter: {slot_subject: 'Invented follow-up', slot_category: 'practice'},
+      expected: 'mismatch',
+    },
+  ]) {
+    const h = laptopWorkerHarness({
+      fillRpcTimeout: 200,
+      rpcTimeout: 50,
+      ...(modelAfter ? {modelAfter} : {}),
+    });
+    await h.worker.request({action: 'open'}, h.sender);
+    h.worker.connect(h.port);
+    await h.worker.acceptLaptopProposal({
+      state: 'ok',
+      values: {slot_subject: 'Invented follow-up', slot_category: 'review'},
+    });
+    const ready = await h.worker.request({action: 'probe'}, h.sender);
+    assert.equal(ready.state, 'ready', label);
+    const first = await h.worker.request({
+      action: 'approve',
+      revisionId: ready.draft.revisionId,
+      payloadHash: ready.draft.payloadHash,
+    }, h.sender);
+    assert.equal(first.state, expected, label);
+    h.resetFields();
+    const repeat = await h.worker.request({
+      action: 'approve',
+      revisionId: ready.draft.revisionId,
+      payloadHash: ready.draft.payloadHash,
+    }, h.sender);
+    assert.equal(repeat.state, 'refused', label);
+    assert.equal(h.getFields().subject, '', label);
+  }
+});
+
+test('M2: scheduleLaptopAfterPersist consumes practice only when stored; storage failure still tickets', async () => {
+  // Mutation: drop runMeta from afterPersist call, or consume mark when !stored → fails.
+  const calls = [];
+  const values = {};
+  const storage = {
+    get: async () => values,
+    set: async (data) => Object.assign(values, data),
+    remove: async (key) => { delete values[key]; },
+  };
+  const afterPersist = (result, store, runMeta) => {
+    calls.push({result, store, runMeta});
+    return {state: 'ok', runMeta};
+  };
+
+  // Not stored: no practice mark, still calls afterPersist with scored:false.
+  await scheduleLaptopAfterPersist({stored: false}, {id: 'store'}, {
+    desktopPairing: true, storage, afterPersist,
+  });
+  assert.equal(values[PRACTICE_CONSUMED_KEY], undefined);
+  assert.deepEqual(calls.at(-1).runMeta, {scored: false});
+
+  // Stored: consumes practice mark and passes runMeta through.
+  await scheduleLaptopAfterPersist({stored: true, id: 'r1'}, {id: 'store'}, {
+    desktopPairing: true, storage, afterPersist,
+  });
+  assert.equal(values[PRACTICE_CONSUMED_KEY], true);
+  assert.deepEqual(calls.at(-1).runMeta, {scored: false});
+  assert.equal(Object.hasOwn(calls.at(-1), 'runMeta'), true);
+
+  // Second stored Stop is scored.
+  await scheduleLaptopAfterPersist({stored: true, id: 'r2'}, {id: 'store'}, {
+    desktopPairing: true, storage, afterPersist,
+  });
+  assert.deepEqual(calls.at(-1).runMeta, {scored: true});
+
+  // storage.get failure must not skip afterPersist.
+  const failing = {
+    get: async () => { throw new Error('session unavailable'); },
+    set: async () => {},
+  };
+  const before = calls.length;
+  const outcome = await scheduleLaptopAfterPersist({stored: true, id: 'r3'}, {id: 'store'}, {
+    desktopPairing: true, storage: failing, afterPersist,
+  });
+  assert.equal(calls.length, before + 1);
+  assert.deepEqual(calls.at(-1).runMeta, {scored: false});
+  assert.deepEqual(outcome, {state: 'ok', runMeta: {scored: false}});
+
+  // Pairing off: scored:false, no mark.
+  delete values[PRACTICE_CONSUMED_KEY];
+  await scheduleLaptopAfterPersist({stored: true, id: 'r4'}, {id: 'store'}, {
+    desktopPairing: false, storage, afterPersist,
+  });
+  assert.equal(values[PRACTICE_CONSUMED_KEY], undefined);
+  assert.deepEqual(calls.at(-1).runMeta, {scored: false});
 });
