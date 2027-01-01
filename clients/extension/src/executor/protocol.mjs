@@ -1,3 +1,15 @@
+/**
+ * Reply to the worker, or sticky-kill the executor if the port is gone.
+ * Must call kill (never reset) on postMessage failure — pairing-off and laptop.
+ */
+export function replyOrKill(port, messageId, result, executor) {
+  try {
+    port.postMessage({id: messageId, result});
+  } catch {
+    executor.kill();
+  }
+}
+
 /** The fixture can dry-run or consume a scoped grant. It has no approval authority. */
 export function createFixtureProtocol({observe, script, check, executor, capturing}) {
   let dryRun = null;
@@ -11,6 +23,12 @@ export function createFixtureProtocol({observe, script, check, executor, capturi
     if (message.command === 'pause' || message.command === 'kill') {
       invalidate();
       executor[message.command]();
+      return null;
+    }
+    // Worker timed out or gave up: clear form in-progress without killing the session.
+    if (message.command === 'reset') {
+      invalidate();
+      executor.reset?.();
       return null;
     }
     if (message.command === 'observe') {

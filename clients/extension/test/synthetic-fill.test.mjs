@@ -1,10 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createExecutor, matchesFixture, preflight, stepsFor, validateSteps} from '../src/executor/fill.mjs';
-import {createFixtureProtocol} from '../src/executor/protocol.mjs';
+import {createFixtureProtocol, replyOrKill} from '../src/executor/protocol.mjs';
 import {attachApprovalPanel} from '../src/approval/panel.mjs';
 import {attachTeaching, compileRecipe, recipeFromActions} from '../src/scripts/teaching.mjs';
-import {createFillWorker} from '../src/approval/worker.mjs';
+import {createFillWorker, PRACTICE_CONSUMED_KEY} from '../src/approval/worker.mjs';
 
 function harness({yieldTurn, guard = () => true, now = () => 1} = {}) {
   const observed = [];
@@ -145,7 +145,9 @@ test('worker refuses an untrusted sender and remembers the kill on a new worker'
   assert.equal(callCount, 1);
 });
 
-function workerHarness({onApi, onRun, deadline = Date.now() + 1000, timeout = 30} = {}) {
+function workerHarness({
+  onApi, onRun, deadline = Date.now() + 1000, timeout = 30, laptopPath = false, logLines = null,
+} = {}) {
   const sender = {panel: true};
   const draft = {revisionId: 'revision-1', payloadHash: 'hash-1', fields: []};
   const binding = {revisionId: draft.revisionId, payloadHash: draft.payloadHash};
@@ -153,13 +155,24 @@ function workerHarness({onApi, onRun, deadline = Date.now() + 1000, timeout = 30
   const grant = {operation_id: 'operation-1', attempt: 1, request_hash: 'request-1', intent: {}, deadline_ms: deadline};
   const calls = [];
   const commands = [];
+  const tabUpdates = [];
+  const windowUpdates = [];
   const values = {};
   let reply;
   let disconnect;
   const worker = createFillWorker({
     extensionOrigin: 'chrome-extension://invented', extensionId: 'invented', rpcTimeout: timeout,
+    laptopPath,
+    log: logLines ? (line) => logLines.push(line) : undefined,
     allowedPanel: candidate => candidate?.panel === true,
-    tabs: {create: async () => ({id: 17}), update: async () => {}},
+    tabs: {
+      create: async () => ({id: 17}),
+      get: async (id) => ({id, windowId: 99, active: false}),
+      update: async (id, patch) => { tabUpdates.push({id, ...patch}); },
+    },
+    windows: {
+      update: async (windowId, patch) => { windowUpdates.push({windowId, ...patch}); },
+    },
     storage: {
       get: async () => values, set: async data => Object.assign(values, data),
       remove: async key => { delete values[key]; }
@@ -202,7 +215,10 @@ function workerHarness({onApi, onRun, deadline = Date.now() + 1000, timeout = 30
     worker.connect(port);
     assert.equal((await worker.request({action: 'open'}, sender)).state, 'ready');
   }
-  return {prepare, request: message => worker.request(message, sender), binding, calls, commands};
+  return {
+    prepare, request: message => worker.request(message, sender), binding, calls, commands,
+    tabUpdates, windowUpdates, values, worker,
+  };
 }
 
 test('the panel worker requires the displayed revision, owns the fixture port, and reports the exact F-8 receipt', async () => {
@@ -244,11 +260,52 @@ test('run timeout and disconnect pause before settling through expiry without a 
       onApi: body => { if (body.action === 'reconcile') assert(Date.now() >= deadline); }});
     await h.prepare();
     assert.equal((await h.request({action: 'approve', ...h.binding})).state, 'unknown');
+    // Pairing-off / server-grant path: identical command order to main@23ec768d.
     assert.deepEqual(h.commands, ['observe', 'observe', 'run', 'pause']);
     assert.equal(h.calls.at(-1).action, 'reconcile');
     assert.equal(h.calls.filter(call => call.action === 'approve').length, 1);
     assert(!h.calls.some(call => call.action === 'receipt'));
   }
+});
+
+test('pairing off: timeout is a strict no-op for tab focus, reset, and new logs', async () => {
+  // Mutation: call activateFixtureTab / abandonFormFill on server path, or ungate
+  // fill_refused / clearLaptopPracticeMark → fails. Command order must match main@23ec768d.
+  const logLines = [];
+  const deadline = Date.now() + 35;
+  const h = workerHarness({
+    laptopPath: false,
+    deadline,
+    timeout: 5,
+    logLines,
+    onRun: () => {},
+    onApi: (body) => { if (body.action === 'reconcile') assert(Date.now() >= deadline); },
+  });
+  await h.prepare();
+  h.tabUpdates.length = 0;
+  h.windowUpdates.length = 0;
+  logLines.length = 0;
+  // Stale approve hits refuse(); pairing-off must not emit fill_refused console lines.
+  assert.equal((await h.request({action: 'approve', revisionId: 'stale', payloadHash: 'hash-1'})).state, 'refused');
+  assert.equal(logLines.some((line) => line.event === 'fill_refused'), false);
+  logLines.length = 0;
+  assert.equal((await h.request({action: 'approve', ...h.binding})).state, 'unknown');
+  assert.deepEqual(h.commands, ['observe', 'observe', 'run', 'pause']);
+  assert.equal(h.commands.includes('reset'), false);
+  assert.equal(h.tabUpdates.some((row) => row.active === true), false);
+  assert.equal(h.windowUpdates.some((row) => row.focused === true), false);
+  assert.equal(logLines.some((line) => line.event === 'fill_form_reset'), false);
+  assert.equal(logLines.some((line) => line.event === 'fill_tab_activated'), false);
+  assert.equal(logLines.some((line) => line.event === 'fill_refused'), false);
+  // Seed a practice mark: Kill must leave it alone when pairing is off.
+  h.values[PRACTICE_CONSUMED_KEY] = true;
+  await h.request({action: 'kill'});
+  assert.equal(h.values[PRACTICE_CONSUMED_KEY], true);
+  // Source gates: activateFixtureTab / abandonFormFill must check laptopPath.
+  const {readFile} = await import('node:fs/promises');
+  const workerSrc = await readFile(new URL('../src/approval/worker.mjs', import.meta.url), 'utf8');
+  assert.match(workerSrc, /async function activateFixtureTab\(\) \{\s*if \(laptopPath !== true/);
+  assert.match(workerSrc, /function abandonFormFill\([^)]*\) \{\s*if \(laptopPath !== true\) return;/);
 });
 
 test('script dry run is single-use and bound to revision, payload, digest and user input', async () => {
@@ -377,4 +434,160 @@ test('teaching uses consent and persists only the stripped structure; unsupporte
   assert.equal(recipe.screens[0].url_pattern, '/');
   assert.deepEqual(recipe.actions.map(action => action.target.locator.css), ['input', 'input', 'select', 'select']);
   assert.equal((await lesson.script()).steps.length, 8);
+});
+
+// --- CB-PROTO-3 Fable follow-up (real fill.mjs / protocol.mjs / fixture helpers) ---
+
+test('H1: stale grant after reset cannot fill or clear busy under the next run', async () => {
+  // Mutation: reset() without bumping generation, or finally always clears running → fails.
+  const field = {slot: 'slot_subject', target: 'Subject', before: '', after: 'OLD-VALUE', verb: 'set-value'};
+  const control = {
+    type: 'text', value: '', labels: [{textContent: 'Subject'}], form: null,
+    matches: () => false, closest: () => null, checkVisibility: () => true,
+    focus() {}, dispatchEvent() {},
+  };
+  const listeners = new Map();
+  let releaseOld;
+  let releaseNew;
+  let phase = 0;
+  const executor = createExecutor({
+    document: {
+      querySelectorAll: () => [control],
+      addEventListener(name, handler) { listeners.set(name, handler); },
+    },
+    checkGuard: () => true,
+    now: () => 1,
+    yieldTurn: () => {
+      phase += 1;
+      if (phase === 1) {
+        // Old run suspended after focus, before set-value.
+        return new Promise((resolve) => { releaseOld = resolve; });
+      }
+      if (phase === 2) {
+        // New run suspended after focus while still busy.
+        return new Promise((resolve) => { releaseNew = resolve; });
+      }
+      return Promise.resolve();
+    },
+  });
+  const oldPending = executor.run({
+    operation_id: 'op-old', attempt: 1, deadline_ms: 10,
+    intent: {button: null, fields: [field]},
+  });
+  await flush();
+  assert.equal(typeof releaseOld, 'function');
+  // Timed-out Approve: reset while the old run is still in flight.
+  executor.reset();
+  control.value = '';
+  const newPending = executor.run({
+    operation_id: 'op-new', attempt: 1, deadline_ms: 10,
+    intent: {button: null, fields: [{...field, after: 'NEW-VALUE'}]},
+  });
+  await flush();
+  assert.equal(typeof releaseNew, 'function');
+  // Wake the stale run; it must abort without landing OLD-VALUE.
+  releaseOld();
+  assert.equal(await oldPending, 'unknown');
+  assert.notEqual(control.value, 'OLD-VALUE');
+  // Stale finally must not clear busy: a third run is refused, and onInput
+  // pause is still armed (trusted keydown would pause the live run).
+  assert.equal(await executor.run({
+    operation_id: 'op-third', attempt: 1, deadline_ms: 10,
+    intent: {button: null, fields: [{...field, after: 'THIRD'}]},
+  }), 'unknown');
+  assert.equal(typeof listeners.get('keydown'), 'function');
+  releaseNew();
+  assert.equal(await newPending, 'succeeded');
+  assert.equal(control.value, 'NEW-VALUE');
+  // Both reset() and run() must bump the generation token (belt-and-suspenders).
+  const {readFile} = await import('node:fs/promises');
+  const fillSrc = await readFile(new URL('../src/executor/fill.mjs', import.meta.url), 'utf8');
+  assert.match(fillSrc, /function reset\(\)[\s\S]*?runGeneration\+\+/);
+  assert.match(fillSrc, /const myGeneration = \+\+runGeneration/);
+  assert.equal(
+    (fillSrc.match(/runGeneration\+\+|\+\+runGeneration/g) || []).length,
+    2,
+    'reset() and run() must each bump the generation token',
+  );
+});
+
+test('M1: real reset() and protocol reset branch are required', async () => {
+  // Mutation: empty reset() body → second run stays refused / race fails.
+  const field = {slot: 'slot_subject', target: 'Subject', before: '', after: 'Invented', verb: 'set-value'};
+  const control = {
+    type: 'text', value: '', labels: [{textContent: 'Subject'}], form: null,
+    matches: () => false, closest: () => null, checkVisibility: () => true,
+    focus() {}, dispatchEvent() {},
+  };
+  const document = {querySelectorAll: () => [control], addEventListener() {}};
+  let release;
+  let phase = 0;
+  const executor = createExecutor({
+    document,
+    checkGuard: () => true,
+    now: () => 1,
+    yieldTurn: () => {
+      phase += 1;
+      if (phase === 1) return new Promise((resolve) => { release = resolve; });
+      return Promise.resolve();
+    },
+  });
+  const first = executor.run({
+    operation_id: 'm1-a', attempt: 1, deadline_ms: 10,
+    intent: {button: null, fields: [field]},
+  });
+  await flush();
+  executor.reset();
+  control.value = '';
+  const second = executor.run({
+    operation_id: 'm1-b', attempt: 1, deadline_ms: 10,
+    intent: {button: null, fields: [{...field, after: 'Next'}]},
+  });
+  release();
+  assert.equal(await first, 'unknown');
+  assert.equal(await second, 'succeeded');
+  assert.equal(control.value, 'Next');
+
+  // Mutation: delete protocol.mjs reset branch → handle('reset') never calls executor.reset.
+  let resetCalls = 0;
+  const protocol = createFixtureProtocol({
+    observe: () => ({document: 'd', encounter: {}, before: {}}),
+    script: async () => null,
+    check: () => true,
+    executor: {
+      run: async () => 'succeeded',
+      pause() {},
+      kill() {},
+      reset() { resetCalls += 1; },
+    },
+    capturing: () => false,
+  });
+  await protocol.handle({command: 'reset'});
+  assert.equal(resetCalls, 1, 'protocol reset branch must call executor.reset');
+});
+
+test('M3: replyOrKill sticky-kills when postMessage fails (never reset)', () => {
+  // Mutation: catch calls executor.reset() instead of kill() → fails.
+  const calls = [];
+  const executor = {
+    kill() { calls.push('kill'); },
+    reset() { calls.push('reset'); },
+  };
+  const port = {
+    postMessage() { throw new Error('port gone'); },
+  };
+  replyOrKill(port, 7, 'succeeded', executor);
+  assert.deepEqual(calls, ['kill']);
+});
+
+test('M1/H2: fixture.mjs gates onState on pairing and uses replyOrKill (not reset)', async () => {
+  // Mutation: remove isDesktopPairingEnabled gate, or catch → executor.reset() in fixture → fails.
+  const {readFile} = await import('node:fs/promises');
+  const source = await readFile(new URL('../src/executor/fixture.mjs', import.meta.url), 'utf8');
+  assert.match(source, /isDesktopPairingEnabled\s*\(/);
+  assert.match(source, /isDesktopPairingEnabled\(\)\s*\?/);
+  assert.match(source, /onState:\s*publishState/);
+  assert.match(source, /replyOrKill\s*\(/);
+  assert.equal(/catch\s*\{[^}]*executor\.reset\s*\(/.test(source), false);
+  assert.match(source, /import\s*\{[^}]*replyOrKill[^}]*\}\s*from\s*'\.\/protocol\.mjs'/);
 });
