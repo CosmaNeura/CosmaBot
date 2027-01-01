@@ -52,6 +52,77 @@ async function until(check, label) {
   assert.fail(`timed out waiting for ${label}`);
 }
 
+/** Wait on a deferred gate, or reject immediately when the abort signal fires. */
+async function waitForGate(gate, signal) {
+  if (!gate) return;
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const onAbort = () => finish(reject, signal.reason ?? new Error('aborted'));
+    signal?.addEventListener('abort', onAbort, {once: true});
+    gate.promise.then(() => finish(resolve), (error) => finish(reject, error));
+  });
+}
+
+/**
+ * Shared ticket transport factory that can hold requestTicket until a gate opens.
+ * Each connectNative host gets its own client; counters stay shared for the run.
+ */
+function createSharedGateTransport(baseUrl, gate) {
+  const stats = {started: 0, aborted: 0};
+  return {
+    stats,
+    make() {
+      const inner = createTicketTransportClient({baseUrl, enabled: true});
+      return {
+        isEnabled: () => inner.isEnabled(),
+        async requestTicket(input) {
+          stats.started += 1;
+          try {
+            await waitForGate(gate, input?.signal);
+          } catch (error) {
+            stats.aborted += 1;
+            throw error;
+          }
+          return inner.requestTicket(input);
+        },
+        async acknowledgeTicket(input) {
+          return inner.acknowledgeTicket(input);
+        },
+      };
+    },
+  };
+}
+
+/** Proposal-only provider: ticketed model.infer no longer calls complete. */
+function proposalProvider(text = '{"slot_subject":"Invented follow-up","slot_category":"review"}') {
+  const prompts = [];
+  const aborted = [];
+  return {
+    prompts,
+    aborted,
+    id: 'synthetic-local',
+    async complete({prompt, signal}) {
+      prompts.push(prompt);
+      if (signal?.aborted) {
+        aborted.push(true);
+        throw signal.reason ?? new Error('aborted');
+      }
+      if (prompt.includes('slot_subject')) {
+        return {text, provider: 'synthetic-local'};
+      }
+      // Ticket path must not reach here after CB-PROTO-4.
+      assert.fail('ticketed model.infer must not call the provider');
+    },
+  };
+}
+
 /** chrome.storage.session stand-in; `gate` can hold a get() open. */
 function memoryStorage() {
   const data = {};
@@ -107,15 +178,27 @@ function modelProvider({block = false} = {}) {
 }
 
 function pairedHost(server, provider, overrides = {}) {
+  const ticket = overrides.ticket ?? {
+    transport: createTicketTransportClient({baseUrl: server.baseUrl, enabled: true}),
+    ticketId: TICKET_ID,
+  };
+  const {ticket: _ticketOverride, ...rest} = overrides;
   return createRuntimeHost({
     pairingEnabled: true,
     provider,
     readMemory: quietMemory,
-    ticket: {
-      transport: createTicketTransportClient({baseUrl: server.baseUrl, enabled: true}),
-      ticketId: TICKET_ID,
-    },
-    ...overrides,
+    ticket,
+    ...rest,
+  });
+}
+
+/** Host factory whose ticket transport can be held open for mid-ticket abort tests. */
+function gatedTicketHost(server, provider, gateTransport) {
+  return createRuntimeHost({
+    pairingEnabled: true,
+    provider,
+    readMemory: quietMemory,
+    ticket: {transport: gateTransport.make(), ticketId: TICKET_ID},
   });
 }
 
@@ -245,11 +328,10 @@ test('flags on: one stored recipe in, action kinds to the model, exactly one tic
   const inferAt = runtime.posted.findIndex((message) => message.kind === 'model.infer');
   assert.ok(proposeAt >= 0 && inferAt > proposeAt, 'proposal is posted before the ticket');
   assert.ok(recipe.actions.length > 0);
-  const actionPrompt = JSON.stringify({actions: recipe.actions.map(action => action.kind)});
-  assert.equal(provider.prompts.filter((prompt) => prompt === actionPrompt).length, 1);
-  assert.equal(provider.prompts.length, 2);
+  // Exactly one provider call: the proposal. Ticketed model.infer creates the ticket
+  // without a free-form generation (CB-PROTO-4).
+  assert.equal(provider.prompts.length, 1);
   assert.equal(provider.prompts[0].includes('slot_subject'), true);
-  assert.equal(provider.prompts[1], actionPrompt);
 
   // The ticket messages carry ids only: no recipe, no model text. propose_fill adds none.
   assert.deepEqual(server.source.requests, [{
@@ -500,36 +582,16 @@ test('kill, pause (also sign-out) or take over mid-flight: the port closes at on
   assert.deepEqual(server.source.recorded_acks(), []);
 });
 
-/** Proposal settles; ticket model.infer blocks until abort. Used to prove mid-ticket halt. */
-function ticketBlockingProvider() {
-  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
-  const prompts = [];
-  const aborted = [];
-  return {
-    prompts,
-    aborted,
-    id: 'synthetic-local',
-    async complete({prompt, signal}) {
-      prompts.push(prompt);
-      if (prompt.includes('slot_subject')) {
-        return {text: goodText, provider: 'synthetic-local'};
-      }
-      await new Promise((_, reject) => signal.addEventListener('abort', () => {
-        aborted.push(true);
-        reject(signal.reason);
-      }, {once: true}));
-      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
-    },
-  };
-}
-
 test('CB-PROTO-2: Kill, Pause or Take over while the ticket is in flight closes the port, aborts, no ack', async t => {
   const server = await ticketServer(t);
   // One case each. Fails if spine-wiring guardFill drops relay.stop() while the ticket runs.
+  // Ticket is held open on the transport (not provider.complete) after CB-PROTO-4.
   const cases = {kill: {action: 'kill'}, pause: {action: 'pause'}, takeover: {action: 'takeover'}};
   for (const [label, message] of Object.entries(cases)) {
-    const provider = ticketBlockingProvider();
-    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const gate = deferred();
+    const tickets = createSharedGateTransport(server.baseUrl, gate);
+    const provider = proposalProvider();
+    const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
     const storage = memoryStorage();
     const fill = createFillWorker({
       extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
@@ -543,14 +605,16 @@ test('CB-PROTO-2: Kill, Pause or Take over while the ticket is in flight closes 
     const send = spine.afterPersist(result, store);
     await until(() => spine.ticketInFlight() === true, `${label}: ticket in flight`);
     assert.equal(spine.relay.openPorts, 1, `${label}: ticket port open`);
-    assert.equal(provider.prompts.length, 2, `${label}: proposal then ticket`);
+    assert.equal(provider.prompts.length, 1, `${label}: proposal only`);
+    assert.equal(tickets.stats.started, 1, `${label}: ticket transport started`);
     const halting = spine.guardFill(message, () => fill.request(message, PANEL));
     // relay.stop() must close the ticket port before the fill worker returns.
     assert.equal(spine.relay.openPorts, 0, `${label}: ticket port closed by stop`);
     await halting;
     assert.deepEqual(await send, {state: 'halted'}, label);
-    await until(() => provider.aborted.length === 1, `${label}: ticket job aborts`);
+    await until(() => tickets.stats.aborted === 1, `${label}: ticket transport aborts`);
     assert.equal(server.source.recorded_acks().length, acksBefore, `${label}: no new ack`);
+    gate.resolve();
   }
 });
 
@@ -563,13 +627,11 @@ test('a non-halting fill message in flight leaves the send running to its ticket
     async complete({prompt}) {
       this.prompts.push(prompt);
       await gate.promise;
-      if (prompt.includes('slot_subject')) {
-        return {
-          text: '{"slot_subject":"Invented follow-up","slot_category":"review"}',
-          provider: 'synthetic-local',
-        };
-      }
-      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+      assert.equal(prompt.includes('slot_subject'), true, 'only the proposal calls the provider');
+      return {
+        text: '{"slot_subject":"Invented follow-up","slot_category":"review"}',
+        provider: 'synthetic-local',
+      };
     },
   };
   const runtime = nativeRuntime(() => pairedHost(server, provider));
@@ -582,7 +644,7 @@ test('a non-halting fill message in flight leaves the send running to its ticket
   gate.resolve();
   assert.deepEqual(await send, {state: 'ok', ticketId: TICKET_ID});
   assert.equal(server.source.recorded_acks().length, 1);
-  assert.equal(provider.prompts.length, 2);
+  assert.equal(provider.prompts.length, 1);
 });
 
 test('host not installed, or crashing mid-request: host_unavailable and no ticket', async t => {
@@ -598,16 +660,19 @@ test('host not installed, or crashing mid-request: host_unavailable and no ticke
   const relay2 = createRuntimeHostRelay({runtime: throwing, enabled: true, isHalted: () => false});
   assert.deepEqual(await relay2.sendRecipe(recipe, id), {state: 'host_unavailable'});
 
-  const provider = modelProvider({block: true});
-  const crashing = nativeRuntime(() => pairedHost(server, provider));
+  // Ticket path no longer calls the provider; hold the ticket transport instead.
+  const gate = deferred();
+  const tickets = createSharedGateTransport(server.baseUrl, gate);
+  const crashing = nativeRuntime(() => gatedTicketHost(server, proposalProvider(), tickets));
   const relay3 = createRuntimeHostRelay({runtime: crashing, enabled: true, isHalted: () => false});
   const send = relay3.sendRecipe(recipe, id);
-  await until(() => provider.prompts.length === 1, 'the model call');
+  await until(() => tickets.stats.started === 1, 'the ticket transport call');
   crashing.ports[0].crash();
   assert.deepEqual(await send, {state: 'host_unavailable'});
-  await until(() => provider.aborted.length === 1, 'the model abort');
+  await until(() => tickets.stats.aborted === 1, 'the ticket transport abort');
   assert.equal(server.source.requests.length, 0);
   assert.deepEqual(server.source.recorded_acks(), []);
+  gate.resolve();
 });
 
 test('a host reply outside the ticketed shape is a host_error', async t => {
@@ -689,7 +754,8 @@ test('a ticket reply that fails the ticket schema, or an unknown ticket, earns n
   const host = pairedHost(brokenServer, provider);
   const reply = await host.handle({version: 1, id, kind: 'model.infer', payload: {prompt}});
   assert.deepEqual(reply.error, {code: 'ticket_refused', message: 'ticket hand-off refused'});
-  assert.equal(provider.prompts.length, 1);
+  // Ticketed model.infer does not call the provider (CB-PROTO-4).
+  assert.equal(provider.prompts.length, 0);
   assert.deepEqual(brokenServer.source.recorded_acks(), []);
   const runtime = nativeRuntime(() => pairedHost(brokenServer, modelProvider()));
   const relay = createRuntimeHostRelay({runtime, enabled: true, isHalted: () => false});
@@ -914,11 +980,12 @@ test('service worker, flag on: Stop sends the stored recipe and one ticket is re
   assert.equal(stopped.recipe.stored, true);
   await until(() => sw.status().state !== 'idle', 'the spine send');
   assert.deepEqual(sw.status(), {state: 'ok', ticketId: TICKET_ID});
-  await until(() => provider.prompts.length === 2, 'ticket and propose-fill prompts');
+  await until(() => provider.prompts.length === 1, 'propose-fill prompt only');
   assert.deepEqual(runtime.calls, [RUNTIME_HOST_NAME, RUNTIME_HOST_NAME]);
   assert.equal(runtime.posted.some((message) => message.kind === 'model.infer' && message.id === stopped.recipe.id), true);
   assert.equal(runtime.posted.some((message) => message.kind === 'model.propose_fill'), true);
-  assert.equal(provider.prompts.length, 2);
+  assert.equal(provider.prompts.length, 1);
+  assert.equal(provider.prompts[0].includes('slot_subject'), true);
   assertNoCanary(runtime.posted, 'native messages from the service worker');
   assert.equal(server.source.recorded_acks().length, 1);
 });
@@ -960,18 +1027,22 @@ test('service worker: panel Kill, Pause or Take over while the ticket is in flig
     takeover: {type: 'synthetic-fill', action: 'takeover'},
   };
   for (const [label, halt] of Object.entries(cases)) {
-    const provider = ticketBlockingProvider();
-    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const gate = deferred();
+    const tickets = createSharedGateTransport(server.baseUrl, gate);
+    const provider = proposalProvider();
+    const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
     const sw = await loadServiceWorker(t, {pairing: true, runtime});
     const acksBefore = server.source.recorded_acks().length;
     await recordAndStop(sw);
-    // Wait until the ticket model call is in flight (proposal already settled).
-    await until(() => provider.prompts.length === 2, `${label}: ticket model call`);
+    // Wait until the ticket transport is in flight (proposal already settled).
+    await until(() => tickets.stats.started === 1, `${label}: ticket transport call`);
+    assert.equal(provider.prompts.length, 1, label);
     assert.equal(provider.prompts[0].includes('slot_subject'), true, label);
     await sw.message(halt, PANEL_SENDER);
     await until(() => sw.status().state === 'halted', `${label}: spine halted`);
-    await until(() => provider.aborted.length === 1, `${label}: ticket aborts`);
+    await until(() => tickets.stats.aborted === 1, `${label}: ticket transport aborts`);
     assert.equal(server.source.recorded_acks().length, acksBefore, `${label}: no new ack`);
+    gate.resolve();
   }
 });
 
@@ -1054,22 +1125,33 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
   // Happy path: ticket must not start until the proposal has settled.
   {
     const proposalGate = deferred();
+    const ticketGate = deferred();
+    const tickets = createSharedGateTransport(server.baseUrl, ticketGate);
     const provider = {
       prompts: [],
       id: 'synthetic-local',
       async complete({prompt}) {
         this.prompts.push(prompt);
-        if (prompt.includes('slot_subject')) {
-          order.push('proposal_started');
-          await proposalGate.promise;
-          order.push('proposal_settled');
-          return {text: goodText, provider: 'synthetic-local'};
-        }
-        order.push('ticket_started');
-        return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+        assert.equal(prompt.includes('slot_subject'), true, 'only the proposal calls the provider');
+        order.push('proposal_started');
+        await proposalGate.promise;
+        order.push('proposal_settled');
+        return {text: goodText, provider: 'synthetic-local'};
       },
     };
-    const runtime = nativeRuntime(() => pairedHost(server, provider));
+    const originalMake = tickets.make.bind(tickets);
+    tickets.make = () => {
+      const transport = originalMake();
+      const requestTicket = transport.requestTicket.bind(transport);
+      transport.requestTicket = async (input) => {
+        order.push('ticket_started');
+        return requestTicket(input);
+      };
+      return transport;
+    };
+    // Release the ticket gate immediately so hand-off can finish after it starts.
+    ticketGate.resolve();
+    const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
     const storage = memoryStorage();
     let sets = 0;
     const failingStorage = {
@@ -1103,6 +1185,7 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
     assert.deepEqual(order, ['proposal_started', 'proposal_settled', 'ticket_started']);
     assert.deepEqual(spine.status(), {state: 'ok', ticketId: TICKET_ID});
     assert.equal(server.source.recorded_acks().length, 1);
+    assert.equal(provider.prompts.length, 1);
     await until(() => sets >= 1, 'proposal publish attempted');
     // A failed proposal publish must not rewrite the recorded ticket outcome.
     assert.deepEqual(spine.status(), {state: 'ok', ticketId: TICKET_ID});
@@ -1115,10 +1198,8 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
       id: 'synthetic-local',
       async complete({prompt}) {
         this.prompts.push(prompt);
-        if (prompt.includes('slot_subject')) {
-          return {text: '{"slot_subject":"Inventory tracking","slot_category":"sales"}', provider: 'synthetic-local'};
-        }
-        return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+        assert.equal(prompt.includes('slot_subject'), true, 'only the proposal calls the provider');
+        return {text: '{"slot_subject":"Inventory tracking","slot_category":"sales"}', provider: 'synthetic-local'};
       },
     };
     const runtime = nativeRuntime(() => pairedHost(server, provider));
@@ -1134,9 +1215,8 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
     const outcome = await spine.afterPersist(result, store);
     assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
     assert.equal(spine.proposalStatus().state, 'no_proposal');
-    assert.equal(provider.prompts.length, 2);
+    assert.equal(provider.prompts.length, 1);
     assert.equal(provider.prompts[0].includes('slot_subject'), true);
-    assert.equal(provider.prompts[1].includes('slot_subject'), false);
   }
 
   // Proposal times out: ticket still runs with the same outcome.
@@ -1147,19 +1227,17 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
       id: 'synthetic-local',
       async complete({prompt, signal}) {
         this.prompts.push(prompt);
-        if (prompt.includes('slot_subject')) {
-          await new Promise((_, reject) => {
-            const fail = () => {
-              this.aborted.push(true);
-              const error = new Error('aborted');
-              error.name = 'AbortError';
-              reject(error);
-            };
-            if (signal?.aborted) fail();
-            else signal?.addEventListener('abort', fail, {once: true});
-          });
-        }
-        return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+        assert.equal(prompt.includes('slot_subject'), true, 'only the proposal calls the provider');
+        await new Promise((_, reject) => {
+          const fail = () => {
+            this.aborted.push(true);
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          };
+          if (signal?.aborted) fail();
+          else signal?.addEventListener('abort', fail, {once: true});
+        });
       },
     };
     const runtime = nativeRuntime(() => pairedHost(server, provider));
@@ -1175,9 +1253,8 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
     const outcome = await spine.afterPersist(result, store);
     assert.deepEqual(outcome, {state: 'ok', ticketId: TICKET_ID});
     assert.equal(spine.proposalStatus().state, 'host_error');
-    assert.equal(provider.prompts.length, 2);
+    assert.equal(provider.prompts.length, 1);
     assert.equal(provider.prompts[0].includes('slot_subject'), true);
-    assert.equal(provider.prompts[1].includes('slot_subject'), false);
     const proposeIndex = runtime.posted.findIndex((message) => message.kind === 'model.propose_fill');
     const inferIndex = runtime.posted.findIndex((message) => message.kind === 'model.infer');
     assert.ok(proposeIndex >= 0 && inferIndex > proposeIndex);
@@ -1229,19 +1306,10 @@ test('CB-PROTO-1 M4: identical proposals carry distinct run ids', async t => {
 test('CB-PROTO-2: Stop while previous ticket is running logs once and does not wait', async t => {
   const server = await ticketServer(t);
   const ticketGate = deferred();
-  const goodText = '{"slot_subject":"Invented follow-up","slot_category":"review"}';
-  const provider = {
-    prompts: [],
-    id: 'synthetic-local',
-    async complete({prompt}) {
-      this.prompts.push(prompt);
-      if (prompt.includes('slot_subject')) return {text: goodText, provider: 'synthetic-local'};
-      await ticketGate.promise;
-      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
-    },
-  };
+  const tickets = createSharedGateTransport(server.baseUrl, ticketGate);
+  const provider = proposalProvider();
   const lines = [];
-  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
   const storage = memoryStorage();
   const fill = createFillWorker({
     extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
@@ -1254,6 +1322,8 @@ test('CB-PROTO-2: Stop while previous ticket is running logs once and does not w
   const second = await persisted(t);
   const firstSend = spine.afterPersist(first.result, first.store);
   await until(() => spine.ticketInFlight() === true, 'first ticket running');
+  assert.equal(tickets.stats.started, 1);
+  assert.equal(provider.prompts.length, 1);
   const beforeSecond = Date.now();
   const secondSend = spine.afterPersist(second.result, second.store);
   // No wait/queue: afterPersist returns immediately even while the first ticket runs.
