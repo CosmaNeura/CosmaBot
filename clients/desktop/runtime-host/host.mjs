@@ -126,6 +126,26 @@ export function createRuntimeHost(options = {}) {
       if (ticket && !isTicketableRequestId(request.id)) {
         throw new SchemaError('bad_request', 'request id cannot key a ticket');
       }
+      // Ticket path: create the ticket directly. The free-form generation that
+      // used to run here was unused by hand-off and host-relay, and each call
+      // left retained Ollama prompt-cache state on the Mac. Keep the recipe
+      // fence, then hand off under the watchdog/abort bound. Reply still
+      // carries text (empty string) so isTicketedReply keeps its shape.
+      if (ticket) {
+        providerPrompt(request.payload.prompt);
+        const recorded = await watchdog.run(
+          async (jobSignal) => handOffTicket(ticket, request.id, jobSignal),
+          {signal},
+        );
+        return {
+          version: PROTOCOL_VERSION,
+          id: request.id,
+          ok: true,
+          kind: 'model.infer',
+          result: {text: '', provider: provider.id, ticket: recorded},
+        };
+      }
+      // Non-ticket model.infer: free-form generation unchanged.
       const prompt = providerPrompt(request.payload.prompt);
       const inference = await watchdog.run(
         async (jobSignal) => provider.complete({prompt, signal: jobSignal}),
@@ -134,14 +154,12 @@ export function createRuntimeHost(options = {}) {
       if (typeof inference?.text !== 'string') {
         throw new ProviderError('bad_response', 'model provider returned no text');
       }
-      const result = {text: inference.text, provider: provider.id};
-      if (ticket) result.ticket = await handOffTicket(ticket, request.id, signal);
       return {
         version: PROTOCOL_VERSION,
         id: request.id,
         ok: true,
         kind: 'model.infer',
-        result,
+        result: {text: inference.text, provider: provider.id},
       };
     }
     if (request.kind === 'model.propose_fill') {

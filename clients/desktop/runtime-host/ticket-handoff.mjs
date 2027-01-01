@@ -1,7 +1,7 @@
 /**
- * Host reply -> ticket (G1 Finding A). After a successful model.infer for a recipe,
- * request the one configured synthetic ticket and acknowledge it over the CB-04
- * loopback transport. The model text and the recipe never enter a ticket message.
+ * Host reply -> ticket (G1 Finding A). For a ticketed model.infer, request the one
+ * configured synthetic ticket and acknowledge it over the CB-04 loopback transport
+ * without a free-form model generation. The recipe never enters a ticket message.
  */
 import {ID_PATTERN as TICKET_ID_PATTERN} from '../ticket-transport/constants.mjs';
 
