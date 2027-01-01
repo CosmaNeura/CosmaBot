@@ -193,7 +193,7 @@ function pairedHost(server, provider, overrides = {}) {
 }
 
 /** Host factory whose ticket transport can be held open for mid-ticket abort tests. */
-function gatedTicketHost(server, provider, gateTransport) {
+function gatedTicketHost(provider, gateTransport) {
   return createRuntimeHost({
     pairingEnabled: true,
     provider,
@@ -297,7 +297,7 @@ test('flags off: no native-messaging call and no ticket, and the persist result 
   assert.deepEqual(spine.status(), {state: 'disabled'});
 });
 
-test('flags on: one stored recipe in, action kinds to the model, exactly one ticket out', async t => {
+test('flags on: one stored recipe in, one proposal call, ticket created with empty text', async t => {
   const server = await ticketServer(t);
   const provider = modelProvider();
   const runtime = nativeRuntime(() => pairedHost(server, provider));
@@ -591,7 +591,7 @@ test('CB-PROTO-2: Kill, Pause or Take over while the ticket is in flight closes 
     const gate = deferred();
     const tickets = createSharedGateTransport(server.baseUrl, gate);
     const provider = proposalProvider();
-    const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
+    const runtime = nativeRuntime(() => gatedTicketHost(provider, tickets));
     const storage = memoryStorage();
     const fill = createFillWorker({
       extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',
@@ -663,7 +663,7 @@ test('host not installed, or crashing mid-request: host_unavailable and no ticke
   // Ticket path no longer calls the provider; hold the ticket transport instead.
   const gate = deferred();
   const tickets = createSharedGateTransport(server.baseUrl, gate);
-  const crashing = nativeRuntime(() => gatedTicketHost(server, proposalProvider(), tickets));
+  const crashing = nativeRuntime(() => gatedTicketHost(proposalProvider(), tickets));
   const relay3 = createRuntimeHostRelay({runtime: crashing, enabled: true, isHalted: () => false});
   const send = relay3.sendRecipe(recipe, id);
   await until(() => tickets.stats.started === 1, 'the ticket transport call');
@@ -1030,7 +1030,7 @@ test('service worker: panel Kill, Pause or Take over while the ticket is in flig
     const gate = deferred();
     const tickets = createSharedGateTransport(server.baseUrl, gate);
     const provider = proposalProvider();
-    const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
+    const runtime = nativeRuntime(() => gatedTicketHost(provider, tickets));
     const sw = await loadServiceWorker(t, {pairing: true, runtime});
     const acksBefore = server.source.recorded_acks().length;
     await recordAndStop(sw);
@@ -1151,7 +1151,7 @@ test('CB-PROTO-2: proposal settles before ticket; ticket still runs when proposa
     };
     // Release the ticket gate immediately so hand-off can finish after it starts.
     ticketGate.resolve();
-    const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
+    const runtime = nativeRuntime(() => gatedTicketHost(provider, tickets));
     const storage = memoryStorage();
     let sets = 0;
     const failingStorage = {
@@ -1309,7 +1309,7 @@ test('CB-PROTO-2: Stop while previous ticket is running logs once and does not w
   const tickets = createSharedGateTransport(server.baseUrl, ticketGate);
   const provider = proposalProvider();
   const lines = [];
-  const runtime = nativeRuntime(() => gatedTicketHost(server, provider, tickets));
+  const runtime = nativeRuntime(() => gatedTicketHost(provider, tickets));
   const storage = memoryStorage();
   const fill = createFillWorker({
     extensionOrigin: 'chrome-extension://invented', extensionId: 'invented',

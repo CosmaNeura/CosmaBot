@@ -309,9 +309,9 @@ test('ollama requests turn streaming and thinking off', async () => {
   });
 });
 
-test('ollama model.infer ticket body stays byte-identical except shared num_ctx', async () => {
+test('ollama free-form complete body stays byte-identical except shared num_ctx', async () => {
   // Prior body was model/prompt/stream/think. The only intentional difference is
-  // options.num_ctx so proposal and ticket share one context and avoid reloads.
+  // options.num_ctx so proposal and free-form complete share one context and avoid reloads.
   const expected = JSON.stringify({
     model: 'local-runtime',
     prompt: 'synthetic ticket prompt',
@@ -365,7 +365,7 @@ test('ollama sends format and temperature only when the caller passes them, with
   assert.equal(Object.hasOwn(sent, 'max_tokens'), false);
 });
 
-test('ollama proposal and ticket calls send the same num_ctx', async () => {
+test('ollama proposal and free-form complete calls send the same num_ctx', async () => {
   const bodies = [];
   const transport = async ({body}) => {
     bodies.push(body);

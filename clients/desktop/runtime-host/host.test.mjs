@@ -507,6 +507,83 @@ test('non-ticket model.infer still runs free-form generation unchanged', async (
   assert.equal(prompts[0].temperature, undefined);
 });
 
+test('watchdog mid-ticket abort uses jobSignal: no ack when memory trips between request and ack', async () => {
+  // L2: readMemory trips after requestTicket starts and before acknowledgeTicket.
+  // Mutation kill: swapping jobSignal for the relay `signal` at host.mjs:136-139
+  // leaves requestTicket's signal un-aborted by the watchdog, so the race below
+  // returns a deliver and acknowledgeTicket runs — ackCalls would be > 0.
+  const ticketId = 'synth-ticket-openemr-lab-001';
+  const requestSeen = Promise.withResolvers();
+  let requestSignal = null;
+  let ackCalls = 0;
+  const host = createRuntimeHost({
+    pairingEnabled: true,
+    maxInFlight: 2,
+    requestTimeoutMs: 5_000,
+    maxRssBytes: 10_000,
+    maxSwapGrowthBytes: 40,
+    pollIntervalMs: 5,
+    readMemory() {
+      // Quiet until requestTicket has the job signal; then grow swap past the limit.
+      if (requestSignal === null) return {rssBytes: 10, swapUsedBytes: 100};
+      return {rssBytes: 10, swapUsedBytes: 200};
+    },
+    provider: {
+      id: 'synthetic-local',
+      async complete() {
+        assert.fail('ticketed model.infer must not call the provider');
+      },
+    },
+    ticket: {
+      transport: {
+        async requestTicket({signal}) {
+          requestSignal = signal;
+          requestSeen.resolve();
+          await Promise.race([
+            new Promise((resolve) => {
+              if (signal?.aborted) {
+                resolve();
+                return;
+              }
+              signal.addEventListener('abort', () => resolve(), {once: true});
+            }),
+            new Promise((resolve) => setTimeout(resolve, 200)),
+          ]);
+          if (signal?.aborted) {
+            const error = signal.reason ?? new Error('ticket request aborted');
+            error.name = error.name || 'AbortError';
+            throw error;
+          }
+          return {
+            message_type: 'ticket.deliver',
+            ticket_id: ticketId,
+            idempotency_key: 'rt-req:watch-ticket-01',
+          };
+        },
+        async acknowledgeTicket() {
+          ackCalls += 1;
+          return {
+            message_type: 'ticket.result',
+            ticket_id: ticketId,
+            status: 'recorded',
+          };
+        },
+      },
+      ticketId,
+    },
+  });
+
+  const responsePromise = host.handle(
+    request({id: 'watch-ticket-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
+  );
+  await requestSeen.promise;
+  const response = await responsePromise;
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, 'swap_growth');
+  assert.equal(ackCalls, 0);
+  assert.equal(requestSignal?.aborted, true);
+});
+
 test('ProposeFillPrompt formatSchema enums match the allowed draft and carry no output cap', () => {
   const schema = ProposeFillPrompt.formatSchema(proposeFillPayload);
   assert.deepEqual(schema.properties.slot_subject.enum, ['Invented follow-up']);
