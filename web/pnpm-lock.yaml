@@ -30,6 +30,9 @@ importers:
       '@vitejs/plugin-react':
         specifier: ^4.3.4
         version: 4.7.0(vite@6.4.3)
+      hds-lib:
+        specifier: git+https://github.com/healthdatasafe/hds-lib-js.git#2.138.0
+        version: https://codeload.github.com/healthdatasafe/hds-lib-js/tar.gz/347e3637d3de271f0599c3adce6e84afb086f96c
       jsdom:
         specifier: ^25.0.1
         version: 25.0.1
@@ -39,6 +42,9 @@ importers:
       vite:
         specifier: ^6.0.3
         version: 6.4.3
+      vite-node:
+        specifier: 3.2.4
+        version: 3.2.4
       vitest:
         specifier: ^3.0.0
         version: 3.2.7(@types/debug@4.1.13)(jsdom@25.0.1)
@@ -356,6 +362,30 @@ packages:
     cpu: [x64]
     os: [linux]
 
+  '@pryv/cmc@3.29.0':
+    resolution: {integrity: sha512-Vm9/QFI6lFjHGEW/iyAUdefQm6UmTTDaMTlBRIt+UFtFMPtBtOg4VjkJteTUmvet6L6N5H3OcnpWpuMS+DFULw==}
+    engines: {node: '>=20.0.0'}
+    peerDependencies:
+      pryv: ^3.3.0
+
+  '@pryv/delegation@3.24.0':
+    resolution: {integrity: sha512-y8aPaFPDdNtLb+c2rWooZFoPWtDL+aAQ051j4fEZwNZw9VLckJp8heT4dFkGCqsLf2RdvlkJZ5Kd7hFDunqZcg==}
+    engines: {node: '>=20.0.0'}
+    peerDependencies:
+      pryv: ^3.3.0
+
+  '@pryv/encryption@3.26.0':
+    resolution: {integrity: sha512-9spUbKTWTWJi9L2pnE3qLsjzVfKzQZLjZeu0FI2ReYb03N4rP6WV/Jz8qX9B2JLXJkzYEBqdJ4PV0x7JrETJiQ==}
+    engines: {node: '>=20.0.0'}
+
+  '@pryv/monitor@3.26.0':
+    resolution: {integrity: sha512-P/VZxdy3vwcX2pYugB26WtgHxeAx+ct/YJr6K+6HRu2XQswZkTPhJQKa3lihByNOcFcAVuvOdaV7Kf2w+AQSMg==}
+    engines: {node: '>=20.0.0'}
+
+  '@pryv/socket.io@3.26.0':
+    resolution: {integrity: sha512-W9ZlUj8EEv28cck2Smh+9LFMD1XxmLdw7+NZCZWMv4x85hMaaXn2BvzMZqWSWJy1plfoLgSu/ww6qF88fbpb0Q==}
+    engines: {node: '>=20.0.0'}
+
   '@rolldown/pluginutils@1.0.0-beta.27':
     resolution: {integrity: sha512-+d0F4MKMCbeVUJwG96uQ4SgAznZNSq93I3V+9NHA4OpvqG8mRCpGdKmK8l/dl02h2CCDHwW2FqilnTyDcAnqjA==}
 
@@ -483,6 +513,9 @@ packages:
     resolution: {integrity: sha512-at8QVep6S3h5Y6gSbdGU06bRY5WJkf6WUduM9YtvYMbYhB1MOFfUgc6kehitQXzOtMSaT70q7f9ydPhpqu821w==}
     cpu: [x64]
     os: [win32]
+
+  '@socket.io/component-emitter@3.1.2':
+    resolution: {integrity: sha512-9BCxFwvbGg/RsZK9tjXd8s4UcwR0MWeFQ1XEKIQVVvAGJyINdrqKMcTRyLoK8Rse1GjzLV9cwjWV1olXRWEXVA==}
 
   '@tanstack/query-core@5.102.8':
     resolution: {integrity: sha512-ZNjkJ33CqvPNec/6lZBnHqLc3EVGPZ9ySLhYahU9TcuRFdmwXewuj0c4hwSWcGHqEUwcSrKeZ+oGcvPBqXcQcg==}
@@ -691,6 +724,13 @@ packages:
   electron-to-chromium@1.5.420:
     resolution: {integrity: sha512-2yD6XreGusOfNV+dUcvipJEXc3n/n7fgr7996aszTG+YY5E4mqM4tOq/3uhP129cazL9YHbVWSpc79ePotWtPA==}
 
+  engine.io-client@6.6.9:
+    resolution: {integrity: sha512-SW56tqPLLcpG30Jgq0wWmVrV7RPNmREu7H4u0OAxU8XBcuZW8QAZdILWX/tJlX1QrfzhbSU5Zdk5QQEuwuTqOQ==}
+
+  engine.io-parser@5.2.3:
+    resolution: {integrity: sha512-HqD3yTBfnBxIrbnM1DoD6Pcq8NECnh8d4As1Qgh0z5Gg3jRRIqijury0CL3ghu/edArpUYiYqQiDUQBIs4np3Q==}
+    engines: {node: '>=10.0.0'}
+
   entities@6.0.1:
     resolution: {integrity: sha512-aN97NXWF6AWBTahfVOIrB/NShkzi5H7F9r1s9mD3cDj4Ko5f2qhhVoYMibXF7GlLveb/D2ioWay8lxI97Ven3g==}
     engines: {node: '>=0.12'}
@@ -728,6 +768,10 @@ packages:
 
   estree-walker@3.0.3:
     resolution: {integrity: sha512-7RUKfXgSMMkzt6ZuXmqapOurLGPPfgj6l9uRZ7lRGolvk0y2yocc35LdcxKC5PQZdn2DMqioAQ2NoWcrTKmm6g==}
+
+  events@3.3.0:
+    resolution: {integrity: sha512-mQw+2fkQbALzQ7V0MY0IqdnXNOeTtP4r0lN9z7AAawCXgqea7bDii20AYrIBrFd/Hx0M2Ocz6S111CaFkUcb0Q==}
+    engines: {node: '>=0.8.x'}
 
   expect-type@1.4.0:
     resolution: {integrity: sha512-KfYbmpRm0VbLjEvVa9yGwCi9GI34xvi7A/HXYWQO65CSD2u3MczUJSuwXKFIxlGsgBQizV9q5J9NHj4VG0n+pA==}
@@ -793,6 +837,11 @@ packages:
 
   hast-util-whitespace@3.0.0:
     resolution: {integrity: sha512-88JUN06ipLwsnv+dVn+OIYOvAuvBMy/Qoi6O7mQHxdPXpjy+Cd6xRkWwux7DKO+4sYILtLBRIKgsdpS2gQc7qw==}
+
+  hds-lib@https://codeload.github.com/healthdatasafe/hds-lib-js/tar.gz/347e3637d3de271f0599c3adce6e84afb086f96c:
+    resolution: {tarball: https://codeload.github.com/healthdatasafe/hds-lib-js/tar.gz/347e3637d3de271f0599c3adce6e84afb086f96c}
+    version: 2.138.0
+    engines: {node: '>=24'}
 
   html-encoding-sniffer@4.0.0:
     resolution: {integrity: sha512-Y22oTqIU4uuPgEemfz7NDJz6OeKf12Lsu+QC+s3BVpda64lTiMYCyGwg5ki4vFxkMwQdeZDl2adZoqUgdFuTgQ==}
@@ -996,6 +1045,9 @@ packages:
   nwsapi@2.2.27:
     resolution: {integrity: sha512-gQPNF78qebCQ6tvVFBYrvJdBNOrYZm90ZlXgpIFm06p6qHDHq/XC4TnJftN6OMbxVE0UTBAoRgcsDeJBBooITw==}
 
+  oauth4webapi@3.8.9:
+    resolution: {integrity: sha512-gyn4jpaxyYFm1epl3mwqc1sFShLjT9eq/63JW+Nvk286Lz6FC72pVv/SyhJHxo+sQiHEcjIHs4TtFKX/+Md07A==}
+
   parse-entities@4.0.2:
     resolution: {integrity: sha512-GG2AQYWoLgL877gQIKeRPGO1xF9+eG1ujIb5soS5gPvLQ1y2o8FL90w2QWNdf9I361Mpp7726c+lj3U0qK1uGw==}
 
@@ -1022,6 +1074,10 @@ packages:
 
   property-information@7.2.0:
     resolution: {integrity: sha512-IAtzIB6sUiWaJYrX9smp3V46pBGbBeLFRGdh25kg1334VcBlD8HzhPeNIWQH9zhGmo2itIe25EHt9dQP7G5hmg==}
+
+  pryv@3.26.0:
+    resolution: {integrity: sha512-PV4Kh37COp9zeUCbdj0urByFk1g5KrejucMYY284rns8bVM35qCw6mJ0s428/QKtbtfezUub4bDpfhw7t8H92g==}
+    engines: {node: '>=20.19.0'}
 
   punycode@2.3.1:
     resolution: {integrity: sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==}
@@ -1077,8 +1133,20 @@ packages:
     resolution: {integrity: sha512-BR7VvDCVHO+q2xBEWskxS6DJE1qRnb7DxzUrogb71CWoSficBxYsiAGd+Kl0mmq/MprG9yArRkyrQxTO6XjMzA==}
     hasBin: true
 
+  short-unique-id@5.3.2:
+    resolution: {integrity: sha512-KRT/hufMSxXKEDSQujfVE0Faa/kZ51ihUcZQAcmP04t00DvPj7Ox5anHke1sJYUtzSuiT/Y5uyzg/W7bBEGhCg==}
+    hasBin: true
+
   siginfo@2.0.0:
     resolution: {integrity: sha512-ybx0WO1/8bSBLEWXZvEd7gMW3Sn3JFlW3TvX1nREbDLRNQNaeNN8WK0meBwPdAaOI7TtRRRJn/Es1zhrrCHu7g==}
+
+  socket.io-client@4.8.4:
+    resolution: {integrity: sha512-7wjKAvVXYOJsbmUgkWbnhPD4bFpkqrUR0++XOjpGFmqDqsqV1CI93VTraeExLxpjxEqrWgFoSRZu1ihjLWfkAA==}
+    engines: {node: '>=10.0.0'}
+
+  socket.io-parser@4.2.8:
+    resolution: {integrity: sha512-MaEK2iu9n/P98lbHyfUbP5nOHpHjH263/awehFrMBuWGFtyc9p+UkdNDZ0/lk+YAJQQC10832Kn3KG2DXyGvwg==}
+    engines: {node: '>=10.0.0'}
 
   source-map-js@1.2.1:
     resolution: {integrity: sha512-UXWMKhLOwVKb728IUtQPXxfYU+usdybtUrK/8uGE8CQMvrhOpwvzDBwj0QhSL7MQc7vIsISBG8VQ8+IDQxpfQA==}
@@ -1300,12 +1368,28 @@ packages:
       utf-8-validate:
         optional: true
 
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
   xml-name-validator@5.0.0:
     resolution: {integrity: sha512-EvGK8EJ3DhaHfbRlETOWAS5pO9MZITeauHKJyb8wyajUfQUenkIg2MvLDTZ4T/TgIcm3HU0TFBgWWboAZ30UHg==}
     engines: {node: '>=18'}
 
   xmlchars@2.2.0:
     resolution: {integrity: sha512-JZnDKK8B0RCDw84FNdDAIpZK+JuJw+s7Lz8nksI7SIuU3UXJJslUthsi+uWBUYOwPFwW7W7PRLRfUKpxjtjFCw==}
+
+  xmlhttprequest-ssl@2.1.3:
+    resolution: {integrity: sha512-M6UMVO8dVCAxBudZ02FsKGXXxp//bKBqockRsXq81w4jfpvJuODR/6ZusSFeKma+5ozKgH3zeUKWyytaAP9eAA==}
+    engines: {node: '>=0.4.0'}
 
   yallist@3.1.1:
     resolution: {integrity: sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g==}
@@ -1572,6 +1656,26 @@ snapshots:
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
     optional: true
 
+  '@pryv/cmc@3.29.0(pryv@3.26.0)':
+    dependencies:
+      pryv: 3.26.0
+
+  '@pryv/delegation@3.24.0(pryv@3.26.0)':
+    dependencies:
+      pryv: 3.26.0
+
+  '@pryv/encryption@3.26.0': {}
+
+  '@pryv/monitor@3.26.0': {}
+
+  '@pryv/socket.io@3.26.0':
+    dependencies:
+      socket.io-client: 4.8.4
+    transitivePeerDependencies:
+      - bufferutil
+      - supports-color
+      - utf-8-validate
+
   '@rolldown/pluginutils@1.0.0-beta.27': {}
 
   '@rollup/rollup-android-arm-eabi@4.63.1':
@@ -1648,6 +1752,8 @@ snapshots:
 
   '@rollup/rollup-win32-x64-msvc@4.63.1':
     optional: true
+
+  '@socket.io/component-emitter@3.1.2': {}
 
   '@tanstack/query-core@5.102.8': {}
 
@@ -1862,6 +1968,20 @@ snapshots:
 
   electron-to-chromium@1.5.420: {}
 
+  engine.io-client@6.6.9:
+    dependencies:
+      '@socket.io/component-emitter': 3.1.2
+      debug: 4.4.3
+      engine.io-parser: 5.2.3
+      ws: 8.23.4
+      xmlhttprequest-ssl: 2.1.3
+    transitivePeerDependencies:
+      - bufferutil
+      - supports-color
+      - utf-8-validate
+
+  engine.io-parser@5.2.3: {}
+
   entities@6.0.1: {}
 
   es-define-property@1.0.1: {}
@@ -1917,6 +2037,8 @@ snapshots:
   estree-walker@3.0.3:
     dependencies:
       '@types/estree': 1.0.9
+
+  events@3.3.0: {}
 
   expect-type@1.4.0: {}
 
@@ -1996,6 +2118,21 @@ snapshots:
   hast-util-whitespace@3.0.0:
     dependencies:
       '@types/hast': 3.0.5
+
+  hds-lib@https://codeload.github.com/healthdatasafe/hds-lib-js/tar.gz/347e3637d3de271f0599c3adce6e84afb086f96c:
+    dependencies:
+      '@pryv/cmc': 3.29.0(pryv@3.26.0)
+      '@pryv/delegation': 3.24.0(pryv@3.26.0)
+      '@pryv/encryption': 3.26.0
+      '@pryv/monitor': 3.26.0
+      '@pryv/socket.io': 3.26.0
+      events: 3.3.0
+      pryv: 3.26.0
+      short-unique-id: 5.3.2
+    transitivePeerDependencies:
+      - bufferutil
+      - supports-color
+      - utf-8-validate
 
   html-encoding-sniffer@4.0.0:
     dependencies:
@@ -2336,6 +2473,8 @@ snapshots:
 
   nwsapi@2.2.27: {}
 
+  oauth4webapi@3.8.9: {}
+
   parse-entities@4.0.2:
     dependencies:
       '@types/unist': 2.0.11
@@ -2365,6 +2504,10 @@ snapshots:
       source-map-js: 1.2.1
 
   property-information@7.2.0: {}
+
+  pryv@3.26.0:
+    dependencies:
+      oauth4webapi: 3.8.9
 
   punycode@2.3.1: {}
 
@@ -2458,7 +2601,27 @@ snapshots:
 
   semver@6.3.1: {}
 
+  short-unique-id@5.3.2: {}
+
   siginfo@2.0.0: {}
+
+  socket.io-client@4.8.4:
+    dependencies:
+      '@socket.io/component-emitter': 3.1.2
+      debug: 4.4.3
+      engine.io-client: 6.6.9
+      socket.io-parser: 4.2.8
+    transitivePeerDependencies:
+      - bufferutil
+      - supports-color
+      - utf-8-validate
+
+  socket.io-parser@4.2.8:
+    dependencies:
+      '@socket.io/component-emitter': 3.1.2
+      debug: 4.4.3
+    transitivePeerDependencies:
+      - supports-color
 
   source-map-js@1.2.1: {}
 
@@ -2671,9 +2834,13 @@ snapshots:
 
   ws@8.21.3: {}
 
+  ws@8.23.4: {}
+
   xml-name-validator@5.0.0: {}
 
   xmlchars@2.2.0: {}
+
+  xmlhttprequest-ssl@2.1.3: {}
 
   yallist@3.1.1: {}
 
