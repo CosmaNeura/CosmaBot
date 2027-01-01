@@ -43,6 +43,54 @@ async function until(check, label) {
   assert.fail(`timed out waiting for ${label}`);
 }
 
+/** Wait on a deferred gate, or reject when the abort signal fires. */
+async function waitForGate(gate, signal) {
+  if (!gate) return;
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const onAbort = () => finish(reject, signal.reason ?? new Error('aborted'));
+    signal?.addEventListener('abort', onAbort, {once: true});
+    gate.promise.then(() => finish(resolve), (error) => finish(reject, error));
+  });
+}
+
+/**
+ * Shared ticket transport that can hold requestTicket open. Ticketed model.infer
+ * no longer calls the provider (CB-PROTO-4), so mid-ticket lag lives here.
+ */
+function createSharedGateTransport(baseUrl, gate) {
+  const stats = {started: 0, aborted: 0};
+  return {
+    stats,
+    make() {
+      const inner = createTicketTransportClient({baseUrl, enabled: true});
+      return {
+        isEnabled: () => inner.isEnabled(),
+        async requestTicket(input) {
+          stats.started += 1;
+          try {
+            await waitForGate(gate, input?.signal);
+          } catch (error) {
+            stats.aborted += 1;
+            throw error;
+          }
+          return inner.requestTicket(input);
+        },
+        async acknowledgeTicket(input) {
+          return inner.acknowledgeTicket(input);
+        },
+      };
+    },
+  };
+}
+
 async function flushMicrotasks(times = 40) {
   for (let i = 0; i < times; i++) await Promise.resolve();
 }
@@ -78,13 +126,13 @@ async function ticketServer(t, source = recordingSource()) {
   return server;
 }
 
-function pairedHost(server, provider) {
+function pairedHost(server, provider, ticketTransport) {
   return createRuntimeHost({
     pairingEnabled: true,
     provider,
     readMemory: quietMemory,
     ticket: {
-      transport: createTicketTransportClient({baseUrl: server.baseUrl, enabled: true}),
+      transport: ticketTransport ?? createTicketTransportClient({baseUrl: server.baseUrl, enabled: true}),
       ticketId: TICKET_ID,
     },
   });
@@ -269,32 +317,40 @@ function backgroundTabFillHarness({
 test('MAC-HARNESS 1: proposal is shown before a slow ticket starts or finishes', async (t) => {
   // Mutation: await ticket before proposal in spine-wiring afterPersist → this fails
   // (proposal waits on the 5s ticket; shown only after ticket_settled).
+  // After CB-PROTO-4 the slow ticket is the transport hand-off, not provider.complete.
   const server = await ticketServer(t);
   const order = [];
   const ticketGate = deferred();
+  const tickets = createSharedGateTransport(server.baseUrl, ticketGate);
+  const originalMake = tickets.make.bind(tickets);
+  tickets.make = () => {
+    const transport = originalMake();
+    const requestTicket = transport.requestTicket.bind(transport);
+    transport.requestTicket = async (input) => {
+      order.push('ticket_started');
+      const result = await requestTicket(input);
+      order.push('ticket_settled');
+      return result;
+    };
+    return transport;
+  };
   const provider = {
     prompts: [],
     id: 'synthetic-local',
     async complete({prompt}) {
       this.prompts.push(prompt);
-      if (prompt.includes('slot_subject')) {
-        order.push('proposal_started');
-        // Fast proposal (~immediate).
-        order.push('proposal_settled');
-        return {text: GOOD_PROPOSAL, provider: 'synthetic-local'};
-      }
-      order.push('ticket_started');
-      // Slow ticket (~5s), as on the Mac when the ticket lags the proposal.
-      await ticketGate.promise;
-      order.push('ticket_settled');
-      return {text: 'synthetic-mapping-ok', provider: 'synthetic-local'};
+      assert.equal(prompt.includes('slot_subject'), true, 'only the proposal calls the provider');
+      order.push('proposal_started');
+      // Fast proposal (~immediate).
+      order.push('proposal_settled');
+      return {text: GOOD_PROPOSAL, provider: 'synthetic-local'};
     },
   };
   // Safety release so a failed assertion cannot leave the ticket hung forever.
   const slowTicket = setTimeout(() => ticketGate.resolve(), 5000);
   t.after(() => clearTimeout(slowTicket));
 
-  const runtime = nativeRuntime(() => pairedHost(server, provider));
+  const runtime = nativeRuntime(() => pairedHost(server, provider, tickets.make()));
   const storage = memoryStorage();
   const shown = [];
   const fill = createFillWorker({
@@ -338,12 +394,15 @@ test('MAC-HARNESS 1: proposal is shown before a slow ticket starts or finishes',
   );
   // Proposal settled before the ticket call (order so far).
   assert.deepEqual(order.slice(0, 2), ['proposal_started', 'proposal_settled']);
+  assert.equal(provider.prompts.length, 1);
+  await until(() => order.includes('ticket_started'), 'slow ticket transport started');
 
   ticketGate.resolve();
   assert.deepEqual(await send, {state: 'ok', ticketId: TICKET_ID});
   assert.deepEqual(order, [
     'proposal_started', 'proposal_settled', 'ticket_started', 'ticket_settled',
   ]);
+  assert.equal(provider.prompts.length, 1);
   for (const canary of CANARIES) {
     assert.equal(JSON.stringify(shown).includes(canary), false);
   }

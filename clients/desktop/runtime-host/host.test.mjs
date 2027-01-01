@@ -345,21 +345,243 @@ test('model.propose_fill returns model text and never adds a ticket', async () =
   assert.equal(Object.hasOwn(formats[0].properties.slot_subject, 'enum'), true);
   assert.equal(temperatures[0], 0);
 
-  // Existing model.infer ticket path still records a ticket on the same host
-  // and must not pass a structured-output format or temperature.
+  // Ticket model.infer records a ticket without a second free-form generation.
+  // Reply keeps text as '' so callers that require the field still parse it.
   const inferReply = await host.handle(
     request({id: 'recipe-infer-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
   );
   assert.equal(inferReply.ok, true);
   assert.equal(inferReply.kind, 'model.infer');
+  assert.equal(inferReply.result.text, '');
+  assert.equal(inferReply.result.provider, 'synthetic-local');
   assert.deepEqual(inferReply.result.ticket, {ticket_id: ticketId, status: 'recorded'});
   assert.deepEqual(ticketCalls, [
     ['request', ticketId, 'rt-req:recipe-infer-01'],
     ['ack', ticketId, 'rt-ack:recipe-infer-01'],
   ]);
-  assert.equal(prompts.length, 2);
-  assert.equal(formats[1], undefined);
-  assert.equal(temperatures[1], undefined);
+  // Exactly one model call for the whole propose + ticket run: the proposal.
+  assert.equal(prompts.length, 1);
+  assert.equal(formats.length, 1);
+  assert.equal(temperatures.length, 1);
+});
+
+test('proposal plus ticketed model.infer calls the provider exactly once', async () => {
+  let inferCalls = 0;
+  const provider = {
+    id: 'synthetic-local',
+    async complete({prompt, format, temperature}) {
+      inferCalls += 1;
+      assert.equal(typeof prompt, 'string');
+      assert.notEqual(format, undefined);
+      assert.equal(temperature, 0);
+      return {
+        text: '{"slot_subject":"Invented follow-up","slot_category":"review"}',
+        provider: 'synthetic-local',
+      };
+    },
+  };
+  const ticketId = 'synth-ticket-openemr-lab-001';
+  const host = createRuntimeHost({
+    ...quiet,
+    provider,
+    ticket: {
+      transport: {
+        async requestTicket(input) {
+          return {
+            message_type: 'ticket.deliver',
+            ticket_id: ticketId,
+            idempotency_key: input.idempotencyKey,
+          };
+        },
+        async acknowledgeTicket() {
+          return {
+            message_type: 'ticket.result',
+            ticket_id: ticketId,
+            status: 'recorded',
+          };
+        },
+      },
+      ticketId,
+    },
+  });
+
+  const propose = await host.handle(
+    request({id: 'count-propose-1', kind: 'model.propose_fill', payload: proposeFillPayload}),
+  );
+  assert.equal(propose.ok, true);
+  assert.equal(inferCalls, 1);
+
+  const ticketed = await host.handle(
+    request({id: 'count-ticket-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
+  );
+  assert.equal(ticketed.ok, true);
+  assert.equal(ticketed.result.text, '');
+  assert.deepEqual(ticketed.result.ticket, {ticket_id: ticketId, status: 'recorded'});
+  // Mutation kill: if the ticket path called complete again, inferCalls would be 2.
+  assert.equal(inferCalls, 1);
+});
+
+test('ticket hand-off refuses the stub provider (bad_config)', () => {
+  const ticketId = 'synth-ticket-openemr-lab-001';
+  const transport = {
+    async requestTicket() {
+      assert.fail('stub must never request a ticket');
+    },
+    async acknowledgeTicket() {
+      assert.fail('stub must never acknowledge a ticket');
+    },
+  };
+  assert.throws(
+    () => createRuntimeHost({
+      pairingEnabled: true,
+      provider: createStubModelProvider(),
+      ticket: {transport, ticketId},
+    }),
+    {code: 'bad_config'},
+  );
+});
+
+test('ticketed model.infer refuses a request id that cannot key a ticket', async () => {
+  let inferCalls = 0;
+  const provider = {
+    id: 'synthetic-local',
+    async complete() {
+      inferCalls += 1;
+      return {text: 'should-not-run', provider: 'synthetic-local'};
+    },
+  };
+  const ticketId = 'synth-ticket-openemr-lab-001';
+  const ticketCalls = [];
+  const host = createRuntimeHost({
+    ...quiet,
+    provider,
+    ticket: {
+      transport: {
+        async requestTicket(input) {
+          ticketCalls.push(input);
+          return {
+            message_type: 'ticket.deliver',
+            ticket_id: ticketId,
+            idempotency_key: input.idempotencyKey,
+          };
+        },
+        async acknowledgeTicket() {
+          return {
+            message_type: 'ticket.result',
+            ticket_id: ticketId,
+            status: 'recorded',
+          };
+        },
+      },
+      ticketId,
+    },
+  });
+  const reply = await host.handle(
+    request({id: 'dotted.request.id', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
+  );
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, 'bad_request');
+  assert.equal(inferCalls, 0);
+  assert.deepEqual(ticketCalls, []);
+});
+
+test('non-ticket model.infer still runs free-form generation unchanged', async () => {
+  const prompts = [];
+  const provider = {
+    id: 'synthetic-local',
+    async complete({prompt, format, temperature}) {
+      prompts.push({prompt, format, temperature});
+      return {text: 'synthetic-free-form-ok', provider: 'synthetic-local'};
+    },
+  };
+  const host = createRuntimeHost({...quiet, provider});
+  const reply = await host.handle(
+    request({id: 'free-infer-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
+  );
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.result, {text: 'synthetic-free-form-ok', provider: 'synthetic-local'});
+  assert.equal(Object.hasOwn(reply.result, 'ticket'), false);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].prompt, '{"actions":["click"]}');
+  assert.equal(prompts[0].format, undefined);
+  assert.equal(prompts[0].temperature, undefined);
+});
+
+test('watchdog mid-ticket abort uses jobSignal: no ack when memory trips between request and ack', async () => {
+  // L2: readMemory trips after requestTicket starts and before acknowledgeTicket.
+  // Mutation kill: swapping jobSignal for the relay `signal` at host.mjs:136-139
+  // leaves requestTicket's signal un-aborted by the watchdog, so the race below
+  // returns a deliver and acknowledgeTicket runs — ackCalls would be > 0.
+  const ticketId = 'synth-ticket-openemr-lab-001';
+  const requestSeen = Promise.withResolvers();
+  let requestSignal = null;
+  let ackCalls = 0;
+  const host = createRuntimeHost({
+    pairingEnabled: true,
+    maxInFlight: 2,
+    requestTimeoutMs: 5_000,
+    maxRssBytes: 10_000,
+    maxSwapGrowthBytes: 40,
+    pollIntervalMs: 5,
+    readMemory() {
+      // Quiet until requestTicket has the job signal; then grow swap past the limit.
+      if (requestSignal === null) return {rssBytes: 10, swapUsedBytes: 100};
+      return {rssBytes: 10, swapUsedBytes: 200};
+    },
+    provider: {
+      id: 'synthetic-local',
+      async complete() {
+        assert.fail('ticketed model.infer must not call the provider');
+      },
+    },
+    ticket: {
+      transport: {
+        async requestTicket({signal}) {
+          requestSignal = signal;
+          requestSeen.resolve();
+          await Promise.race([
+            new Promise((resolve) => {
+              if (signal?.aborted) {
+                resolve();
+                return;
+              }
+              signal.addEventListener('abort', () => resolve(), {once: true});
+            }),
+            new Promise((resolve) => setTimeout(resolve, 200)),
+          ]);
+          if (signal?.aborted) {
+            const error = signal.reason ?? new Error('ticket request aborted');
+            error.name = error.name || 'AbortError';
+            throw error;
+          }
+          return {
+            message_type: 'ticket.deliver',
+            ticket_id: ticketId,
+            idempotency_key: 'rt-req:watch-ticket-01',
+          };
+        },
+        async acknowledgeTicket() {
+          ackCalls += 1;
+          return {
+            message_type: 'ticket.result',
+            ticket_id: ticketId,
+            status: 'recorded',
+          };
+        },
+      },
+      ticketId,
+    },
+  });
+
+  const responsePromise = host.handle(
+    request({id: 'watch-ticket-01', kind: 'model.infer', payload: {prompt: RECIPE_PROMPT}}),
+  );
+  await requestSeen.promise;
+  const response = await responsePromise;
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, 'swap_growth');
+  assert.equal(ackCalls, 0);
+  assert.equal(requestSignal?.aborted, true);
 });
 
 test('ProposeFillPrompt formatSchema enums match the allowed draft and carry no output cap', () => {

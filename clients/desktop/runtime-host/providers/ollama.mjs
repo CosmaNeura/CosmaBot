@@ -11,12 +11,13 @@ import {
 } from './provider.mjs';
 
 /**
- * Fixed context window for every Ollama /api/generate call (proposal and ticket).
- * Measured ticket prompt (8-action invented typing recipe after host projection):
- * 77 UTF-8 bytes (~20 tokens). Propose-fill prompt ~454 bytes. Even a long
- * action list stays under ~1 KB. 4096 leaves large answer headroom and avoids
- * Ollama reloading the model when proposal and ticket would otherwise disagree
- * on num_ctx (default was 131072).
+ * Fixed context window for every Ollama /api/generate call (proposal and
+ * free-form/non-ticket complete). Measured free-form recipe prompt (8-action
+ * invented typing recipe after host projection): 77 UTF-8 bytes (~20 tokens).
+ * Propose-fill prompt ~454 bytes. Even a long action list stays under ~1 KB.
+ * 4096 leaves large answer headroom and avoids Ollama reloading the model when
+ * proposal and free-form complete would otherwise disagree on num_ctx
+ * (default was 131072). Ticketed model.infer no longer calls generate.
  */
 export const OLLAMA_NUM_CTX = 4096;
 
@@ -52,7 +53,7 @@ export function createOllamaProvider(options = {}) {
         error.name = 'AbortError';
         throw error;
       }
-      // num_ctx is always set so proposal and ticket share one value.
+      // num_ctx is always set so proposal and free-form complete share one value.
       // format / temperature are optional and only added when the caller passes them.
       const ollamaOptions = {num_ctx: OLLAMA_NUM_CTX};
       if (temperature !== undefined) ollamaOptions.temperature = temperature;
